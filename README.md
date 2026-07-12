@@ -2,6 +2,8 @@
 
 > Agent harness 到底是什么？把它拆成九个组件，然后钻进 ClaudeCode 和 Codex 的源码里，逐个看它们怎么实现。
 
+**📖 在线阅读：<https://lulusiyuyu.github.io/WTFisHarness/>**
+
 OpenAI 叫它**控制平面**，Anthropic 叫它**脚手架**。说的是同一件事：**模型之外的那一整套东西**——循环、工具、上下文管理、编排与护栏。
 
 这个仓库做两件事：
