@@ -1,0 +1,9 @@
+# 分析对象的源码：仅供本地阅读，不入库（保持仓库轻量）
+# 需要复现分析请自行 clone，见 README
+claudecode-src/
+codex-src/
+
+# 杂项
+*.log
+.DS_Store
+__pycache__/

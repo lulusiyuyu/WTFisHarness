@@ -1,0 +1,1555 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>前置1 · 什么是 agent，什么是 harness · WTFisHarness</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<div class="wrap">
+
+  <nav class="nav">
+    <a href="../index.html" class="home">WTFisHarness</a>
+    <a href="../index.html#foundations">前置知识</a>
+    <a href="../index.html#concepts">九大组件</a>
+    <a href="../index.html#deep">专项深挖</a>
+    <a href="../graph.html">关系图</a>
+    <span class="spacer"></span>
+    <a href="https://github.com/Rito-w/ClaudeCode">ClaudeCode</a>
+    <a href="https://github.com/openai/codex">Codex</a>
+  </nav>
+
+  <div class="crumb">前置知识 / f1 · 什么是 agent 与 harness</div>
+
+  <h1>什么是 agent，什么是 harness</h1>
+  <p class="lede">
+    这是全站的第一页，我们从最底下讲起——不假设任何 agent 经验，只假设读得懂代码。
+    读完这一页，你会明白"AI 自己动手把代码改好"这件看着挺玄的事，背后到底是<strong>谁</strong>、在<strong>什么时候</strong>、做了<strong>什么</strong>。
+    后面所有的源码细节，都会挂在这一页搭起来的骨架上。
+  </p>
+
+  <div class="note">
+    <strong>这一页怎么读：现在什么都不用准备。</strong>
+    主体是比喻和伪代码，读起来很轻。快到末尾时会提前贴两段<strong>真实的 TypeScript</strong>——都整段完整地贴，
+    而且<strong>每段代码后面都紧跟一张逐符号翻译表</strong>：凡是 C++ 里没有、或者长得像但意思完全不一样的记号，一个一个翻译过去，一处都不漏。
+    <em>所以到那儿撞见不认识的符号，不用猜、也不用停，往下读几行，表马上就来收尾。</em>
+    <br>页面最末还单独挂着一节<strong>选读附录</strong>：那是主线全部讲完<em>之后</em>的东西，练的是"读源码"的功夫，<strong>整节跳过，本页的结论一条都不会漏</strong>。也就是说——<em>主线从头到尾都是轻的。</em>
+    成规模的源码要到 <a href="../concepts/02-agent-loop.html">02 · Agent Loop</a> 才登场，那时要认的语法会在
+    <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · TS / Rust 语法速览</a> 里一条条讲清楚。
+  </div>
+
+  <h2>先从一个常见的场面说起</h2>
+
+  <p>
+    你在终端里敲了一句话：<em>"auth.py 里登录有个 bug，帮我修一下。"</em>
+    然后屏幕上开始自己滚动——它<strong>打开</strong>了 auth.py，<strong>读</strong>了一遍，<strong>改</strong>了第 42 行，
+    <strong>跑</strong>了一遍 <code>pytest</code>（Python 那边最常用的测试工具：一条命令把项目里写好的测试全跑一遍，再报告过了几个、挂了几个），看到三个测试全过，最后跟你说"修好了"。
+    你全程没动一根手指。
+  </p>
+
+  <p>
+    这个场面看起来像是"AI 会自己干活"。但如果你打算搞明白它、甚至自己写一个，
+    那第一步恰恰是要把这个印象<strong>拆掉</strong>——因为上面那句话里，几乎每一个动词都不是模型干的。
+  </p>
+
+  <h2>有点扫兴的第一件事：LLM 其实什么都做不了</h2>
+
+  <p>
+    ChatGPT 这类东西用起来，屏幕上像个无所不能的助手。但要先接受一个反直觉的事实：
+    <strong>模型（LLM，Large Language Model，大语言模型）本身只会做一件事——给它一段文字，它接着往下写一段文字。</strong>
+    就这一件事，没有别的。
+  </p>
+
+  <p>
+    它做的是"文字接龙"：你喂进去一串字，它一个字一个字地往后续，续到它觉得该停了为止。
+    它这一轮吐出来的那整段文字，业内有个固定叫法叫 <strong>completion</strong>（"补全 / 续写"）——你在后面的图里会撞见这个英文词，
+    看到它就读成"模型这一轮说的那段话"。
+  </p>
+
+  <p>关键在于，整个过程里它<strong>碰不到外面的世界</strong>：</p>
+  <ul>
+    <li>它<strong>读不了文件</strong>——你说"看看 auth.py"，它并不能真去打开那个文件，它只是在续写文字。</li>
+    <li>它<strong>跑不了命令</strong>——你说"跑一下测试"，它没有终端，也开不出一个新进程来（Unix 上"开一个新进程"的那个系统调用就叫 <code>fork</code>），跑不了任何东西。</li>
+    <li>它<strong>没有记忆</strong>——这一次调用和上一次调用之间，它什么都不记得。上次聊了什么，它一无所知。</li>
+    <li>它<strong>断电即忘</strong>——每一次请求都是一锤子买卖，从零开始，做完就忘干净。</li>
+  </ul>
+
+  <div class="key">
+    <span class="l">落到代码上</span>
+    <strong>模型就是一个纯函数：</strong>
+    <pre><code>std::string f(std::string prompt);   // 传进一段文字，返回一段文字</code></pre>
+    <em>没有任何副作用</em>——不写文件、不发网络请求、不碰磁盘；<em>没有任何全局状态</em>——不存在跨调用的成员变量或静态变量。
+    能给它的只有那个参数 <code>prompt</code>，它能还回来的只有返回值。它做梦都够不着 <code>fopen()</code> 或 <code>system()</code>。
+    <br>（<code>prompt</code> 这个词以后会天天见：就是"这一次喂给模型的那段完整文字"。）
+  </div>
+
+  <figure>
+    <svg viewBox="0 0 720 180" role="img" aria-label="LLM 是一个纯函数：文字进，文字出">
+      <defs>
+        <marker id="f1a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+      <text class="lbl" x="95" y="92" text-anchor="middle">一段文字</text>
+      <text class="cap" x="95" y="110" text-anchor="middle">（prompt）</text>
+      <path class="arrow" d="M175 92 L293 92" marker-end="url(#f1a)"/>
+      <rect class="box-hi" x="295" y="66" width="140" height="54" rx="6"/>
+      <text class="lbl-hi" x="365" y="90" text-anchor="middle">LLM</text>
+      <text class="cap" x="365" y="108" text-anchor="middle">只会文字接龙</text>
+      <path class="arrow" d="M435 92 L553 92" marker-end="url(#f1a)"/>
+      <text class="lbl" x="635" y="92" text-anchor="middle">续写的文字</text>
+      <text class="cap" x="635" y="110" text-anchor="middle">（completion）</text>
+      <text class="cap" x="360" y="152" text-anchor="middle">看不见文件 · 跑不了命令 · 记不住上一次 —— 一个纯函数 string f(string)</text>
+    </svg>
+    <figcaption>模型的全部能力：文字进，文字出。中间那个盒子够不着外面的世界。</figcaption>
+  </figure>
+
+  <h3>插一句：同样的问题问两遍，答案不一样——那点随机性是哪来的？</h3>
+
+  <p>
+    有一个现象很容易注意到：同一句话问两遍，模型两次答得不完全一样。
+    这跟"纯函数"听着有点矛盾——纯函数不是应该同样的输入必然同样的输出吗？
+    这个疙瘩现在就解开，因为它牵出一个后面会反复用到的词：<strong>采样</strong>。
+  </p>
+
+  <p>
+    先看模型内部到底怎么"挑下一个字"。它<strong>并不是</strong>直接拍板说"下一个字就是'好'"。
+    它真正算出来的，是<strong>一整张概率表</strong>：把它认识的所有候选字（几万个）挨个打一个分，凑成一个概率分布。
+  </p>
+
+  <div class="note">
+    <strong>先把"一个字"这个说法就地定了，因为它马上要以变量名的形式出现在代码里：这东西叫 token。</strong>
+    严格说，模型眼里的"一个字"既不是一个汉字、也不是一个英文单词，而是它自己那套切分单位——
+    行话叫 <strong>token</strong>，眼下可以粗暴地理解成"<em>一个字、一个词，或者半个词</em>"。
+    <br>所以：下面那张概率表，<strong>每一行就是一个 token</strong>；模型每往前走一步，挑的也就是"下一个 token"。
+    本页后面凡是出现 <code>token</code> 字样（包括马上要看到的变量名 <code>next_token_probs</code>、<code>next_token</code>），说的都是这个东西。
+    <em>它具体怎么切、为什么模型按它计费，是 <a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 到底怎么被调用</a> 的正题；这里知道"token = 模型眼里的一个字"就够用了。</em>
+  </div>
+
+  <p>
+    回到那张表。比如已经写到"今天天气真"，模型算出来的表大概长这样：
+  </p>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>下一个 token 的候选</th><th>模型给的概率</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>好</td><td>42%</td></tr>
+        <tr><td>不错</td><td>18%</td></tr>
+        <tr><td>热</td><td>9%</td></tr>
+        <tr><td>糟</td><td>6%</td></tr>
+        <tr><td>……（其余几万个候选，概率都很小）</td><td>剩下的 25%</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>
+    然后，有人得从这张表里<strong>真的挑一个出来</strong>。
+    <strong>"按照这张概率表抽一个"这个动作，就叫采样（sampling）。</strong>
+    说白了就是掷一次<em>灌了铅的骰子</em>：骰子是歪的，"好"那一面占了 42% 的面积，所以最容易被掷中，但"热"也不是没机会。
+    抽中哪个，那个字就成了它吐出来的下一个字；然后把这个字接到后面，再算下一张表、再抽一次，如此往复，直到抽中"结束"这个特殊候选为止。
+    聊天界面上那些一个一个往外蹦的字，蹦的就是这个过程。
+  </p>
+
+  <div class="note">
+    <strong>写成代码：采样就是"按权重随机抽一个"。</strong>
+    手上有一张概率表（表里每个候选 token 一个权重），再有一个随机数发生器，从表里抽一行出来——就这么两步：
+    <pre><code>// probs[i] = 第 i 个候选 token 的概率；整张表加起来等于 1
+std::vector&lt;double&gt; probs = model.next_token_probs(prompt);   // ① 问模型要那张概率表
+
+int next_token = 按权重抽一个下标(probs, rng);                 // ② 这一行就是「采样」：掷一次灌了铅的骰子</code></pre>
+    第 ② 行那个"按权重抽一个下标"并不神秘，自己写也就几行：<em>把概率从头累加起来</em>（0.42、0.60、0.69、0.75……），
+    再<em>掷一个 0~1 之间的随机数</em>，看它落进哪一段，就选哪一个下标——概率大的候选占的那一段更宽，自然更容易被选中。这就是"灌了铅的骰子"的实现。
+    <br><br>
+    随机性<strong>全部</strong>来自 <code>rng</code> 这个随机数发生器的状态。两次调用时 <code>rng</code> 的状态不同，抽出来的 token 就可能不同——
+    这就是"同样的问题问两遍，答案不一样"的<em>全部</em>来源。
+    <br><br>
+    <strong>顺带说一个旋钮，叫 temperature（温度），它控制的就是"骰子歪到什么程度"。</strong>
+    <em>聊天界面里一般见不到它</em>——它藏在开发者那一侧：<strong>调 API</strong> 时传的一个参数，或者官方 playground（开发者试验台）里的一个滑块。
+    <br><br>
+    <strong>"API"这个词就地定了，因为本页后面天天见。</strong>
+    模型不在你的机器上，它跑在模型厂商的服务器里。你的程序想用它，就得按对方<em>规定好的格式</em>，
+    把那段文字通过网络发过去，再把续写的文字收回来。<strong>对方公开的这套"你该怎么发、我会怎么回"的约定，就叫它的 API</strong>（application programming interface，接口）；
+    按这套约定发一次请求，就叫<strong>调一次 API</strong>。
+    最省事的类比是：<em>调一次大模型，跟调一个函数没有本质区别</em>——传参数、拿返回值，只不过这一趟要跨过网络，而且参数和返回值长什么样，由对方说了算。
+    <br><br>
+    回到 temperature。它拧到两头，效果是这样的：
+    <ul>
+      <li>
+        <strong>拧到 0：等于不抽了。</strong>每一步都<em>直接挑概率表里最大的那一行</em>（上面那张表里就是"好"，42%），输出几乎固定。
+        <br>这里连着两个行话，一次说清，省得后面再碰到时犯嘀咕：
+        <strong>贪心（greedy）</strong>指的是"<em>每一步都直接拿眼下看起来最好的那个，不考虑别的可能</em>"这种策略；
+        <strong>argmax</strong> 是"<em>取最大值所对应的那一项</em>"——注意它要的<strong>不是 42% 这个数字，而是"好"这个候选本身</strong>（谁最大就要谁，要的是"谁"，不是那个值）。
+        所以"temperature 调到 0 就是贪心 / argmax"，翻来覆去说的都是同一件事：<em>在那张表里选概率最高的那个 token。</em>
+      </li>
+      <li>
+        <strong>拧高：骰子变得没那么歪。</strong>低概率的候选也更容易被抽中，输出更发散、更"有创意"，也更容易胡说。
+      </li>
+    </ul>
+  </div>
+
+  <p>
+    所以"纯函数"这个类比要不要推翻？<strong>不用</strong>，打个小补丁就行——把随机数种子也算成一个输入参数：
+  </p>
+
+  <pre><code>std::string f(std::string prompt, uint64_t seed);   // 种子固定，输出就固定</code></pre>
+
+  <p>
+    这样它又是个规规矩矩的纯函数了。而且要看清楚：这点随机性只影响<strong>它这次挑了哪个词</strong>，
+    丝毫不影响我们真正关心的那两条——<em>它照样读不了文件、跑不了命令、记不住上一次</em>。
+    "碰不到外部世界"这堵墙，一块砖都没松动。本页后面每次说"模型是个纯函数"，说的都是这个意思。
+  </p>
+
+  <div class="note">
+    再多说半句，因为后面会用到：<strong>采样这个动作发生在模型服务那一侧</strong>（跑在别人家 GPU 上的那个进程里），
+    不是我们要研究的 harness 干的。对 harness 来说，它看到的现象只有一个：<em>同一段文字喂两遍，可能拿回两段略不同的回复。</em>
+    这也正是 <a href="../concepts/09-tracing-eval.html">09 · Tracing &amp; Eval</a> 里"把一次运行原样重放，却不一定逐字复现"的根源。
+  </div>
+
+  <div class="note">
+    再补上跟 <strong>token</strong> 配对的那个词，<strong>先混个眼熟就行，现在完全不用背</strong>：
+    模型<em>一次最多能读进多少个 token</em>（token 就是刚才定下的那个"模型眼里的一个字"），这个上限叫 <strong>context window</strong>（上下文窗口）——
+    可以先粗暴地理解成"它的工作记忆有多大"。
+    这两个词会在 <a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 到底怎么被调用</a> 里一次讲清，那一页是全站的词汇表。
+  </div>
+
+  <h2>那"AI 帮我改代码"到底是谁在干活？</h2>
+
+  <p>
+    既然模型读不了文件、跑不了命令、记不住事，那开头那个场面里<strong>真实发生的那些动作</strong>——真的打开了文件、真的写回了磁盘、真的起了一个 <code>pytest</code> 进程——显然不是模型干的。
+    那是谁干的？
+  </p>
+
+  <p>
+    答案朴素得有点让人失望：模型外面<strong>包了一层普通程序</strong>。这层程序才是真正有手有脚的那个。它做的事，说穿了平平无奇：
+  </p>
+
+  <ol>
+    <li>把你的请求，连同项目信息，<strong>拼成一大段文字</strong>，喂给模型；</li>
+    <li>模型续写回来一段文字，里面可能写着"<strong>我想读 auth.py 这个文件</strong>"或者"<strong>我想跑这条命令</strong>"；</li>
+    <li>这层程序<strong>真的去做</strong>——它有文件系统权限、有终端，它真的 <code>open</code> 那个文件、真的 <code>exec</code> 那条命令；</li>
+    <li>它把拿到的结果（文件内容、命令输出），<strong>再拼回那段文字后面</strong>，重新喂给模型；</li>
+    <li>回到第 2 步，如此循环，直到模型说"我做完了"。</li>
+  </ol>
+
+  <p>
+    <strong>这层包在模型外面、替它跟真实世界打交道的程序，就叫 harness。</strong>
+    （harness 本义是给马套的挽具、给人系的安全带——一套把一股原始力量约束起来、引导它去干活的装置。用在这儿挺贴切：模型是那股原始的"文字能力"，harness 是让它真能拉车、又不至于乱跑的那副套具。）
+  </p>
+
+  <div class="key">
+    <span class="l">一句话定义</span>
+    <strong>LLM 是只会"想和说"的大脑；harness 是让它真能"动手做事"的身体和环境。</strong><br>
+    模型负责产出想法（文字），harness 负责把想法变成真实动作，再把结果反馈回去。两边一唱一和地转圈，才凑成了你看到的那个"会自己干活的 AI"。
+  </div>
+
+  <h3>顺手把标题里的第三个词也定了：agent</h3>
+
+  <p>
+    标题里有三个词：LLM、harness、<strong>agent</strong>。前两个刚讲完，第三个现在就给个够用的定义，免得它后面冷不丁冒出来时只能靠猜：
+  </p>
+
+  <div class="key">
+    <span class="l">agent（先记这个）</span>
+    <strong>agent = 大脑（LLM）+ 身体和环境（harness），两者合起来<em>转起来</em>之后，那个"能自己一步步把活干完"的整体。</strong><br>
+    它不是第三个新零件，而是前两者跑起来之后你从外面看到的<em>那个东西</em>。你在开头见到的"自己打开文件、自己改代码、自己跑测试"的那位，就是一个 agent。
+  </div>
+
+  <p>
+    这个定义先揣着，够你读完接下来大半页了。等把主循环讲完，我们会<a href="#agent-again">回过头来把 agent 这个词说透</a>——
+    为什么非得"转起来"才配叫 agent，它跟一个普通聊天机器人差在哪。
+  </p>
+
+  <div class="note">
+    <strong>一张别名对照表——扫一眼就走，<em>一个都不用记</em>。</strong>
+    下面会冒出两个新的英文词，但请先把心放回肚子里：<strong>它们不是两个新概念，而是 harness 这同一样东西的另外两种叫法</strong>。
+    就像给同一个类型起了三个别名（C++ 里的 <code>typedef</code> 干的就是这件事）——名字有三个，东西只有一个。
+    脑子里只留 <strong>harness</strong> 这一个词就够了；另外两个列在这儿，纯粹是为了哪天在别人的文章里撞见时不至于犯懵。
+
+    <div class="tw">
+      <table>
+        <thead><tr><th>谁这么叫</th><th>叫法</th><th>这个名字想强调的那一面</th></tr></thead>
+        <tbody>
+          <tr>
+            <td>本站 · 通用</td>
+            <td><strong>harness</strong></td>
+            <td>马具 / 安全带——把一股原始力量套住、约束住、引导它去干活。（就是前面刚安顿好的那个词。）</td>
+          </tr>
+          <tr>
+            <td>Anthropic</td>
+            <td>脚手架（scaffold）</td>
+            <td>盖楼时围在外墙的那圈临时支架：楼（模型）是主角，支架是让人能爬上去施工的那套架子。</td>
+          </tr>
+          <tr>
+            <td>OpenAI</td>
+            <td>控制平面（control plane）</td>
+            <td>从大型系统运维那边借来的行话，理解成"发号施令、管权限、决定放不放行的那一层"就够了。</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    再说一遍：<strong>三个名字，一个东西。本页往下只会出现 harness，另外两个你现在就可以忘掉。</strong>
+  </div>
+
+  <h2>先把"工具"这个词摆正</h2>
+
+  <p>
+    马上要讲的小故事里，模型会反复说"我想调用 <strong>Read 工具</strong>""我想调用 <strong>Bash 工具</strong>"。
+    在往下走之前，得先把"<strong>工具</strong>（tool）"这个词交代清楚——它是全站的高频词，不该留给人去猜。
+  </p>
+
+  <p>
+    先想一个问题：模型只会续写文字，它凭什么知道自己"可以"读文件、跑命令？它总不能凭空要求 harness 去做一件后者根本没准备好的事。
+    答案是——<strong>harness 在对话一开头，就先塞给模型一份清单，白纸黑字写清楚"你现在能请求我替你做哪几件事"。这份清单上的每一项，就叫一个工具。</strong>
+    Read（读文件）、Edit（改文件）、Bash（跑命令）都在清单上。
+    你可以把它想成一份点菜菜单：模型只能照着菜单点，点了菜（"我要 Read，参数是 auth.py"），后厨（harness）才真的去把那道菜做出来。菜单上没有的，它连点都无从点起。
+  </p>
+
+  <div class="note">
+    <strong>"工具"和普通的函数调用，差在哪？</strong>
+    <ul>
+      <li><strong>谁定义的？</strong>——harness 的开发者。工具<em>不是</em>写死在模型里的固定清单，而是 harness 这一端一项项写好、登记进去、再"告知"模型的。自己写一个 harness，就能加一个叫 <code>SendEmail</code> 的新工具；不加，模型就永远请求不到它。<span class="src">claudecode-src/src/tools/ 下每个目录就是一个工具：FileReadTool、FileEditTool、BashTool、GrepTool……</span></li>
+      <li><strong>和普通函数调用差在哪？</strong>——程序里调一个函数，是<em>这个程序自己</em>把它调掉的，控制权当场就交出去了。工具不是这样：<strong>模型自己并不能调用工具</strong>，它只能续写出一段文字说"我想调用 Read，参数 path=auth.py"，像填了一张表单递出来。真正拿着这张表单去执行的，永远是 harness。所以它<em>长得像</em>一次函数调用，中间却硬生生多隔了一层。</li>
+      <li><strong>那这份清单在程序里长什么样？</strong>——就是一张<strong>表</strong>：键是工具名（<code>"Read"</code>），值是真正干活的那个函数。查一下键，就拿到该调哪个函数。（在 C++ 里就是一个 <code>std::map</code>，键是字符串、值是函数；在 Python 里就是一个 <code>dict</code>，值是函数对象。）模型能做的只是报一个键名、外加一包参数；查表、校验参数、真正调用，全是 harness 的活，模型一步都插不进来。
+      <br>——这张"<em>工具名 → 真正干活的函数</em>"的表，行话就叫<strong>工具注册表</strong>（tool registry；registry 就是"登记册、花名册"的意思，工具得先在这儿登记，模型才可能点到它）。<a href="../concepts/03-tool-registry.html">03 · Tool Registry</a> 整页讲的就是这张表。</li>
+    </ul>
+  </div>
+
+  <p>
+    模型"填表单请求调用工具"这个动作，在 API 层面（也就是前面说的、跟模型服务打交道的那套约定里）有个正式名字叫 <strong>tool_use</strong>；harness 执行完把结果塞回去那一下，叫 <strong>tool_result</strong>。
+    这两个词后面会天天见，现在就给个实在的锚点——它们其实不神秘，就是模型那段回复里夹着的一小块<strong>结构化内容</strong>，写成 <strong>JSON</strong> 的样子。
+  </p>
+
+  <div class="note">
+    <strong>先花三十秒把 JSON 这个词也定了</strong>——下面马上要用，而且后面全站都在用。
+    <strong>JSON 就是一种把"数据"写成"纯文本"的通用格式</strong>，规矩少得可怜，你扫一眼就会：
+    <ul>
+      <li><code>{ "键": 值, "键": 值 }</code> —— 花括号括起来的是一个<strong>对象</strong>，里面是一串"键: 值"。就是一个 <code>struct</code>，或者一个 <code>std::map&lt;std::string, ...&gt;</code>；Python 里的 <code>dict</code> 也是这个。</li>
+      <li><code>[ 值, 值, 值 ]</code> —— 方括号括起来的是一个<strong>数组</strong>。就是 <code>std::vector</code>，或者 Python 里的 <code>list</code>。</li>
+      <li>值可以是字符串 <code>"abc"</code>、数字 <code>42</code>、真假 <code>true</code> / <code>false</code>、空值 <code>null</code>，也可以再套一个对象或数组——可以一直往下嵌。</li>
+    </ul>
+    就这些，没了。<strong>但有一件事必须意识到：JSON 说到底<em>只是一段文字</em>。</strong>
+    它没有类型系统、没有指针、没有内存布局——就是一串你用记事本能一个字一个字敲出来的字符。
+    <br>这正是它在这儿出现的原因：<em>模型只认文字</em>（还记得那个 <code>string f(string)</code> 吗）。
+    所以任何有结构的东西，想进模型的眼睛、或者从模型嘴里出来，都得先摊平成文字。JSON 就是大家公认的那张"摊平"用的纸。
+    （把内存里一个对象变成这样一段文字，这个动作叫<strong>序列化</strong>——后面讲主循环时会正式再碰到它一次。把一个 struct 的各个字段拼成一个字符串发出去，干的就是这事。）
+  </div>
+
+  <p>
+    好，现在可以看这两块 JSON 长什么样了。<strong>对象里我给每个字段都加了中文注释</strong>，逐行对着读：
+  </p>
+
+  <pre><code>// 模型这一轮吐出来的回复里，夹着这么一块 —— 这就是一个 tool_use
+{
+  "type": "tool_use",              // 类型标签：这是一次「我想调用工具」的请求
+  "id":   "toolu_01ABC",           // 这次请求的编号，等会儿结果要靠它对上号
+  "name": "Read",                  // 想调清单里的哪个工具（就是那个键名）
+  "input": { "path": "auth.py" }   // 递过去的参数（注意这是一个嵌套的对象）
+}
+
+// harness 真去执行完，把结果打包成一块 tool_result，塞回对话里
+{
+  "type": "tool_result",
+  "tool_use_id": "toolu_01ABC",     // 对应上面那次请求
+  "content": "def login(...): ..."  // Read 真的读出来的那段文件内容
+}</code></pre>
+
+  <div class="note">
+    <strong>把这两块 JSON 记在脑子里，它们等会儿还要出场。</strong>
+    本页最后贴的那段真实 TypeScript 源码里，程序会<em>亲手造出</em>一个上面这样的 tool_result 块——
+    到那里就能看清：源码里那一堆花括号跟这里的 JSON 是同一个东西，只是换了身衣服（TS 的写法可以不给键名加引号）。现在先混个眼熟。
+  </div>
+
+  <p>
+    看清一件事：<strong>tool_use 不是模型"做成"了什么，它只是模型吐出来的、带着 <code>"type": "tool_use"</code> 这个标签的一段文字</strong>——就是那张填好的表单递了出来。
+    真正拿着表单去 <code>open</code> 文件、再把内容包成 tool_result 送回去的，永远是 harness。
+    （这两块在一次<em>完整</em>的 API 请求里具体摆在哪，是 <a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 到底怎么被调用</a> 的正题；那份工具清单本身怎么组织、参数格式怎么描述给模型看，是 <a href="../concepts/03-tool-registry.html">03 · Tool Registry</a> 的正题。）
+  </p>
+
+  <h2>把它落到地上：修好 auth.py 里的那个 bug</h2>
+
+  <p>
+    抽象讲完了，回到开头那个场面，一步一步看 harness 在背后到底忙了些什么。
+    你说的还是那句：<em>"auth.py 里登录有个 bug，帮我修一下。"</em>
+  </p>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>#</th><th>谁在动</th><th>发生了什么</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>1</td><td>harness</td>
+          <td>把你这句话，连同背景（当前在哪个项目、有哪些工具可用、项目规范文件里写了啥……）拼成一大段文字，作为 <code>prompt</code> 喂给模型。<em>模型此刻对你的项目一无所知，全靠这段文字告诉它。</em></td>
+        </tr>
+        <tr>
+          <td>2</td><td>模型</td>
+          <td>续写回来：<em>"我得先看看 auth.py 长什么样。<strong>我想调用 Read 工具，读 auth.py。</strong>"</em> 注意——它只是<strong>说</strong>它想读，它自己读不了。这段话里夹的就是上面那块 tool_use。</td>
+        </tr>
+        <tr>
+          <td>3</td><td>harness</td>
+          <td>看懂了这个请求，于是<strong>真的去打开</strong> auth.py，拿到文件内容，包成 tool_result 拼到对话文字后面，再整段喂回给模型。</td>
+        </tr>
+        <tr>
+          <td>4</td><td>模型</td>
+          <td>现在它"看见"了代码，续写：<em>"哦，第 42 行 <code>if password == stored</code> 是明文比较，这就是那个 bug。<strong>我想调用 Edit 工具，把它改成哈希比较。</strong>"</em></td>
+        </tr>
+        <tr>
+          <td>5</td><td>harness</td>
+          <td><strong>真的去改</strong>那个文件——但在动手之前，先过一道权限检查（这一步非常重要，下一节专门讲）。改完把"改成功了"拼回去喂给模型。</td>
+        </tr>
+        <tr>
+          <td>6</td><td>模型</td>
+          <td><em>"改好了，稳妥起见跑一下测试。<strong>我想调用 Bash 工具，执行 pytest test_auth.py。</strong>"</em></td>
+        </tr>
+        <tr>
+          <td>7</td><td>harness</td>
+          <td><strong>真的去跑</strong>那条命令（起一个子进程、等它跑完、把它打印出来的东西收上来——也就是标准输出 <code>stdout</code>），把终端输出（比如 <code>3 passed</code>）拼回去喂给模型。</td>
+        </tr>
+        <tr>
+          <td>8</td><td>模型</td>
+          <td><em>"测试全过，任务完成。"</em> 这一轮它没有再"想调用"任何工具。</td>
+        </tr>
+        <tr>
+          <td>9</td><td>harness</td>
+          <td>发现模型这一轮没提任何工具请求，判定活干完了，<strong>跳出循环</strong>，把最终答复呈现给你。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>
+    从头到尾看下来，分工清爽得出奇：<strong>每一次"想"都是模型做的，每一次"做"都是 harness 做的。</strong>
+    模型像一个坐在椅子上、蒙着眼、只能动嘴的大脑；harness 是它的眼睛、手和腿。大脑说"帮我读那个文件"，手才真的伸过去。
+  </p>
+
+  <p>
+    还有一件容易被忽略的事：第 3、5、7 步里 harness 每次都把结果<strong>整段对话重新喂了一遍</strong>。
+    这不是偷懒，是没得选——模型断电即忘，第 4 步的它<em>并不记得</em>第 2 步的自己说过什么。
+    你看到的"连贯对话"，其实是 harness 每一轮都把之前发生的一切重新读了一遍给它听。
+    这条对话就这么越滚越长，直到有一天塞不进 context window（还记得吗？就是"它的工作记忆有多大"）——那就是 <a href="../concepts/05-context-state.html">05 · State &amp; Context</a> 要解决的麻烦了。
+  </p>
+
+  <figure>
+    <svg viewBox="0 0 780 300" role="img" aria-label="harness 主循环：喂文字、回意图、执行、拿回结果">
+      <defs>
+        <marker id="f1b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <path class="arrow" d="M390 74 L390 111" marker-end="url(#f1b)"/>
+      <text class="cap" x="390" y="64" text-anchor="middle">用户请求</text>
+
+      <rect class="box" x="40" y="115" width="150" height="62" rx="6"/>
+      <text class="lbl" x="115" y="140" text-anchor="middle">LLM</text>
+      <text class="cap" x="115" y="160" text-anchor="middle">只会想和说</text>
+
+      <rect class="box-hi" x="315" y="115" width="150" height="62" rx="6"/>
+      <text class="lbl-hi" x="390" y="140" text-anchor="middle">harness</text>
+      <text class="cap" x="390" y="160" text-anchor="middle">真正动手的那层</text>
+
+      <rect class="box" x="590" y="115" width="150" height="62" rx="6"/>
+      <text class="lbl" x="665" y="140" text-anchor="middle">真实世界</text>
+      <text class="cap" x="665" y="160" text-anchor="middle">文件 · 终端 · 网络</text>
+
+      <path class="arrow" d="M313 133 L194 133" marker-end="url(#f1b)"/>
+      <text class="cap" x="253" y="123" text-anchor="middle">① 喂给它文字</text>
+      <path class="arrow" d="M192 159 L313 159" marker-end="url(#f1b)"/>
+      <text class="cap" x="253" y="179" text-anchor="middle">② 回一句意图</text>
+
+      <path class="arrow" d="M467 133 L588 133" marker-end="url(#f1b)"/>
+      <text class="cap" x="527" y="123" text-anchor="middle">③ 真去执行</text>
+      <path class="arrow" d="M588 159 L467 159" marker-end="url(#f1b)"/>
+      <text class="cap" x="527" y="179" text-anchor="middle">④ 拿回结果</text>
+
+      <path class="arrow" d="M390 179 L390 222" marker-end="url(#f1b)"/>
+      <text class="cap" x="390" y="242" text-anchor="middle">最终答复给用户</text>
+
+      <text class="cap" x="390" y="282" text-anchor="middle">①②③④ 转完一圈，结果又拼回 ① 再问一次，直到模型说「做完了」</text>
+    </svg>
+    <figcaption>harness 是中间那个枢纽：它是唯一同时能跟"模型"和"真实世界"两边说话的人。</figcaption>
+  </figure>
+
+  <h2>harness 的心脏，其实短得惊人</h2>
+
+  <p>
+    把上面那张图写成伪代码，扫一眼就完事——它真的只有这么点东西：
+  </p>
+
+  <pre><code>// harness 的心脏，去掉细节后就这么点东西
+std::string conversation = 拼好初始文字(用户请求, 项目信息);   // 第 1 步
+
+while (true) {
+    模型回复 reply = call_LLM(conversation);        // 唯一一次「问大脑」
+    if (reply.没有再请求任何工具()) break;          // 循环出口：没有新意图，就是干完了
+
+    for (意图 want : reply.想调用的工具()) {         // 模型只是「想」调用
+        结果 obs = harness_真的执行(want);           // 真正动手的，永远是这一行
+        conversation += 序列化(want) + 序列化(obs);  // 把「想做的」和「做完的」都拼回去
+    }
+}</code></pre>
+
+  <p>
+    两个新词顺手交代掉：
+  </p>
+  <ul>
+    <li><strong><code>obs</code> = observation（观察结果）</strong>：一个动作执行完、从真实世界拿回来的那份反馈——文件内容、命令输出、报错信息，全算 observation。这是 agent 圈的行话，看到 <code>obs</code> 就读成"这一步做完，拿回来了什么"。</li>
+    <li><strong>序列化（serialize）</strong>：刚才讲 JSON 时提过一句，这里正式用上了——<em>把一个对象或一份结果转成一段文字</em>，好塞回那条不断变长的对话里。因为模型只认文字，任何东西想进它的眼睛，都得先变成文字。（反过来把文字解析回对象，叫反序列化。<code>to_string</code>、手拼一段 JSON，干的都是这个活。）</li>
+  </ul>
+
+  <p>
+    请特别盯住这段伪代码里的一件事：整个循环里，<strong>唯一"聪明"的一步是 <code>call_LLM</code></strong>——那是去问大脑。
+    其余每一行都是最普通不过的程序：一个 <code>while</code>、一个 <code>for</code>、字符串拼接、真的去开文件跑命令。
+    这就是本站要反复讲的：<em>harness 一点都不神秘，神秘的是模型；而恰恰因为模型只会吐文字，外面这层朴实的程序才是让一切真正发生的地方。</em>
+  </p>
+
+  <p>
+    这个 <code>while</code> 循环有个正式名字叫 <strong>agent loop</strong>（agent 主循环）。
+    名字拆开看就是字面意思：<em>agent</em> 是前面定下的那个整体（大脑 + 身体，合起来能自己把活干完的那位），
+    <em>loop</em> 就是眼前这个 <code>while</code>；agent loop = <strong>让 agent 转起来的那个循环</strong>，是它的心跳。
+    它在两个真实项目里分别住在
+    <span class="tag tag-cc">ClaudeCode</span> 的 <code>src/query.ts</code> 和
+    <span class="tag tag-cx">Codex</span> 的 <code>core/src/session/turn.rs</code> 里，
+    <a href="../concepts/02-agent-loop.html">02 · Agent Loop</a> 会把真实版本一层层拆开——里面比伪代码多出来的，几乎全是<strong>关卡</strong>，
+    五个词就地交代掉，后面会反复见到：
+    <span class="src">claudecode-src/src/query.ts（1729 行） · codex-src/codex-rs/core/src/session/turn.rs</span>
+  </p>
+  <ul>
+    <li><strong>校验</strong>——模型报上来的那包参数，格式对不对、字段全不全、路径像不像个路径。不合格就不往下走。</li>
+    <li><strong>鉴权</strong>——<em>这个操作到底准不准做</em>。写这个文件、跑这条命令，是允许、是拒绝，还是得停下来问你一句"确定要执行吗"。（说白了就是权限检查，只是这行当里习惯叫鉴权。）</li>
+    <li><strong>沙箱</strong>——把真正的执行关进一个<em>隔离的小环境</em>里跑（能碰的目录、能不能上网，全被卡死）。万一模型真出格，也炸不到你的真实系统。</li>
+    <li><strong>超时</strong>——一条命令跑太久就掐掉，别让整个循环卡死在那儿等。</li>
+    <li><strong>中断</strong>——用户中途按下 Ctrl-C，正在排队的那些工具请求，一个都别执行。（本页末尾那段真实源码，干的正是这件事。）</li>
+  </ul>
+  <p>
+    这几关的共同点：<strong>它们全都长在 harness 这一侧</strong>，模型一关都插不进手。下一节就把这件事钉成一句话。
+  </p>
+
+  <h2>全书的承重墙：模型只产生意图，从不产生效果</h2>
+
+  <p>
+    到这里，前面所有的观察可以压缩成一句话。这句话是整个站点的地基，后面几乎每一页都会以某种形式再撞见它：
+  </p>
+
+  <div class="key">
+    <span class="l">承重墙</span>
+    <strong>模型只产生意图，从不产生效果。</strong><br>
+    模型输出的永远只是一个"我想调用 X"的<em>提议</em>。这个提议和真实世界之间，永远隔着 harness 这道<strong>闸门</strong>。
+    权限、沙箱、追踪、回放——后面所有能力，全是这一条的推论。任何能绕过闸门的路径，会同时击穿这四层。
+  </div>
+
+  <p>
+    "<strong>闸门</strong>"这个比喻值得停一下。想象一道水闸：上游（模型）的水想往下流，但它<strong>自己开不了闸</strong>；
+    放不放、放多少、什么时候放，全由闸门（harness）说了算。这意味着两件事：
+  </p>
+  <ul>
+    <li>模型说"我想 <code>rm -rf /</code>"，它<strong>并不能真的删掉任何东西</strong>——那只是一段文字提议。harness 完全可以在闸门这儿拦下、改写、或者停下来问你一句"这个真的要执行吗"。</li>
+    <li>反过来，一切真实动作<strong>必然从闸门经过</strong>。所以只要守好这一道口子，就能给整个系统装上：<strong>权限检查</strong>（这个操作准不准做）、<strong>沙箱</strong>（万一真出格，也炸不到你的真机）、<strong>追踪</strong>（每一步都留痕）、<strong>回放</strong>（事后能重演一遍）。这四层能力全都建立在"效果只从这一个口子出来"之上。</li>
+  </ul>
+
+  <figure>
+    <svg viewBox="0 0 760 200" role="img" aria-label="闸门：模型只递意图，harness 才施加效果">
+      <defs>
+        <marker id="f1c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <text class="cap" x="380" y="22" text-anchor="middle">模型绕不过闸门——这条直达世界的路不存在</text>
+      <path class="arrow dashed" d="M125 95 C 260 34, 500 34, 635 95"/>
+      <text class="lbl-hi" x="380" y="52" text-anchor="middle">✕</text>
+
+      <rect class="box" x="40" y="95" width="170" height="64" rx="6"/>
+      <text class="lbl" x="125" y="120" text-anchor="middle">模型</text>
+      <text class="cap" x="125" y="142" text-anchor="middle">只会产出「我想调用 X」</text>
+
+      <rect class="box-hi" x="295" y="95" width="170" height="64" rx="6"/>
+      <text class="lbl-hi" x="380" y="120" text-anchor="middle">harness（闸门）</text>
+      <text class="cap" x="380" y="142" text-anchor="middle">校验 · 鉴权 · 沙箱 · 留痕</text>
+
+      <rect class="box" x="550" y="95" width="170" height="64" rx="6"/>
+      <text class="lbl" x="635" y="120" text-anchor="middle">真实世界</text>
+      <text class="cap" x="635" y="142" text-anchor="middle">副作用真的发生</text>
+
+      <path class="arrow" d="M210 127 L293 127" marker-end="url(#f1c)"/>
+      <text class="cap" x="251" y="117" text-anchor="middle">意图</text>
+      <path class="arrow" d="M465 127 L548 127" marker-end="url(#f1c)"/>
+      <text class="cap" x="507" y="117" text-anchor="middle">效果</text>
+    </svg>
+    <figcaption>模型只把"意图"递到闸门口；是否变成真实"效果"，由 harness 决定。虚线那条捷径不存在——这正是安全的全部来源。</figcaption>
+  </figure>
+
+  <div class="note">
+    <strong>为什么要把这一条钉成承重墙？</strong>因为它是判断"一个 harness 设计得好不好"的照妖镜。
+    只要有<em>任何一条</em>路径能让模型直接产生效果、绕过闸门，那么权限系统、沙箱、日志，就会全部同时失效——不是打个折，是一起归零。
+    所以后面会看到，两个真实项目在闸门这一步下了很大功夫：每一次工具调用都被做成一条流水线（找工具 → 校验参数 → 权限检查 → 真正执行 → 结果喂回），任何一关出错都<em>就地包成一段"错误文字"喂回模型</em>，而绝不允许异常直接冲进真实世界。这是 <a href="../concepts/02-agent-loop.html">02 · Agent Loop</a> 和 <a href="../concepts/04-policy-sandbox.html">04 · Policy &amp; Sandbox</a> 的正题。
+  </div>
+
+  <h2>提前偷看一眼真实源码：比喻不只是比喻</h2>
+
+  <p>
+    这一页几乎全是比喻。但"意图 / 效果"的分家在源码里是<strong>有形状的</strong>——它就摆在那儿，是两种实实在在的数据结构：
+    一种装"模型想做什么"，一种装"做完了拿回什么"，两者分得清清楚楚，谁也不会串到谁那边去。
+    下面这段来自 ClaudeCode，做的事很具体：<em>用户按了 Ctrl-C 中断，模型刚刚提出的那几个工具请求，一个都别执行。</em>
+  </p>
+
+  <p>
+    这段代码只有二十来行，但直接贴上来会噎人，所以先花两小节把地基铺平，再上正菜：
+    <strong>（一）</strong>ClaudeCode 手里的一条消息长什么样——会先贴一段<em>类型定义</em>，
+    不然 <code>message.message</code> 这种写法一上来就能把人噎住；
+    <strong>（二）</strong>TS 里"现场造一个对象"的写法（就是前面那种 JSON，换了身衣服），顺手把"<strong>解构</strong>"这个语法也当场演示掉；
+    <strong>（三）</strong>然后上完整函数。
+    <br>
+    <strong>每段代码都整段贴、一行不删，正下方紧跟一张逐符号翻译表——本页不会留下任何没解释的记号。</strong>
+    <br>
+    <em>（看完完整函数，这条源码线就走完了，主线接着往下走。至于"这段代码好像违反了刚才立下的规矩"那笔账——那练的是读源码的功夫，跟 agent / harness 无关，已经挪到<a href="#gotcha">页末的选读附录</a>里去了，不在这儿打断节奏。）</em>
+  </p>
+
+  <h3>铺垫一：一条消息外面套着一层"信封"</h3>
+
+  <p>
+    等下的代码里有这么一句：<code>assistantMessage.message.content</code>。
+    第一次看到 <code>message</code> 里面又有个 <code>message</code>，正常反应是"这是不是打错字了？"——<strong>没打错，它真就是两层。</strong>
+    原因很实在：ClaudeCode 手里的一条消息，是<em>两样东西叠在一起</em>的——
+  </p>
+
+  <ul>
+    <li><strong>外层：ClaudeCode 自己的信封。</strong>它自己要记的账：这条消息是谁发的（<code>type: 'assistant'</code>）、它的唯一编号（<code>uuid</code>）、什么时候产生的（<code>timestamp</code>）、它的上一条是谁（<code>parentUuid</code>）……这些字段<em>纯粹是 harness 自己用的</em>，压根不会发给模型。</li>
+    <li><strong>内层：真正要发给模型 API 的那条消息。</strong>就叫 <code>message</code> 这个字段，里面装的是 API 规定的格式——尤其是 <code>content</code>，也就是这条消息的内容块数组（前面那两块 tool_use / tool_result 的 JSON，就住在这个 <code>content</code> 数组里）。</li>
+  </ul>
+
+  <p>
+    所以 <code>assistantMessage.message.content</code> 读起来就是一句大白话：
+    <em>"把这个信封拆开（<code>.message</code>），拿出里面那条真正的 API 消息，再取它的内容块数组（<code>.content</code>）。"</em>
+    两个点号，对应两层结构——跟 C++ 里 <code>outer.inner.field</code> 完全一回事，没有任何特殊语法。
+  </p>
+
+  <p>
+    源码里的类型定义就是这么写的，一个字段都没多。贴之前先交代两句，读起来会轻松很多：
+  </p>
+
+  <ul>
+    <li>
+      <strong>这段代码<em>不干活</em>。</strong>它不产生任何运行时代码，只是在<strong>描述一条消息的形状</strong>：有哪些字段、各是什么类型。
+      相当于 C++ 里一个只躺在头文件里的 <code>struct</code> 声明、或者一句 <code>using</code> 别名——<em>编译完就化掉了，一个字节都不占</em>。
+      （TS 里的 <code>type</code> 就是个关键字，意思是"给一个形状起个名字"。）
+    </li>
+    <li>
+      <strong>这七行里塞了六个 C++ 里没有、或者长得像但意思完全不同的记号。</strong>
+      最扎眼的是那个 <code>&amp;</code>——<em>先剧透一句：它跟取地址、跟引用、跟按位与，一点关系都没有。</em>
+      先顺着中文注释把大意读一遍，符号看不懂<strong>先别停</strong>，代码正下方那张表会把它们<strong>一个一个</strong>翻译成 C++。
+    </li>
+  </ul>
+
+  <pre><code>export type AssistantMessage = MessageBase &amp; {   // MessageBase 提供 uuid / timestamp / parentUuid 等「信封」字段
+  type: 'assistant'          // 信封上的标签：这是模型说的话
+  message?: {                // ← 里层：真正发给 API 的那条消息
+    content?: unknown        //    ← 内容块数组，tool_use 块就夹在这里面
+    [key: string]: unknown
+  }
+}</code></pre>
+  <span class="src">claudecode-src/src/types/message.ts:32-38（<code>MessageBase</code> 在同文件 6-17 行，含 uuid / parentUuid / timestamp）</span>
+
+  <p>
+    <strong>第一张逐符号翻译表。</strong>上面那七行里，凡是 C++ 里没有、或者长得像但意思不一样的记号，全在这儿，一个不留：
+  </p>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>TS 写法</th><th>C++ 里对应什么</th><th>说明</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>export type X = ...</code></td>
+          <td><code>using X = ...;</code>（或头文件里的 <code>struct X { ... };</code>）</td>
+          <td><code>type</code> 是关键字，意思是"<strong>定义一个类型别名</strong>"——给一个形状起个名字。<code>export</code> = 这个名字允许被别的文件 <code>import</code>（≈ 头文件里对外公开的声明）。整行是<strong>纯类型声明</strong>，编译成 JS 之后一行都不剩，零运行时开销。</td>
+        </tr>
+        <tr>
+          <td><code>A &amp; B</code><br>（交叉类型）</td>
+          <td>≈ <code>struct B : A { ... };</code><br>（字段合并）</td>
+          <td><strong>这就是最容易把人劝退的那个记号，单拎出来说清楚。</strong>在 TS 里，<code>&amp;</code> 出现在<em>类型的位置</em>上时，<strong>既不是取地址、也不是引用、更不是按位与</strong>，而是读作"<strong>并且</strong>"：<code>A &amp; B</code> = "一种<em>同时</em>具备 A 的全部字段<em>和</em> B 的全部字段的东西"。干脆把它读成<strong>字段加法</strong>。<br>所以 <code>MessageBase &amp; { type: 'assistant', ... }</code> 的意思就是：<em>"把 MessageBase 里那些信封字段（uuid / parentUuid / timestamp），和后面花括号里新写的这几个字段，拼成同一个结构体。"</em>C++ 里最接近的做法就是<strong>继承</strong>（或者把字段手抄一遍），效果一样：新类型两边的字段都有。</td>
+        </tr>
+        <tr>
+          <td><code>type: 'assistant'</code><br>（字面量类型）</td>
+          <td>没有直接对应；<br>≈ 一个<strong>只能取这一个值</strong>的<br>常量标签字段（比如一个<br>只有一个取值的枚举）</td>
+          <td>冒号左边是字段名 <code>type</code>，右边本该写<em>一个类型</em>，结果写了个<strong>具体的字符串值</strong> <code>'assistant'</code>——<strong>没写错</strong>：TS 允许<em>把一个具体的值当类型用</em>，意思是"<strong>这个字段的类型是：只能等于 <code>'assistant'</code> 这一个字符串，写别的都不合法</strong>"。<br>它的用处是给结构体钉一个<strong>判别标签</strong>：<em>在结构体里专门放一个字段，写明"我是哪一种"</em>，谁要用它，先看这个字段。程序瞄一眼 <code>type</code>，就知道手里这条消息是模型说的（<code>'assistant'</code>）还是用户说的（<code>'user'</code>），该按哪一种去处理。这个套路在 C++ 里也随处可见：结构体里搁一个标签字段（常见的写法是一个枚举），用之前先看标签。</td>
+        </tr>
+        <tr>
+          <td><code>message?: { ... }</code><br>（可选属性）</td>
+          <td>≈ 一个"<strong>可能压根没有值</strong>"<br>的字段：<br>旁边配一个 <code>bool</code><br>记着"它在不在"，<br>用之前先看那个 <code>bool</code></td>
+          <td>字段名后面那个<strong>问号</strong> = "<strong>这个字段可能压根不存在</strong>"——<strong>照规矩，用之前得先确认它在不在。</strong><br>说得再准一点：TS 的 <code>?</code> 是"<em>这个键可能根本没被写进这个对象里</em>"，硬去读它，拿回来的是 <code>undefined</code>（一个表示"没这东西"的特殊值），再往下点一层就当场崩。所以规矩只有一条，很好记：<strong>先确认在不在，再用。</strong><br><em>（拿好这条规矩——等下铺垫三那段真代码<strong>并没有</strong>照着办。那不是看花眼，<a href="#gotcha">页末的选读附录</a>专门算这笔账；主线上不用管它。）</em></td>
+        </tr>
+        <tr>
+          <td><code>unknown</code></td>
+          <td>一个"<strong>什么都能装、<br>但不先说清楚<br>就不许动</strong>"的盒子</td>
+          <td>"<strong>这里是什么类型我先不说</strong>"的占位符——字段确实有个值，但类型待定。<br>关键在于编译器<strong>看得很死</strong>：<strong>不许直接拿它当数组用、当字符串用</strong>，<strong>必须先把类型收窄（先问清楚它到底是什么）、或者写一句类型断言（嘴上打包票说它是什么），才准碰它</strong>。"用前必须先说清楚"就是 <code>unknown</code> 存在的<em>全部意义</em>，也是它跟"什么都放行"的 <code>any</code> 的唯一区别。<br>C++ 里没有一模一样的东西：<code>void*</code> 也是"什么地址都能存、不转回具体类型就没法用"，方向对，但 <code>void*</code> 只管指针，也拦不住乱转；<code>unknown</code> 是编译器盯着，不说清楚就一个操作都不让做。<br>这里 <code>content</code> 之所以写成 <code>unknown</code> 而不是写死成 <code>ContentBlock[]</code>，是因为 API 那边的内容块花样很多（文字块、tool_use 块、图片块……），作者索性先松着放，用到的时候再断言。<br><em>（这条规矩请拿好——它是<a href="#gotcha">页末那节选读附录</a>要算的另外半笔账。）</em></td>
+        </tr>
+        <tr>
+          <td><code>[key: string]: unknown</code><br>（索引签名）</td>
+          <td>≈ 结构体尾巴上再挂一个<br>字典：<em>键是字符串，<br>值是什么类型都行</em></td>
+          <td>读作："<strong>除了上面明确列出的字段，还允许有任意多个别的字段，键是字符串，值是什么都行。</strong>"<br>为什么需要它？因为真正发给 API 的那条消息还带着 <code>role</code>、<code>model</code>、<code>stop_reason</code>… 一大堆字段，作者不想在这里挨个抄一遍，就用这一行兜底："<em>剩下你还有什么字段我不管，反正我这段代码只用 <code>content</code>。</em>"</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="key">
+    <span class="l">整段翻成 C++ 看一遍</span>
+    把上面六个记号统统换成 C++ 的说法，这段类型定义就没什么神秘的了——<strong>就是一个结构体，继承了一层公共字段，里面又嵌了另一个结构体</strong>：
+    <pre><code>struct MessageBase {                       // ← TS 里那个 MessageBase（信封的公共字段）
+    std::string uuid;                      //    这条消息的编号（harness 自己记账用）
+    std::string parentUuid;                //    它的上一条是谁
+    std::string timestamp;                 //    什么时候产生的
+};
+
+struct ApiMessage {                        // ← 里层：真正要发给模型 API 的那条消息
+    bool has_content;                      // ← content 后面那个问号：这个字段可能压根没有，用之前先看这一位
+    std::vector&lt;ContentBlock&gt; content;     // ← 内容块数组，tool_use 块就住在这儿
+    std::map&lt;std::string, std::string&gt; rest;   // ← [key: string]: unknown（上面没列的字段，一律用这个字典兜住）
+};
+
+struct AssistantMessage : MessageBase {    // ← 这个「继承」就是 TS 里那个 &amp; ：把两边的字段合并起来
+    std::string type = "assistant";        // ← type: 'assistant'（判别标签，只能是这一个值）
+    bool has_message;                      // ← message 后面那个问号：内层这封信本身也可能压根没有
+    ApiMessage message;                    // ← message?: { ... }（内层那封信，字段名就叫 message）
+};
+
+// 于是取内容块就得穿两层，跟 TS 里长得一模一样：
+assistantMessage.message.content</code></pre>
+    （<code>has_content</code> / <code>has_message</code> 这两个 <code>bool</code>，翻译的就是 TS 里那两个问号：<em>一个标志位记着"这个字段到底有没有"，旁边那个字段才装着值。</em>
+    规矩也就一句话：<strong>先看有没有，有才敢用。</strong>
+    最后那个 <code>rest</code> 字典只是示意"上面没列出来的字段都兜在这儿"，值的类型其实不限，这里为了简单一律当成字符串。）
+    <br><br>
+    <strong>一句话记住：外层信封是 harness 自己的账本，内层 <code>message</code> 才是要寄给模型的那封信。</strong>
+    <code>message.message</code> 不是笔误，是"信封上的收件人栏"和"信纸本身"的关系。
+  </div>
+
+  <div class="note">
+    顺便，这个"信封"本身就是承重墙的一个小证据：<strong>harness 记的账（uuid、时间戳、父消息是谁），模型一个字都看不到。</strong>
+    模型只收到内层那封信。谁在信封上写字、谁只能读信纸，权力大小一目了然。
+    信封里还有哪些字段、整条对话最后怎么拼成一次 API 请求，是 <a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 到底怎么被调用</a> 的正题。
+  </div>
+
+  <h3>铺垫二：TS 里"现场造一个对象"，就是前面那种 JSON</h3>
+
+  <p>
+    等下的代码里还有这么一坨，花括号套方括号套花括号，看着挺唬人：
+  </p>
+
+  <pre><code>createUserMessage({
+  content: [
+    { type: 'tool_result', content: errorMessage, is_error: true, tool_use_id: toolUse.id },
+  ],
+})</code></pre>
+
+  <p>
+    别被括号吓到，它其实只有三个知识点，而且<strong>最关键的那个前面已经见过了</strong>：
+  </p>
+
+  <ul>
+    <li>
+      <strong><code>{ 键: 值, 键: 值 }</code> —— 对象字面量。</strong>就是"在这一行当场造一个对象出来"。
+      这跟本页前面那两块 tool_use / tool_result 的 JSON <em>是同一样东西</em>，只是 TS 写法允许键名不加引号：
+      JSON 里写 <code>{"type": "tool_result"}</code>，TS 里写 <code>{ type: 'tool_result' }</code>，一模一样。
+      <br>C++ 里对应什么：<strong>就是"填一个结构体"</strong>——先声明一个变量，再一个字段一个字段赋值：
+      <pre><code>ContentBlock b;              // 先声明一个结构体变量
+b.type     = "tool_result";  // 再一个字段一个字段填
+b.is_error = true;           // 填完的这个 b，就是 TS 那一行花括号当场造出来的东西</code></pre>
+      TS 的对象字面量省事在哪？<em>不用先声明变量，当场就能造出一个匿名对象，直接当值用、直接当参数传。</em>
+      形状上差一点，做的事一模一样：<strong>把一个结构体的几个字段填好。</strong>
+    </li>
+    <li>
+      <strong><code>[ ... ]</code> —— 数组字面量。</strong>方括号里的东西凑成一个数组。
+      上面这个 <code>content: [ {...} ]</code> 就是"<code>content</code> 这个字段是一个数组，数组里眼下只放了<em>一个</em>内容块"。
+      <br>C++ 里对应什么：一个 <code>std::vector&lt;ContentBlock&gt;</code>，眼下只装了一个元素（Python 里就是一个 <code>list</code>）。
+      <br>（为什么非得是数组？因为一条消息可以同时夹好几块内容——一段文字 + 两个 tool_use 块，全塞在这一个 <code>content</code> 数组里。回头看铺垫一那个 <code>.content</code>，它取到的正是这个数组。）
+    </li>
+    <li>
+      <strong><code>f({ ... })</code> —— 把一整个对象当参数传进函数。</strong>
+      TS/JS 里没有"具名参数"这种写法（Python 里 <code>f(a=1, b=2)</code> 那样按名字传参），于是大家约定俗成：<em>参数一多，就打包成一个对象传进去</em>，好处是调用处每个值都自带名字，不用数第几个位置。
+      <br>C++ 里对应什么：等于先定义一个 <code>struct Options</code>（把 <code>content</code>、<code>toolUseResult</code>… 这些字段都放进去），
+      填好一个 <code>Options</code> 变量，再 <code>f(opts)</code> 把它整个传进去——函数只收<strong>一个</strong>参数，参数里装着一堆有名字的字段。
+    </li>
+  </ul>
+
+  <p>
+    把这三条合起来读，上面那坨括号就化开了：<em>"造一条新的 user 消息，它的 content 数组里放一个内容块，这个块的 type 是 tool_result。"</em>
+    ——正是本页前面那块 tool_result JSON，只不过这次是<strong>程序亲手把它造出来</strong>的。
+  </p>
+
+  <h4>顺手把"解构"讲了——它不该只是个名字</h4>
+
+  <p>
+    上面第三条说"把一整个对象当参数传进去"。那么<strong>接住</strong>这个对象的那一头——函数的参数列表——长什么样？
+    这就带出 TS 代码里随处可见的一个语法，叫<strong>解构</strong>（destructuring）。它值得当场演示一遍，光记个名字没用。
+  </p>
+
+  <p>
+    先看最小的例子。<strong>解构，就是在本该写"一个参数名"的地方，改写一对花括号，把对象里的字段<em>按名字</em>拆成一个个局部变量</strong>：
+  </p>
+
+  <pre><code>// 定义：参数位置上写一对花括号 —— 这就是「解构」
+function f({ a, b }: { a: number; b: string }) {
+  //       ^^^^^^^^  ← 解构：把传进来那个对象的 a、b 两个字段，拆成两个局部变量
+  //                 ^^^^^^^^^^^^^^^^^^^^^^^^ ← 冒号后面这块，是在描述「传进来的那个对象」长什么样
+  console.log(a, b)   // 函数体里直接用 a、b，不用写 opts.a、opts.b
+}
+
+// 调用：传进去的是【一个对象】，不是两个参数
+f({ a: 1, b: 'hi' })</code></pre>
+
+  <p>
+    换成 C++ 就一点都不玄了——<strong>解构其实就是一串"按名字取字段"的赋值，只是 TS 允许不把它们写出来</strong>：
+  </p>
+
+  <pre><code>struct Args { int a; std::string b; };
+
+void f(Args opts) {
+    int         a = opts.a;       // ← TS 里 { a, b } 那一对花括号，展开成 C++ 就是这两行：
+    std::string b = opts.b;       //    按【名字】把字段取出来，变成两个局部变量
+    std::cout &lt;&lt; a &lt;&lt; b;          //    往下就直接用 a、b，不用再写 opts.a、opts.b
+}
+
+Args args;                        // 调用处：先填好一个结构体
+args.a = 1;
+args.b = "hi";
+f(args);                          // 再把它整个传进去（TS 那边写成 f({ a: 1, b: 'hi' })）</code></pre>
+
+  <p>
+    所以 <code>{ a, b }</code> 里没有任何魔法，它就是上面那两行赋值的简写。
+    <strong>要记住的只有一句：解构是<em>按名字</em>对号入座的</strong>——花括号里写的名字必须跟对象里的键名一字不差地对上，
+    但先后顺序无所谓，也可以只拆其中几个、剩下的不管。
+  </p>
+
+  <div class="note">
+    <strong>C++ 那边没有"照着名字自动拆字段"的写法</strong>，所以对着 TS 的解构，能做的就是老老实实写上面那两行：
+    <code>int a = opts.a;</code>、<code>std::string b = opts.b;</code>——按名字把字段取出来，各自变成一个局部变量。
+    <em>解构没有别的含义，它就是这两行的简写。</em>看到一对花括号长在参数位置上，心里念一句"这是在按名字拆字段"，就可以往下读了。
+  </div>
+
+  <p>
+    解构不止能用在参数上，普通变量赋值一样能用：
+  </p>
+
+  <pre><code>const { type, id } = toolUse
+// 完全等价于下面两行：
+//   const type = toolUse.type
+//   const id   = toolUse.id</code></pre>
+
+  <p>
+    好，现在看<strong>真东西</strong>。ClaudeCode 里的 <code>createUserMessage</code> 就是这么写的——
+    调用方甩过来一个对象，函数签名用解构把里面的字段一个个接住：
+  </p>
+
+  <pre><code>export function createUserMessage({
+  content,                    // ← 从这儿开始，这一对花括号里的每个名字，
+  isMeta,                     //    都是从「调用方传进来的那个对象」里按名字拆出来的
+  isVirtual,
+  toolUseResult,
+  uuid,
+  sourceToolAssistantUUID,
+  // …（真实签名里一共十几个可选字段，为了看清「解构」这个形状，这里只留了六个）
+}: {
+  content: string | ContentBlockParam[]   // ← 冒号后面这一整块，才是在描述那个对象的类型
+  isMeta?: true                           //    每个字段的名字、类型、可选与否
+  isVirtual?: true
+  toolUseResult?: unknown
+  // …
+}) {
+  // 函数体里可以直接用 content、isMeta、toolUseResult …… 就像普通局部变量
+}</code></pre>
+  <span class="src">claudecode-src/src/utils/messages.ts:460-475（<code>export function createUserMessage({</code> 在 460 行；参数列表一路排到 475 行的 <code>}: {</code>，后面跟的是它的类型）</span>
+
+  <div class="note">
+    <strong>这段签名里冒出一个本页还没翻译过的记号：<code>|</code>。就地补上，不留到后面。</strong>
+    <ul>
+      <li>
+        <code>content: string | ContentBlockParam[]</code> —— 这里的 <code>|</code> <strong>不是按位或</strong>。
+        它长在<em>类型的位置</em>上（冒号右边），意思是"<strong>或者</strong>"：
+        <em>这个字段要么是一个字符串，要么是一个内容块数组，二者取其一。</em>行话叫<strong>联合类型</strong>（union type）。
+        <br>换成大白话：这是一个"<strong>里面装的可能是这一种、也可能是那一种</strong>"的值，
+        <strong>用它之前，得先问清楚现在装的到底是哪一种</strong>（比如先判断一句"它是不是字符串"）。
+        C++ 里最土、也最好懂的办法就是自己搭一个：一个 <code>struct</code>，里面放一个<em>标签字段</em>（说明现在装的是哪一种）加上两种可能的数据，
+        谁要用，先看标签。这种结构的老名字就叫<strong>带标签的联合体</strong>——跟 TS 这个 <code>|</code> 是同一个念头。
+        <br>顺手跟前面那个 <code>&amp;</code> 凑成一对记住：<strong><code>&amp;</code> 是"并且"</strong>（两边的字段<em>都</em>要有，字段加法），
+        <strong><code>|</code> 是"或者"</strong>（两种形状里<em>挑一种</em>）。
+      </li>
+    </ul>
+    这段签名里其余的记号早就翻译过了，不再重复：<code>?:</code> 是"这个字段可能压根不存在"，
+    <code>unknown</code> 是"这里是什么类型我先不说，用前必须先说清楚"——两条都在<em>铺垫一</em>那张表里。
+  </div>
+
+  <p>
+    对照着看就全通了：调用处写 <code>createUserMessage({ content: [...], toolUseResult: ... })</code>——甩过去<strong>一个对象</strong>；
+    函数这头用 <code>{ content, toolUseResult, ... }</code> 把它<strong>按名字拆开</strong>接住。
+    十几个可选字段，谁都不用数"这是第几个参数"，全靠名字对号入座。
+    <em>这就是"解构"的全部内容——它不是一个需要背的名词，就是上面那几行"按名字取字段"的简写。</em>
+  </p>
+
+  <h3>铺垫三：上完整代码</h3>
+
+  <p>
+    地基铺完了，上代码。<strong>这里贴的是这个函数的<em>全部</em>，从函数签名到最后一个括号，一行没删</strong>——
+    这一点很重要，因为里面有个叫 <code>errorMessage</code> 的变量，如果从中间开始贴，它就像凭空冒出来的；
+    看到完整签名，它的来路立刻就清楚了：<strong>它是这个函数的第二个参数</strong>，由调用方传进来。
+  </p>
+
+  <p>
+    先把这个函数干的两件事摆出来，带着答案去看符号会轻松很多：
+    <strong>（一）</strong>把模型这几条回复里所有的 tool_use 块（= 它提出的意图）挑出来；
+    <strong>（二）</strong>给每一个意图<em>凭空捏造</em>一条"已中断"的 tool_result 塞回对话里——工具压根没执行，但对话里看起来"有来有回"。
+  </p>
+
+  <div class="note">
+    <strong>提前给第一行打个招呼：<code>function*</code> 后面那个星号，<em>不是指针</em>。</strong>
+    在 C/C++ 里 <code>*</code> 基本只意味着指针或解引用；这里跟指针一丁点关系都没有，那根弦可以先松掉。
+    <br><br>
+    带星号的 <code>function*</code> 在 TS/JS 里叫<strong>生成器函数</strong>：它不像普通函数那样"一口气跑完、<code>return</code> 一个结果就完事"，
+    而是能跑到一半<strong>停住</strong>、往外<strong>交出一个值</strong>（代码里那个 <code>yield</code> 就是在交），
+    等外面的人来要下一个时，再<strong>从上次停的地方接着跑</strong>。
+    所以它交出来的<em>不是一个值，是一串值——而且是问一次、给一个</em>。
+    <br>
+    最好懂的参照物是<strong>逐行读文件</strong>——就是同一个形状：
+    <pre><code>while (std::getline(file, line)) {   // 每问一次，给一行
+    ...                              // 文件自己记着「读到哪儿了」，下次接着往下读
+}</code></pre>
+    生成器函数就是这个形状：<em>每被要一次值，它才往前跑一段、交出一个值，然后停在原地等下一次。</em>
+    区别只在于这里记着"进度"的不是文件，而是函数自己——它记着上次跑到了第几行。
+    <br>（Python 里函数体带 <code>yield</code> 的那种写法，就是同一个东西。眼下把上面 <code>getline</code> 的形状揣着，就足够往下读了。）
+    <br><br>
+    <strong>现在只要揣着这一句就够往下读了：<em>"这个函数会陆陆续续交出好几条新消息，一次一条。"</em></strong>
+    代码正下方那张翻译表的头两行会把 <code>function*</code> 和 <code>yield</code> 讲透；
+    <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · TS / Rust 语法速览</a> 里还有一整节专门讲它——因为整个 agent loop 就是拿它写出来的，躲不掉。
+  </div>
+
+  <pre><code>function* yieldMissingToolResultBlocks(
+  assistantMessages: AssistantMessage[],   // 参数1：模型刚说的那些消息（一个数组）
+  errorMessage: string,                    // 参数2：★ 就是它 —— 要塞回去的那句错误说明，调用方传进来的
+) {
+  for (const assistantMessage of assistantMessages) {
+    // 从这条 assistant 消息里，挑出所有的 tool_use 块（= 模型提出的意图）
+    const toolUseBlocks = assistantMessage.message.content.filter(
+      content =&gt; content.type === 'tool_use',
+    ) as ToolUseBlock[]
+
+    // 给每一个意图，凭空造一个「已中断」的 tool_result 塞回去（= 假装执行过了，但其实什么都没做）
+    for (const toolUse of toolUseBlocks) {
+      yield createUserMessage({
+        content: [
+          {
+            type: 'tool_result',
+            content: errorMessage,        // ← 参数2 在这儿被用上：把那句错误说明当作「执行结果」
+            is_error: true,               // ← 告诉模型：这个结果是个错误
+            tool_use_id: toolUse.id,      // ← 靠 id 和上面那个意图配对
+          },
+        ],
+        toolUseResult: errorMessage,      // harness 自己记账用的字段（在「信封」上，不发给模型）
+        sourceToolAssistantUUID: assistantMessage.uuid,  // 记下这个结果是回应哪条消息的（也在信封上）
+      })
+    }
+  }
+}</code></pre>
+  <span class="src">claudecode-src/src/query.ts:123-149（完整函数，未截断）</span>
+
+  <div class="note">
+    <strong><code>errorMessage</code> 到底是哪句话？</strong>——由调用方决定，代码里有三处调用它。
+    最典型的一处是用户按下 Ctrl-C 中断时，传进来的是一个常量：
+    <pre><code>export const INTERRUPT_MESSAGE_FOR_TOOL_USE =
+  '[Request interrupted by user for tool use]'</code></pre>
+    <span class="src">claudecode-src/src/utils/messages.ts:208-209；调用点见 query.ts:900、984、1025</span>
+    也就是说，模型下一轮读到的"工具执行结果"，字面上就是这么一句<em>"[请求被用户中断了]"</em>。
+    工具<strong>一次都没跑</strong>，但在模型眼里，它请求的每个工具都规规矩矩地"有了结果"——只不过结果是"被中断"。
+    <br><br>
+    另外注意 query.ts:984 那处调用的用途更妙：它防的是<em>程序自己出 bug</em>——万一 harness 已经把 tool_use 块吐出去了、却因为异常没能吐出对应的 tool_result，
+    对话就会缺一块、下一次请求直接被 API 打回。这个函数就是来<strong>补齐窟窿</strong>的（函数名 <code>yieldMissing…</code> 里的 Missing 就是这个意思）。
+  </div>
+
+  <p>
+    <strong>第二张逐符号翻译表。</strong>（第一张在<em>铺垫一</em>，管的是那段类型定义里的 <code>&amp;</code>、<code>?:</code>、<code>[key: string]</code> 那几个记号——
+    那笔账已经在那儿结清了，这里不再重复。）
+    这个函数里凡是 C++ 里没有、或者长得像但意思不一样的记号，全在下表，一个不留——头两行就是刚才那个星号，以及它的搭档 <code>yield</code>：
+  </p>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>TS 写法</th><th>C++ 里对应什么</th><th>说明</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>function* f(...)</code></td>
+          <td>C++ 里没有现成写法；<br>形状最接近的是<br><code>while (getline(f, line))</code><br>那种「问一次，给一个」</td>
+          <td><strong>那个星号，再说一遍：不是指针。</strong>带星号的是<strong>生成器函数</strong>：它不像普通函数那样"一口气跑完、返回一个值"，而是能跑到一半<em>停住</em>、<em>交出一个值</em>、等下次被要值时再<em>从断点接着跑</em>。所以它交出来的不是一个值，是<strong>一串值，一次一个</strong>——就像逐行读文件，每问一次给一行，进度它自己记着。（Python 里函数体带 <code>yield</code> 的写法，就是同一个东西。）<a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3</a> 专门讲它，因为整个 agent loop 就是拿它写的。</td>
+        </tr>
+        <tr>
+          <td><code>yield x</code></td>
+          <td>C++ 里没有直接对应</td>
+          <td><code>function*</code> 的搭档，就是上面那个"<strong>交出一个值，然后就地冻住</strong>"的动作。这里每 <code>yield</code> 一次，就往对话流里交出一条新造的消息，然后函数<em>原地冻结</em>，等外面的循环再来要下一条时才解冻、接着跑。<em>（普通函数的 <code>return</code> 是"交出结果并死掉"；<code>yield</code> 是"交出结果但活着，随时能续上"。）</em></td>
+        </tr>
+        <tr>
+          <td><code>xs: AssistantMessage[]</code></td>
+          <td><code>std::vector&lt;AssistantMessage&gt; xs</code></td>
+          <td>类型标注写在冒号<em>后面</em>，跟 C++ 正好反过来（C++ 是"类型 名字"，TS 是"名字: 类型"）。<code>T[]</code> 就是"T 的数组"。</td>
+        </tr>
+        <tr>
+          <td><code>const x = ...</code></td>
+          <td><code>const auto x = ...;</code></td>
+          <td>声明一个不可重新赋值的局部变量，类型让编译器自己推。TS 里的变量声明基本只用 <code>const</code>（不变）和 <code>let</code>（可变）。</td>
+        </tr>
+        <tr>
+          <td><code>a.message.content</code></td>
+          <td><code>a.message.content</code>（一模一样）</td>
+          <td><strong>不是笔误</strong>：两个点号 = 穿过两层结构体。外层是 ClaudeCode 自己的"信封"（type/uuid/timestamp），里层的 <code>message</code> 字段才是真正要发给 API 的那条消息，<code>content</code> 是它的内容块数组。详见上面<em>铺垫一</em>。</td>
+        </tr>
+        <tr>
+          <td><code>.filter(...)</code></td>
+          <td>一个 <code>for</code> 循环：<br>挨个看，合格的<br><code>push_back</code> 进新数组</td>
+          <td>数组自带的方法：<strong>遍历一遍，把满足条件的元素挑出来，返回一个新数组</strong>（原数组不动）。这里就是"从这条消息的所有内容块里，挑出 tool_use 那些"。<br>手写成 C++ 就三行：新开一个 <code>vector</code>，<code>for</code> 一遍原数组，条件成立就 <code>push_back</code>。（标准库里现成的那个叫 <code>std::copy_if</code>；Python 里叫 <code>filter</code>。）<br><em>这个"筛出一个新数组"的形状记一下，<a href="#gotcha">页末的选读附录</a>要拿它解释那个 <code>as</code> 为什么长在括号外面。</em></td>
+        </tr>
+        <tr>
+          <td><code>content =&gt; ...</code></td>
+          <td>就地写一个没名字的小函数<br>（C++ 里的 lambda）：<br><code>[](const ContentBlock&amp; content)<br>{ return ...; }</code></td>
+          <td><strong>lambda</strong>：<em>就地写一个小函数，不给它起名字，写完当场传出去用</em>。<code>=&gt;</code> 左边是参数，右边是这个小函数要返回的那个表达式——不用写 <code>return</code>，也不用写花括号。<code>content</code> 只是形参名，指"当前正在检查的那个内容块"。<br>整句读出来就是：<em>"给我一个内容块，我回答你它的 <code>type</code> 是不是 <code>'tool_use'</code>。"</em><code>.filter</code> 拿着这个小函数，挨个块问一遍，答"是"的才留下。</td>
+        </tr>
+        <tr>
+          <td><code>===</code></td>
+          <td>≈ C++ 的 <code>==</code></td>
+          <td><strong>严格相等</strong>：值和类型都得一样，不做任何隐式转换。为什么要多一个等号？因为 JS/TS 还有个宽松的 <code>==</code>，会先偷偷做类型转换（比如 <code>0 == '0'</code> 居然是真），坑太多，所以业界的规矩是<em>一律写 <code>===</code></em>。直接把它读成 C++ 里那个老实巴交的 <code>==</code> 就行。</td>
+        </tr>
+        <tr>
+          <td><code>as ToolUseBlock[]</code></td>
+          <td>≈ 一句"<strong>我保证它是<br>这个类型</strong>"的强制转换<br>（C++ 里的 <code>static_cast</code>）</td>
+          <td>类型断言："编译器别管了，我保证这堆东西的类型是 ToolUseBlock 数组。"<em>只在编译期哄类型检查器，运行时一行代码都不生成</em>——连一次真正的转换都没有，纯粹是句嘴上保证。<br><em>（它为什么套在 <code>.filter(...)</code> 的<strong>结果</strong>外面，而不是套在 <code>content</code> 身上？这是个好问题，<a href="#gotcha">页末的选读附录</a>专门回答。）</em></td>
+        </tr>
+        <tr>
+          <td><code>for (const x of arr)</code></td>
+          <td><code>for (const auto&amp; x : arr)</code></td>
+          <td>范围 for，逐个遍历数组元素。注意是 <code>of</code> 不是 <code>in</code>（<code>in</code> 遍历的是下标，是另一回事）。</td>
+        </tr>
+        <tr>
+          <td><code>{ type: 'tool_result', is_error: true }</code></td>
+          <td><code>Block b;</code><br><code>b.type = "tool_result";</code><br><code>b.is_error = true;</code></td>
+          <td><strong>对象字面量</strong>：当场造一个匿名对象。跟前面那块 tool_result JSON 是同一样东西，只是键名可以不加引号。C++ 里就是<strong>填一个结构体</strong>——声明一个变量、把字段逐个赋上去（<em>铺垫二</em>里手写过一遍：<code>Block b; b.type = "tool_result"; b.is_error = true;</code>）。TS 省事的地方是：<em>连变量都不用先声明，当场造出来直接用</em>。</td>
+        </tr>
+        <tr>
+          <td><code>content: [ {...} ]</code></td>
+          <td><code>std::vector&lt;Block&gt;{ Block{...} }</code></td>
+          <td><strong>数组字面量</strong>：方括号造一个数组。这里 <code>content</code> 是数组，因为一条消息可以夹好几个内容块；眼下只放了一个。</td>
+        </tr>
+        <tr>
+          <td><code>createUserMessage({ ... })</code></td>
+          <td>先填好一个<br><code>Options</code> 结构体，<br>再 <code>createUserMessage(opts)</code></td>
+          <td><strong>把一整个对象当参数传</strong>。TS 没有具名参数语法，参数一多就打包成对象传，好处是每个值自带名字、不用数第几个位置。函数那边用<strong>解构</strong>把字段一个个按名字接住——那个语法长什么样，<em>铺垫二末尾已经连真实签名一起演示过了</em>。<span class="src">utils/messages.ts:460-475</span></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>
+    <strong>两张表加起来，这一页贴过的每一个 TS 记号都翻译完了。</strong>
+    符号扫清了。现在回到这个函数本身——它到底在说什么。
+  </p>
+
+  <h3 id="after-gotcha">这段代码到底在说什么</h3>
+
+  <p>
+    它有三个点，每一个都是本页承重墙的实证：
+  </p>
+  <ul>
+    <li><strong>模型的意图被当成数据过滤出来</strong>——一个 <code>filter</code>，挑出所有 <code>type === 'tool_use'</code> 的块。这印证了前面那句话：意图就是一段带标签的数据，不是什么已经发生的事。真要不理它，一个 <code>if</code> 就跳过去了。</li>
+    <li><strong>harness 可以直接不执行</strong>，还照样凭空编一个 tool_result 塞回去（"这次被用户打断了"）。模型完全无从分辨——它看到的永远只是文字。这就是闸门的实权：<em>执行与否、结果是什么，全由 harness 说了算。</em>这段代码里，那个"结果"甚至就是一句 <code>'[Request interrupted by user for tool use]'</code>，一个工具都没碰。</li>
+    <li>每个 tool_result 都带着 <code>tool_use_id</code> 跟对应的意图配对，跟你前面看到的那两块 JSON 一模一样——纸面上的比喻，到源码里就是这一行 <code>tool_use_id: toolUse.id</code>。</li>
+  </ul>
+
+  <div class="note">
+    <strong>源码这一段到此为止，主线继续。</strong>
+    刚才读那个函数时，心里如果硌了一下——<em>"<code>message?:</code> 明明是可选字段，怎么抬手就 <code>.message.content</code> 一路点下去了？"</em>——
+    那说明<strong>前面那两条规矩你记准了</strong>：这段代码确实没守规矩。这笔账要拿三条源码证据来算，
+    已经<a href="#gotcha">挂在页末的选读附录</a>里了。<strong>它练的是读源码的功夫，不是 agent / harness 的知识，不看不影响本页任何结论。</strong>
+  </div>
+
+  <h2 id="agent-again">回头把 agent 这个词说透</h2>
+
+  <p>
+    前面给过一个够用的定义：agent = LLM + harness，合起来转起来的整体。主循环已经看过了，可以把它说得更实一点，
+    顺便回答一个真问题：<em>凭什么 ChatGPT 网页版那种一问一答不叫 agent，而开头那个"自己修 bug"的东西就叫？</em>
+  </p>
+
+  <div class="key">
+    <span class="l">agent</span>
+    <strong>agent = 大脑（LLM）+ 身体和环境（harness），合起来那个"能自己一步步把活干完"的整体。</strong><br>
+    "agent"直译是"能自主行动的主体"（法律上的"代理人"也是这个词——你委托他去办事，他自己拿主意办完）。<br>
+    关键差别在<strong>那个循环</strong>：普通聊天是"你问一句、它答一句"，答完就停，每一步都得你推一把；
+    而当模型能<em>连续地</em>读文件、跑命令、看结果、再自己决定下一步该干嘛——中间不用你插手——它就有了那么点"自主性"。
+    <strong>让它拥有自主性的，不是模型变聪明了，而是外面那个 <code>while</code> 循环。</strong>把循环拆了，它立刻退回成一个只会说话的聊天机器人。<br>
+    所以：<strong>agent 是你从外面看到的那个"会自己干活的 AI"；harness 是藏在它里面、真正让它转得起来的那套工程。</strong>
+    本站几乎不谈模型本身（那是另一门学问），我们盯的是 harness。
+  </div>
+
+  <h2>harness 里到底有哪几块？（预告目录）</h2>
+
+  <p>
+    最后给你一张全局地图。前面那个 <code>while</code> 循环是骨架，但一个能扛住真实生产环境的 harness，会在骨架周围长出九个组件。
+    这里只要<strong>扫一眼、混个脸熟</strong>就够了——现在完全不用点进去，后面每一块都有一整页展开讲。
+    它们大致按"什么时候被决定"分成三档：
+  </p>
+
+  <figure>
+    <svg viewBox="0 0 760 250" role="img" aria-label="九大组件按契约层、运行时层、反馈层分三档">
+      <defs>
+        <marker id="f1d" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <text class="cap" x="120" y="26" text-anchor="middle">跑起来之前定好</text>
+      <text class="cap" x="380" y="26" text-anchor="middle">跑的过程中</text>
+      <text class="cap" x="640" y="26" text-anchor="middle">跑完之后</text>
+
+      <rect class="box" x="20" y="40" width="200" height="150" rx="6"/>
+      <text class="lbl" x="120" y="62" text-anchor="middle">契约层</text>
+      <text class="cap" x="120" y="90" text-anchor="middle">01 Task Spec　目标与预算</text>
+      <text class="cap" x="120" y="114" text-anchor="middle">03 Tool Registry　工具清单</text>
+      <text class="cap" x="120" y="138" text-anchor="middle">04 Policy &amp; Sandbox</text>
+      <text class="cap" x="120" y="158" text-anchor="middle">闸门上的两把锁</text>
+
+      <rect class="box-hi" x="260" y="40" width="240" height="150" rx="6"/>
+      <text class="lbl-hi" x="380" y="62" text-anchor="middle">运行时层</text>
+      <text class="cap" x="380" y="88" text-anchor="middle">02 Agent Loop　主循环（心脏）</text>
+      <text class="cap" x="380" y="110" text-anchor="middle">05 State &amp; Context　别失忆</text>
+      <text class="cap" x="380" y="132" text-anchor="middle">06 Error &amp; Recovery　别打转</text>
+      <text class="cap" x="380" y="154" text-anchor="middle">07 Termination &amp; Human　何时停</text>
+      <text class="cap" x="380" y="176" text-anchor="middle">08 Orchestration　子 agent</text>
+
+      <rect class="box" x="540" y="40" width="200" height="150" rx="6"/>
+      <text class="lbl" x="640" y="62" text-anchor="middle">反馈层</text>
+      <text class="cap" x="640" y="92" text-anchor="middle">09 Tracing &amp; Eval</text>
+      <text class="cap" x="640" y="114" text-anchor="middle">全程录像 · 复盘 · 打分</text>
+      <text class="cap" x="640" y="140" text-anchor="middle">唯一的「元」组件</text>
+
+      <path class="arrow" d="M222 115 L258 115" marker-end="url(#f1d)"/>
+      <path class="arrow" d="M502 115 L538 115" marker-end="url(#f1d)"/>
+      <path class="arrow dashed" d="M640 192 C 640 232, 120 232, 120 194" marker-end="url(#f1d)"/>
+      <text class="cap" x="380" y="243" text-anchor="middle">录下来的东西反过来改进整套 harness</text>
+    </svg>
+    <figcaption>九大组件的一张速览：契约层先定规矩，运行时层照着跑，反馈层站在旁边全程录像。</figcaption>
+  </figure>
+
+  <h3>契约层 · 跑起来之前就定好的</h3>
+  <div class="grid">
+    <a class="card" href="../concepts/01-task-spec.html">
+      <div class="n">01</div><div class="t">Task Spec</div>
+      <div class="d">这次到底要干成什么、有哪些红线、烧到多少就收手（"预算"= 最多花多少 token、最多跑几轮）——先把"目标"和"何时算完"写清楚。</div>
+    </a>
+    <a class="card" href="../concepts/03-tool-registry.html">
+      <div class="n">03</div><div class="t">Tool Registry</div>
+      <div class="d">就是前面那份"菜单"、那张"工具名 → 函数"的注册表：有哪些工具、每个怎么用、参数长什么样。清单越长，越占模型的注意力，也越费钱。</div>
+    </a>
+    <a class="card" href="../concepts/04-policy-sandbox.html">
+      <div class="n">04</div><div class="t">Policy &amp; Sandbox</div>
+      <div class="d">闸门上的两把锁：门禁名单（哪些操作允许）+ 防爆沙箱（万一真出格，也炸不到你的真实系统）。</div>
+    </a>
+  </div>
+
+  <h3>运行时层 · 跑的过程中</h3>
+  <div class="grid">
+    <a class="card" href="../concepts/02-agent-loop.html">
+      <div class="n">02</div><div class="t">Agent Loop</div>
+      <div class="d">就是本页那个"喂文字 → 回意图 → 执行 → 再喂"的主循环，harness 的心脏。</div>
+    </a>
+    <a class="card" href="../concepts/05-context-state.html">
+      <div class="n">05</div><div class="t">State &amp; Context</div>
+      <div class="d">对话每轮都要整段重喂，越滚越长，总有一天塞不进 context window。到时候得压缩、外存——否则就是失忆。</div>
+    </a>
+    <a class="card" href="../concepts/06-error-recovery.html">
+      <div class="n">06</div><div class="t">Error &amp; Recovery</div>
+      <div class="d">工具报错时，把错误翻译成一段模型看得懂的文字喂回去；还得防它对着同一个错误原地打转。</div>
+    </a>
+    <a class="card" href="../concepts/07-termination-human.html">
+      <div class="n">07</div><div class="t">Termination &amp; Human</div>
+      <div class="d">循环什么时候该停？人想插一句话、想批准或否决某个动作，怎么优雅地接进来？</div>
+    </a>
+    <a class="card" href="../concepts/08-orchestration.html">
+      <div class="n">08</div><div class="t">Orchestration</div>
+      <div class="d">活太大就开一个"子 agent"分头干。它的本质不是角色扮演，而是另开一块干净、独立的上下文。</div>
+    </a>
+  </div>
+
+  <h3>反馈层 · 跑完之后</h3>
+  <div class="grid">
+    <a class="card" href="../concepts/09-tracing-eval.html">
+      <div class="n">09</div><div class="t">Tracing &amp; Eval</div>
+      <div class="d">每一步都记下来，用来复盘、评测，再反过来改进 harness 本身。九块里唯一一个"元"（meta）组件。</div>
+    </a>
+  </div>
+
+  <div class="note">
+    <strong>那个"元"（meta）是什么意思，为什么只有它一个？</strong>
+    其余八个组件都在"干活"——拼提示、调工具、管记忆、拦权限、决定何时收手，全都直接参与把你这次的任务办完。
+    Tracing &amp; Eval 不一样：它自己不下场，而是<em>站在旁边盯着</em>其余八个干活，把每一步录下来，事后拿这些记录去复盘、打分、回头改进整套 harness。
+    <strong>一个"关于其它组件的组件"、一套"盯着系统本身的系统"，就叫"元"。</strong>
+    （"元数据"（metadata）里的"元"是同一个意思：<em>描述数据的数据</em>——文件内容是数据，文件的大小和修改时间就是元数据。共同点都是"高出一层、对着别的东西下手"。）
+  </div>
+
+  <div class="note">
+    <strong>不用急着记这九块。</strong>现在你只要有个整体印象：<strong>harness ≈ 一个主循环 + 围着它长出来的九个组件</strong>。
+    想先看清这九块在两个真实项目里各自摆在哪、<span class="tag tag-cc">ClaudeCode</span> 的一条主链和
+    <span class="tag tag-cx">Codex</span> 的上百个 <strong>crate</strong> 差在哪，翻
+    <a href="../foundations/f4-two-architectures.html">前置4 · 两个项目的架构地图</a>。
+    <br><br>
+    <strong>（<code>crate</code> 是什么？）</strong>Codex 是 Rust 写的，而 <strong>crate 是 Rust 里的打包单位</strong>，
+    可以先粗暴地读成"<em>一个库、一个包</em>"：一个 crate 独立编译、有自己的名字，可以被别的 crate 依赖。
+    C++ 里没有语言级的对应物（C++ 只有头文件和链接），最接近的类比是"<strong>一个 CMake target / 一个 <code>.a</code> 静态库 + 它对外的那组头文件</strong>"。
+    Codex 把整个项目切成了上百个这样的小包；ClaudeCode 是 TypeScript 写的，主干几乎全挤在一条 <code>query.ts</code> 里——
+    <em>这两种极端的对比，正是前置4 那一页要讲的。</em>
+    （Rust 的语法本身留到 <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3</a> 讲，这里知道 crate 是"包"就够用了。）
+  </div>
+
+  <h2>这一页只需要带走三句话</h2>
+  <ol>
+    <li><strong>LLM 本身只会文字接龙</strong>——读不了文件、跑不了命令、记不住上一次，是个没有副作用、没有全局状态的纯函数 <code>string f(string)</code>（那点随机性来自采样，把种子当成第二个入参，它还是纯函数）。</li>
+    <li><strong>让它"真能干活"的是外面那层程序，叫 harness</strong>：把请求拼成文字喂进去、把模型想做的事真的做掉、结果再拼回去，一圈一圈转，直到它说做完了。这层里唯一"聪明"的一步是去问模型，其余全是最普通的程序。这个循环叫 agent loop；转起来的整体叫 agent。</li>
+    <li><strong>承重墙：模型只产生意图，harness 才产生效果。</strong>两者之间永远隔着 harness 这道闸门。全站后面所有的源码细节，说到底都是在这道闸门上做文章。</li>
+  </ol>
+
+  <h2 id="gotcha">附录（选读）· 那段代码好像违反了刚才立下的规矩</h2>
+
+  <div class="note">
+    <strong>先交代这一节的性质：它是附录，主线在上面已经讲完了。</strong>
+    这里练的是<em>读源码</em>的功夫——怎么从源码本身看出"这一行在欠债、欠的是哪一笔"。
+    这个本事读真实项目时很值钱，但它<strong>不是 agent / harness 的知识</strong>：
+    <strong>整节跳过，本页的结论一条都不会漏</strong>，直接翻到 <a href="#next">下一站</a> 就行。
+  </div>
+
+  <div class="key">
+    <span class="l">先给结论</span>
+    <strong>那段代码确实没守规矩。既不是理解错了，也不是我们讲错了：是这一行在欠债。</strong>
+    它之所以能安然无恙地跑着，是因为这个项目<em>把类型检查的严格档位关掉了</em>，而且<em>压根就不跑类型检查器</em>——
+    违规的写法没人管，自然照样跑。
+    <br>
+    <em>结论就这一句。</em>下面是从源码里挖出来的三条证据，一条一条摆给你看。
+    <strong>只想要结论的，读到这儿就可以停——直接去 <a href="#next">下一站</a>。</strong>
+  </div>
+
+  <p>
+    先把话题拉回来：说的是<em>铺垫三</em>那个函数（<code>query.ts:129</code>）里的这一句——
+  </p>
+
+  <pre><code>const toolUseBlocks = assistantMessage.message.content.filter(
+  content =&gt; content.type === 'tool_use',
+) as ToolUseBlock[]</code></pre>
+
+  <p>
+    读得仔细的话，当时看到它心里多半已经硌了一下。因为它跟<em>铺垫一</em>那张表里立下的两条规矩，是<strong>正面撞车</strong>的：
+  </p>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>第一张表里立下的规矩</th><th>query.ts:129 那行实际怎么干的</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>message?:</code> 是<strong>可选</strong>字段——照规矩，<strong>用之前得先确认它在不在</strong>。</td>
+          <td>直接 <code>.message.content</code> 一路点下去，<strong>没有任何判空</strong>。</td>
+        </tr>
+        <tr>
+          <td><code>content</code> 的类型是 <code>unknown</code>——照规矩，<strong>必须先收窄或断言，才准碰它</strong>。</td>
+          <td>抬手就是 <code>.filter(...)</code>，<strong>碰之前没有任何收窄</strong>。而且那句 <code>as ToolUseBlock[]</code> 还是套在 <code>.filter(...)</code> 的<strong>结果外面</strong>，压根没套在 <code>content</code> 身上。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>
+    两个猜想：<strong>(a)</strong> 规则被理解错了？还是 <strong>(b)</strong> 这段代码本身就不讲究？
+    <strong>答案是 (b)。</strong>而这不用听我们一面之词——源码里有<strong>三处硬证据</strong>。
+  </p>
+
+  <h3>证据一：这个项目把类型检查的严格档位<em>关掉了</em></h3>
+
+  <pre><code>// tsconfig.json —— TypeScript 的编译配置文件
+{
+  "compilerOptions": {
+    "strict": false        // ← 就是它
+    // …（其余选项跟本例无关，略去）
+  }
+}</code></pre>
+  <span class="src">claudecode-src/tsconfig.json:13</span>
+
+  <p>
+    <code>strict</code> 是一个总开关，它一关，底下一票检查跟着关，其中最要命的一项叫 <strong><code>strictNullChecks</code></strong>（严格空值检查）。
+    这项检查一关，TypeScript 就<strong>不再把"这东西可能不存在"当回事</strong>：<code>message?:</code> 上那个问号在编译器眼里近乎失效，
+    直接 <code>.message.content</code> 一路点下去，它也一声不吭。
+    <br><strong>这解释了疙瘩的前半个：判空那条规矩是真的，只是这个项目主动把"检查这条规矩"的开关关了。</strong>
+    好比整个工程在编译时挂上一串"<em>把某一类警告闭嘴</em>"的开关（GCC / Clang 里那些以 <code>-Wno-</code> 开头的参数就是干这个的，比如 <code>-Wno-unused-variable</code> 的意思就是"别再报未使用的变量了"）——规矩还是那个规矩，只是没人再提醒它被违反了。
+  </p>
+
+  <h3>证据二：这个项目<em>根本不跑</em>类型检查器</h3>
+
+  <p>
+    下一份证据要翻两个文件，先把名词就地定了：<strong><code>package.json</code></strong> 是 JS / TypeScript 项目根目录下的<strong>项目清单</strong>——
+    项目叫什么、依赖了哪些库、可以执行哪些命令（都写在 <code>scripts</code> 字段里），全记在这一个文件里，<em>角色约等于 <code>CMakeLists.txt</code> 加一份构建脚本</em>。
+    <strong><code>bun</code></strong> 则是一个"<em>把 JS/TS 源码跑起来</em>"的程序（跟 Node.js 同类），它之于 .ts 文件，就像 <code>python</code> 这个解释器之于 .py 文件：源码丢给它，它就开始执行。
+    所以想知道"这个项目跑不跑类型检查"，翻 <code>package.json</code> 就够了，命令全在里面：
+  </p>
+
+  <pre><code>// package.json —— 这个项目全部的可执行脚本，就这三条
+"scripts": {
+  "dev":     "bun run ./src/dev-entry.ts",
+  "start":   "bun run ./src/dev-entry.ts",
+  "version": "bun run ./src/dev-entry.ts --version"
+}</code></pre>
+  <span class="src">claudecode-src/package.json（scripts 只有 dev / start / version 三条，没有任何 typecheck 或 tsc；依赖列表里连 typescript 都没有）</span>
+
+  <p>
+    三条脚本，全是 <code>bun run ./src/dev-entry.ts</code>——也就是<strong>把源码直接丢给 bun 执行</strong>，没有第二个步骤。
+    而 bun 面对一个 .ts 文件干的事只有一件："<strong>把类型标注当注释一样剥掉，然后直接执行</strong>"——<strong>它从不做类型检查</strong>。
+    再加上依赖列表里压根没装 <code>typescript</code>（那个真正会做类型检查的编译器叫 <code>tsc</code>，就在这个包里），
+    结论很干脆：<em>这个项目里，那个会嚷嚷"不许碰 unknown"的编译器，从头到尾就没被请来过。</em>
+  </p>
+
+  <p>
+    <strong>这解释了疙瘩的后半个。</strong><code>content</code> 明明是 <code>unknown</code>，却被抬手就 <code>.filter(...)</code>——
+    这一行<strong>在任何一个真的会跑 <code>tsc</code> 的项目里都会当场编译不过</strong>
+    （<code>unknown</code> 存在的<em>全部意义</em>就是"用前必须先收窄"，而且这条检查跟 <code>strict</code> 开不开都没关系）。
+    它能活到今天，纯粹因为<strong>没人跑那个检查</strong>——好比工程里躺着一个从来没被任何 .cpp <code>include</code> 过的头文件：
+    里面的语法错误安安稳稳待着，因为编译器压根没被叫去看它一眼。<strong>错误是真的错误，只是没人去问。</strong>
+  </p>
+
+  <h3>证据三：<em>同一个文件</em>里，别的地方是老老实实按规矩写的</h3>
+
+  <p>
+    "正确写法应该长什么样"根本不用我们编——ClaudeCode 自己就写了一份标准答案，
+    就在<strong>同一个 <code>query.ts</code>、往下一千三百行</strong>的地方，取的还是<strong>同一个 <code>message.content</code> 字段</strong>：
+  </p>
+
+  <pre><code>const toolResult = toolResults.find(
+  result =&gt;
+    result.type === 'user' &amp;&amp;
+    Array.isArray(result.message.content) &amp;&amp;      // ← ① 先收窄：确认它真是个数组
+    result.message.content.some(                   //    收窄过了，才敢往下碰
+      content =&gt;
+        content.type === 'tool_result' &amp;&amp;
+        content.tool_use_id === block.id,
+    ),
+)
+const resultContent =
+  toolResult?.type === 'user' &amp;&amp;                  //    ?. 这个记号本节末尾会讲，先读成
+                                                  //    「它要是根本不存在，就别再往下点了」
+  Array.isArray(toolResult.message.content)        // ← ① 又老老实实收窄了一次
+    ? toolResult.message.content.find(
+        (c): c is ToolResultBlockParam =&gt;          // ← ② 类型谓词：让编译器自己推出元素类型
+          c.type === 'tool_result' &amp;&amp; c.tool_use_id === block.id,
+      )                                            //    于是这儿一个 as 都不用写
+    : /* 此处略去：不是数组时走的那个兜底分支，跟本例无关 */</code></pre>
+  <span class="src">claudecode-src/src/query.ts:1440-1456（同一个文件、同一个 .message.content 字段，写法却规范得多）</span>
+
+  <div class="note">
+    <strong>最后一行先澄清一下：</strong><code>/* 此处略去… */</code> 是<em>我们加的省略标记</em>——
+    三元表达式（<code>条件 ? A : B</code>，跟 C++ 里一模一样）的 <code>:</code> 后面还有个兜底分支，跟这里要说的事无关，没抄进来。
+    <em>之所以特意没写成 <code>...</code></em>：因为 <code>...</code> 在 JS/TS 里是个<strong>真有含义的记号</strong>（叫展开运算符，作用是"把一个数组或对象摊开"，
+    比如 <code>f(...args)</code> 就是把数组 <code>args</code> 里的元素一个个拆出来当参数传），写在这儿反倒会被当成语法。
+  </div>
+
+  <p>
+    同样是取 <code>message.content</code>，这段一步都没省。两个新记号就地翻译：
+  </p>
+
+  <ul>
+    <li>
+      <strong>① <code>Array.isArray(x)</code> —— 把 <code>unknown</code> 收窄成数组的标准手段。</strong>
+      它首先是一个<em>运行时</em>检查（真的去问一句"你到底是不是个数组"）；同时 TypeScript 也<strong>认</strong>这个检查：
+      编译器一看到它，就知道<em>在判断成立的那个分支里</em>，原本 <code>unknown</code> 的东西已经是数组了，于是后面的 <code>.some(...)</code>、<code>.find(...)</code> 才准调。
+      <strong>检查和收窄，一步到位</strong>——说白了就是"<em>先问清楚，再动手</em>"：拿到一个类型不确定的东西，先判断它到底是什么，才敢按那个类型去用它。
+      <br>（顺带交代两个数组方法：<code>.some(pred)</code> = "<em>有没有任意一个</em>满足条件"；<code>.find(pred)</code> = "找出<em>第一个</em>满足条件的元素"。写成循环都是挨个看一遍。）
+    </li>
+    <li>
+      <strong>② <code>(c): c is ToolResultBlockParam =&gt; ...</code> —— 这叫<em>类型谓词</em>（type predicate）。</strong>
+      普通 lambda 只返回个 true/false；而把返回类型写成 <code>c is T</code> 这种形状，就等于额外告诉编译器一句：
+      "<em>我这个函数返回 true 的时候，你可以放心认定 <code>c</code> 的类型就是 <code>T</code>。</em>"
+      于是 <code>.find(...)</code> 的返回值<strong>自动</strong>就是 <code>ToolResultBlockParam</code>——<strong>一个 <code>as</code> 都不用写。</strong>
+      <br>好处是把两件事<strong>并成了一步</strong>：<em>"检查它是不是那个类型"和"拿到一个类型正确的东西"，一次做完</em>。
+      （C++ 里没有对应语法，只能分两步走：先写一句判断确认它是什么，判断通过了，再自己动手把它转成那个类型往下用。）
+    </li>
+  </ul>
+
+  <div class="key">
+    <span class="l">结论</span>
+    <strong>规矩是真的，<code>query.ts:129</code> 只是没守。</strong>
+    同一个项目、同一个文件里，既有守规矩的写法（1440-1456 行），也有抄近道的写法（129 行）——这在真实工程里再正常不过。
+    <br>读着觉得别扭，恰恰说明<em>前面那两条规矩记准了</em>。
+    <br><br>
+    <strong>三条证据到此结束</strong>，只剩两个小尾巴：<em>(1) 既然违规，它为什么不崩？(2) 那句 <code>as</code> 为什么长在 <code>.filter(...)</code> 的外面？</em>
+  </div>
+
+  <h3>小尾巴 1 · 那它为什么<em>不崩</em>？</h3>
+
+  <p>
+    因为那条<strong>不变量</strong>（invariant：<em>一个"在这儿永远成立"的前提</em>，比如"走到这一行时，这个指针一定不是空的"——它成不成立全靠写代码的人自己保证，编译器不管）
+    <strong>在实践中确实是成立的</strong>：<code>yieldMissingToolResultBlocks</code> 只会被喂进"刚从 API 拿回来的 assistant 消息"，
+    而这种消息的 <code>message.content</code> <strong>一定</strong>是个内容块数组——不可能缺，也不可能是别的东西。作者心里门儿清，于是懒得写守卫。
+    <br>这个心态在 C++ 里也随处可见：手上是个 <code>Base*</code>，心里"<em>知道</em>"它实际指向的是 <code>Derived</code>，
+    于是直接 <code>static_cast&lt;Derived*&gt;</code> 点下去——能跑，跑得也对，<em>直到哪天真来了个别的子类</em>，
+    当场就是<strong>未定义行为</strong>（缩写 UB，undefined behavior：C++ 标准干脆不规定这时会发生什么，可能当场崩，可能读出一堆垃圾数据，也可能看着一切正常、错误留到很久以后才发作）。
+    TS 这边不至于闹到那么凶（顶多运行时抛一句 <code>content.filter is not a function</code>），但性质完全一样：
+    <strong>把"我知道"当成了"编译器知道"。</strong>类型系统的意义本来就是逼人把"我知道"写下来、交给机器把关；跳过这一步，等于把安全网换成了自觉。
+  </p>
+
+  <h3>小尾巴 2 · <code>as</code> 为什么长在 <code>.filter(...)</code> 外面？</h3>
+
+  <p>
+    先把那一行原样搬到眼前，省得往回翻：
+  </p>
+
+  <pre><code>const toolUseBlocks = assistantMessage.message.content.filter(
+  content =&gt; content.type === 'tool_use',
+) as ToolUseBlock[]</code></pre>
+
+  <p>
+    看清楚 <code>as ToolUseBlock[]</code> 的位置：它套在 <code>.filter(...)</code> 的<strong>结果</strong>上，而不是套在 <code>content</code> 身上。
+    按理说，要打包票的不该是那个 <code>unknown</code> 的 <code>content</code> 吗？
+    <br><strong>答案是：这一行里其实藏着<em>两个互不相干</em>的类型毛病，而那个 <code>as</code> 治的是<em>第二个</em>。</strong>
+    一个一个看：
+  </p>
+
+  <p>
+    <strong>毛病一：<code>content</code> 是 <code>unknown</code>，碰它之前没有先问清楚它是什么。</strong>
+    这就是我们刚花三条证据讲完的那笔债。谁来补？——<strong>没人补。</strong>
+    靠 <code>"strict": false</code> 加上项目根本不跑 <code>tsc</code>，硬混过去了。
+    要真想补，得在 <code>.filter</code> <em>之前</em> 先确认一句"<code>content</code> 是个数组"（就是证据三里那个 <code>Array.isArray</code>）。
+    <strong>关键是：那句 <code>as</code> 补的<em>不是</em>这个毛病。</strong>
+  </p>
+
+  <p>
+    <strong>毛病二：就算 <code>content</code> 的类型写得完美，筛完之后元素类型也不会自己变窄。</strong>
+    先撇开毛病一，假设作者老老实实把 <code>content</code> 写成了 <code>ContentBlock[]</code>（内容块数组）。
+    那么 <code>.filter(c =&gt; c.type === 'tool_use')</code> 筛出来的东西，<strong>类型仍然是 <code>ContentBlock[]</code></strong>，<em>不会</em>自动变成 <code>ToolUseBlock[]</code>——
+    因为编译器<strong>看不懂</strong> lambda 里那句判断意味着什么，它只知道"你从一个 ContentBlock 数组里挑了几个 ContentBlock 出来"。
+    <strong>这，才是 <code>as ToolUseBlock[]</code> 补的窟窿</strong>：它是在替作者放话——"<em>筛剩下的这些，我保证全是 tool_use 块。</em>"
+  </p>
+
+  <p>
+    毛病二不是 TypeScript 特有的怪癖，<strong>C++ 里一模一样地存在</strong>，用最土的 <code>for</code> 循环就能演出来——把 <code>.filter</code> 手写一遍：
+  </p>
+
+  <pre><code>std::vector&lt;ContentBlock&gt; blocks = ...;
+std::vector&lt;ContentBlock&gt; picked;              // ← 注意元素类型：还是 ContentBlock！
+
+for (const ContentBlock&amp; c : blocks) {         // 挨个看一遍
+    if (c.type == "tool_use") {                // 满足条件的
+        picked.push_back(c);                   // 就收进新数组 —— 这就是 .filter 干的事
+    }
+}
+
+// 即使心里清清楚楚：picked 里每一个其实都是 tool_use 块，
+// picked 的【静态类型】也还是 std::vector&lt;ContentBlock&gt;，不会自己变成 std::vector&lt;ToolUseBlock&gt;。
+// 想让类型跟上，还得再补一次转换 —— TS 里那句 as，补的就是这一刀。</code></pre>
+
+  <p>
+    两个毛病摆到一起，这一行就彻底透明了：
+  </p>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>这一行里的两个类型毛病</th><th>谁来补</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>毛病一</strong>：<code>content</code> 是 <code>unknown</code>，碰它之前没做收窄</td>
+          <td><strong>没人补</strong>——靠 <code>"strict": false</code> + 项目不跑 <code>tsc</code>，硬混过去</td>
+        </tr>
+        <tr>
+          <td><strong>毛病二</strong>：<code>.filter</code> 筛完，元素的静态类型没跟着变窄</td>
+          <td><strong><code>as ToolUseBlock[]</code></strong> 补的正是这一个</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>
+    所以那个 <code>as</code> <strong>天经地义地长在 <code>.filter(...)</code> 的结果上</strong>，而不是长在 <code>content</code> 上——它治的是毛病二，跟毛病一压根是两码事。
+    <strong>之所以会觉得它"位置不对"，是因为一直在找那句补毛病一的断言——而它压根就不存在。</strong>
+  </p>
+
+  <p>
+    顺带说一句：毛病二本来是有正规解的，就是证据三里那个类型谓词。
+    把这一行按规矩重写一遍，两个毛病一起治好，长这样：
+  </p>
+
+  <pre><code>// 假如作者较真，129 行会写成这样：
+const content = assistantMessage.message?.content          // ← 先判空（?. 这个记号见下）
+const toolUseBlocks = Array.isArray(content)               // ← 治毛病一：先确认它是个数组
+  ? content.filter(
+      (c): c is ToolUseBlock =&gt; c.type === 'tool_use',     // ← 治毛病二：类型谓词，于是不再需要 as
+    )
+  : []                                                     // ← 万一真不是数组，给个空数组兜底</code></pre>
+
+  <p>
+    （最后一个新记号：<code>?.</code> 叫<strong>可选链</strong>。<code>a?.b</code> 的意思是"<em>a 要是不存在，整个表达式就地变成 <code>undefined</code>，别再往下点了</em>"，
+    省得撞上"在 undefined 上取属性"的运行时崩溃。C++ 里没有对应语法，只能手写 <code>if (p) ... else ...</code>。）
+  </p>
+
+  <div class="key">
+    <span class="l">带走这一条 —— 关于怎么读真实源码</span>
+    <strong>真实源码不是教科书。</strong>
+    规矩（可选字段先判空、<code>unknown</code> 先收窄）<strong>是真的</strong>；但一个具体项目<em>会不会执行</em>这些规矩，
+    取决于它的 <code>tsconfig</code> 开了什么档、有没有在 <strong>CI</strong> 里跑类型检查
+    （<strong>CI = continuous integration，持续集成</strong>：代码一提交，服务器上就自动跑一遍编译、检查、测试的那条流水线；
+    没人跑，违规的写法就没人拦）。
+    ClaudeCode 这两样都很松（<code>"strict": false</code>、根本不跑 <code>tsc</code>），
+    于是<strong>守规矩的写法和抄近道的写法，并存于同一个文件</strong>。
+    <br><br>
+    以后读源码撞见"代码跟规则对不上"，<strong>先别怀疑自己——多半是代码在欠债，而不是规则记错了。</strong>
+    能一眼看出哪儿欠了债、欠的是哪一笔，恰恰是读源码这件事最值钱的地方。
+  </div>
+
+  <h2 id="next">下一站：把"喂给模型的那段文字"拆开看</h2>
+
+  <p>
+    这一页我们一直含糊地说"把东西<em>拼成一段文字</em>喂给模型"。下一页就把这层含糊撕开：
+    一次真实的 API 请求到底长什么样、tool_use 和 tool_result 这两块具体摆在哪个位置。
+    那一页会讲下面这几个词——<strong>现在一个都不用记</strong>，但先给每个挂一句粗暴的理解，免得到那儿两眼一抹黑：
+  </p>
+
+  <ul>
+    <li><strong>messages 数组</strong>——"喂给模型的那段文字"其实不是一整块字符串，而是一个<em>数组</em>，每个元素是一条消息。就是一个 <code>std::vector&lt;Message&gt;</code>（Python 里就是一个 list）。（本页那个"信封"，装的就是这个数组里的一条。）</li>
+    <li><strong>system / user / assistant 三种角色（role）</strong>——每条消息头上贴的标签，标明"这句话是谁说的"：系统交代的规矩、你说的话、模型自己说过的话。</li>
+    <li><strong>tool_use / tool_result 的确切位置</strong>——本页已经见过这两块 JSON 长什么样，也见过源码怎么亲手造一个出来；下一页讲的是它们分别塞在<em>哪条消息的哪个字段里</em>。</li>
+    <li><strong>streaming（流式）</strong>——模型不是憋完一整段才给你，而是<em>吐一个 token 就发一个</em>。你在终端里看到字一个个往外蹦，就是这个。</li>
+    <li><strong>stop_reason（停止原因）</strong>——模型停下来时会附带一句"我为什么停"：是话说完了？是想调工具所以先停下来等结果？还是撞上长度上限了？harness 那个 <code>while</code> 循环该不该继续转，看的就是这个字段。</li>
+    <li><strong>token / context window</strong>——本页提过：模型眼里的"一个字"；以及它一次最多能读进多少个字。</li>
+  </ul>
+
+  <p>
+    这六件事讲完，读懂后面所有源码所需的词汇就齐了：
+    <a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 到底怎么被调用</a>。
+  </p>
+
+  <div class="rel">
+    <h4>相关</h4>
+    <ul>
+    <li><a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 怎么被调用</a></li>
+    <li><a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · TS / Rust 语法速览</a></li>
+    <li><a href="../foundations/f4-two-architectures.html">前置4 · 两个项目的架构地图</a></li>
+    <li><a href="../concepts/02-agent-loop.html">02 · Agent Loop</a></li>
+    </ul>
+  </div>
+
+  <div class="foot">
+    源码分析基于 <a href="https://github.com/Rito-w/ClaudeCode">Rito-w/ClaudeCode</a> 与 <a href="https://github.com/openai/codex">openai/codex</a>。
+    这一页不假设任何 agent 经验，刻意用了比喻和伪代码；末尾提前偷看了真实的 TypeScript，
+    出现过的每一个符号都已逐一翻译成 C++。页末那节附录是选读的，跳过不影响任何结论。真实源码从 <a href="../concepts/02-agent-loop.html">02 · Agent Loop</a> 起逐页展开。
+  </div>
+
+</div>
+</body>
+</html>

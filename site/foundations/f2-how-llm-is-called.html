@@ -1,0 +1,1824 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>前置2 · LLM 到底是怎么被调用的 · WTFisHarness</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<div class="wrap">
+
+  <nav class="nav">
+    <a href="../index.html" class="home">WTFisHarness</a>
+    <a href="../index.html#foundations">前置知识</a>
+    <a href="../index.html#concepts">九大组件</a>
+    <a href="../index.html#deep">专项深挖</a>
+    <a href="../graph.html">关系图</a>
+    <span class="spacer"></span>
+    <a href="https://github.com/Rito-w/ClaudeCode">ClaudeCode</a>
+    <a href="https://github.com/openai/codex">Codex</a>
+  </nav>
+
+  <div class="crumb">前置知识 / f2 · LLM 怎么被调用</div>
+
+  <h1>LLM 到底是怎么被调用的</h1>
+  <p class="lede">
+    上一页我们说：harness 把话"喂"给模型，模型"回"一段文字。这一页就把这个"喂"和"回"拆到骨头缝里——
+    一次调用在网络上到底发的是什么、模型的回复里到底装着什么、所谓"模型调用了工具"到底是谁在调用谁。
+    读完这一页，后面所有源码都会突然变得可读，因为全站要用的那几个词，都是在这一页里长出来的。
+    <strong>但现在一个词都不用记</strong>：讲到哪个就解释哪个，页尾还有一张表可以回头查。
+  </p>
+
+  <div class="note">
+    <strong>三句阅读须知。</strong><br>
+    ① 还没看过 <a href="../foundations/f1-what-is-agent-harness.html">前置1 · 什么是 agent，什么是 harness</a> 也没关系。
+    那页只讲一件事：<strong>模型只产生意图，harness 才产生效果</strong>；它把"意图变成效果之前必须过的那道检查关卡"叫作<strong>闸门</strong>。
+    这两个词本页用到时都会当场再解释一遍，不回头看也读得下去。这一页做的事，就是把那句话翻译成一次真实的 HTTP 请求。<br>
+    ② 本页会贴几段真实的 TypeScript 和 Rust 源码。<strong>读本页不需要预先会这两门语言</strong>——每段代码都会先说清"它在干什么、为什么这么写"，
+    陌生的语法就地用一句大白话点掉。想系统补语法，
+    <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · TS / Rust 语法速览</a> 就在那儿，但读本页之前不必先去。<br>
+    ③ 本页所有示意代码都用<strong>最朴素的写法</strong>：struct、enum、数组、指针、循环，仅此而已。
+    个别地方会顺带提一句某个进阶写法叫什么名字，但那只是<strong>括号里的补充</strong>——
+    把括号整段跳过，不影响这一页的任何一句结论。<br>
+    ④ <strong>这一页很长，所以先把"哪些能跳"说准——下面这三层，本页说到做到。</strong><br>
+    · <strong>主线</strong>：每节 <code>h2</code>／<code>h3</code> 底下的正文，加上标着<strong>「承重事实」</strong>的框。一句都别跳。<br>
+    · <strong>灰框</strong>：就地解释一个刚冒出来的词，或者补一段背景。<strong>短的几行，长的十几二十行</strong>——
+      老实说，它们不都是"一眼扫过"的分量。但<strong>每一个灰框都可以整块跳过</strong>：它要是关系到后面的结论，正文里一定另有一句话版的说法。
+      第一遍读不动就先记个位置，回头再来。<br>
+    · <strong>折叠的「选读」块</strong>（标题写着"选读"、点开才展开的那三块）：<strong>纯实现细节</strong>——
+      服务端的显存怎么管、某个字段当初为什么设计成这个形状、几个常量是怎么拍出来的。
+      <strong>整块跳过，不影响本页任何一条结论</strong>，正文里都留了一句话版的结论和链接。<br>
+    <strong>只读主线，就能把这一页完整读懂</strong>；灰框和选读块留着第二遍、或者以后撞到具体问题时再回来翻。
+  </div>
+
+  <h2>先把神秘感拆掉：调用 LLM 就是发一个 HTTP POST</h2>
+
+  <p>
+    先说一个可能有点让人失望、但极其有用的事实：<strong>"调用大模型"这件事，在工程上就是一次再普通不过的 HTTP 请求。</strong>
+    没有专用协议，没有黑魔法，也没有什么本地推理引擎。程序把一个 JSON 打包好，POST 到一个 URL（比如 <code>https://api.anthropic.com/v1/messages</code>），
+    对面返回一个 JSON。完事。想手动试试的话，<code>curl</code> 就能调，一行命令的事。
+  </p>
+
+  <p>
+    最省事的类比是：<strong>调一次大模型，跟调一个远端的网络接口没有本质区别。</strong>请求体是 JSON，响应体是 JSON，
+    要带 <code>Authorization</code> 头做鉴权，会超时，会 429（限流），会 500（服务端炸了）——都是普通网络请求里会遇到的那些情况。
+    所以这一页真正要讲的<em>不是网络怎么发</em>，而是<strong>那个 JSON 里到底有哪几个字段、每个字段什么意思</strong>。
+    这几个字段就是模型和你的程序之间的<strong>全部契约</strong>。整个 agent 世界，都建在这几个字段上。
+  </p>
+
+  <p>
+    先看一个最小但完整的请求体。不用现在读懂，扫一眼混个脸熟就行——下面每个字段都会单独展开：
+  </p>
+
+  <pre><code>POST /v1/messages
+{
+  "model": "claude-opus-4-6",        // 用哪个模型
+  "system": "你是一个编码助手……",      // 系统设定：模型的「出厂人格 + 规矩」
+  "tools":  [ /* 工具清单，见下文 */ ], // 告诉它「你能请求我替你做哪些事」
+  "messages": [                       // ★ 整段对话记录，这是核心
+
+    // ↓ 注意：下面每条消息的 content，这里先写成一个「字符串」。
+    //   这是故意做的简化 —— 真实的 content 其实是个数组。
+    //   为什么要先简化？因为现在展开会打断节奏。先记一个问号，
+    //   等下「第二步：模型的回复里夹了一块 tool_use」那节会当场揭晓。
+
+    { "role": "user",      "content": "auth.py 里登录有 bug，帮我修一下" },
+    { "role": "assistant", "content": "好，我先看看这个文件。" },
+    { "role": "user",      "content": "嗯，你看" }
+  ],
+  "max_tokens": 8000,                 // 这一轮最多让它吐多少字
+  "stream": true                      // 要不要一个字一个字地流回来
+}</code></pre>
+
+  <div class="note">
+    <strong>顺手把一个天天被人挂在嘴边、却极少有人定义的词钉死：提示词（prompt）。</strong>
+    这个词本页后面（还有全站后面）会反复出现，现在花三十秒讲清，免得后面一直半懂不懂地往下读。<br><br>
+
+    <strong>prompt = 这一次请求塞给模型的<em>全部输入文本</em>。</strong>
+    就是上面那一整包：<code>system</code> 里的规矩、<code>tools</code> 里的工具清单、<code>messages</code> 里的整段对话历史——
+    服务端会把它们按一个固定格式拼成一长条文本（再切成 token）喂给模型。<strong>这一长条，就叫 prompt。</strong>
+    所以严格说，"提示词"<em>不是</em>"打字打进去的那句话"，而是<strong>那句话 + 它前面的所有铺垫</strong>。<br><br>
+
+    日常语境里，人们也会把其中某一块单拎出来叫提示词：<code>system</code> 那一块叫<strong>系统提示词</strong>（system prompt），
+    工具的 <code>description</code> 有时叫<strong>工具提示词</strong>。而所谓 <strong>提示词工程（prompt engineering）</strong>，
+    说穿了就是"<strong>反复打磨这包文本，好让模型的输出更靠谱</strong>"——它一点都不神秘，
+    <strong>本质上就是在调一个字符串常量</strong>；只不过这个常量的效果没法靠编译器和类型系统验证，只能靠一遍遍跑实验来衡量。
+    （本站后面 <a href="../deep-dives/q4-compaction-prompt.html">q4 · 压缩提示词</a> 会把 ClaudeCode 里一段真实的提示词逐句拆开看。）
+  </div>
+
+  <p>
+    响应体同样朴素：模型续写出来的内容、它为什么停下来、以及这次烧掉了多少 <strong>token</strong>
+    （token 是什么？下一小节马上讲——现在先把它当成"模型眼里的字数单位"）。
+  </p>
+
+  <pre><code>{
+  "role": "assistant",
+  "content": [ { "type": "text", "text": "好的，我先读一下 auth.py。" } ],
+  "stop_reason": "end_turn",                               // 它为什么停
+  "usage": { "input_tokens": 1832, "output_tokens": 41 }   // 这次花了多少
+}</code></pre>
+
+  <div class="note">
+    <strong>这里有个地方对不上，而且不是手滑写岔了：</strong>请求里的 <code>content</code> 是个字符串
+    （<code>"content": "auth.py 里登录有 bug…"</code>），响应里的 <code>content</code> 却是个数组
+    （<code>"content": [ { "type": "text", … } ]</code>）。<strong>为什么？现在就说清楚，不吊胃口。</strong><br><br>
+
+    <strong>真相是：<code>content</code> 从头到尾都是<em>数组</em>，里面装的是一块一块的内容。</strong>只不过两头的写法不一样：<br>
+    · <strong>请求这一侧</strong>，API 留了个便利规定——一条消息里如果只有纯文本，允许直接写成一个字符串，
+      服务端收到后照样当成"只装了一块文本的数组"来理解。上面那三条 user / assistant 消息用的就是这个简化写法。<br>
+    · <strong>响应这一侧</strong>之所以老老实实是数组，是因为<strong>模型一轮回复里可以同时夹着好几种不同的东西</strong>：
+      既有"说给人听的话"，也可能有"递给程序的一张表单——我想用某个工具"。<strong>一个字符串装不下两样东西，所以必须是数组。</strong><br><br>
+
+    <strong>这个形状（一条消息的 <code>content</code> = 一串"块"）就是工具调用机制的地基</strong>，
+    本页后半程 <a href="#content-array">「第二步：模型的回复里夹了一块 tool_use」</a> 那一节会把这些块的真实字段一个个摊开。
+    读到这里只要带走一句：<strong><code>content</code> 是个数组，里面一块一块，每块自报自己是哪一种。</strong>
+  </div>
+
+  <h3>插播一分钟：token 到底是什么</h3>
+
+  <p>
+    这个词从刚才起就冒出来了，而且后面每一节都会用到它（算钱、算长度、算什么时候该压缩，全靠它），所以现在就把它钉死。
+  </p>
+
+  <p>
+    模型不按字符读，也不完全按单词读，它按 <strong>token</strong> 读。一段文本进模型之前，先被一个叫 <strong>tokenizer</strong> 的东西
+    切成一小块一小块，每块再查表换成一个整数编号。<strong>模型真正吃进去的，是一串整数 id，不是你写的那个字符串。</strong>
+  </p>
+
+  <div class="note">
+    <strong>这个词并不是 AI 圈的新造词。</strong>编译器前端的 <em>lexer</em>（词法分析器）把源码切成一串"词法单元"——
+    那玩意儿在教科书里也正好叫 <strong>token</strong>。这里是同一个意思、同一个动作：
+    <pre><code>// 心智模型可以这么建，八九不离十：
+std::vector&lt;int&gt; tokens = tokenizer.encode("def login(user, password):");
+// tokens ≈ { 750, 6404, 7, 1355, 11, 3636, 2599 }   ← 模型真正读到的东西
+// 长度就是 7 —— 这 7，就是这句话「花了多少 token」</code></pre>
+    区别只在于：lexer 是按语法规则切的，tokenizer 是按"哪些片段在语料里常一起出现"统计出来的，所以切法看着有点怪
+    （<code>login</code> 前面那个空格会被并进 token 里，长单词会被拦腰截断）。但在本页的语境里，<strong>token = 模型的最小输入单位</strong>，这就够用了。
+  </div>
+
+  <figure>
+    <svg viewBox="0 0 740 206" role="img" aria-label="一行代码被 tokenizer 切成 7 个 token">
+      <text class="cap" x="370" y="20" text-anchor="middle">模型不认字符，也不认单词 —— 它认 token</text>
+
+      <text class="lbl mono" x="40" y="48">原文：def login(user, password):   ← 26 个字符</text>
+
+      <rect class="box" x="40" y="60" width="48" height="34" rx="4"/>
+      <text class="cap mono" x="64" y="82" text-anchor="middle">def</text>
+
+      <rect class="box" x="94" y="60" width="76" height="34" rx="4"/>
+      <text class="cap mono" x="132" y="82" text-anchor="middle">·login</text>
+
+      <rect class="box" x="176" y="60" width="28" height="34" rx="4"/>
+      <text class="cap mono" x="190" y="82" text-anchor="middle">(</text>
+
+      <rect class="box" x="210" y="60" width="56" height="34" rx="4"/>
+      <text class="cap mono" x="238" y="82" text-anchor="middle">user</text>
+
+      <rect class="box" x="272" y="60" width="26" height="34" rx="4"/>
+      <text class="cap mono" x="285" y="82" text-anchor="middle">,</text>
+
+      <rect class="box" x="304" y="60" width="100" height="34" rx="4"/>
+      <text class="cap mono" x="354" y="82" text-anchor="middle">·password</text>
+
+      <rect class="box" x="410" y="60" width="40" height="34" rx="4"/>
+      <text class="cap mono" x="430" y="82" text-anchor="middle">):</text>
+
+      <text class="lbl-hi" x="470" y="82">= 7 个 token</text>
+
+      <text class="cap" x="40" y="118">（· 表示前导空格 —— 空格也是要占 token 的）</text>
+
+      <rect class="box-hi" x="40" y="132" width="660" height="56" rx="6"/>
+      <text class="lbl-hi" x="56" y="154">粗略换算：英文 4 个字符 ≈ 1 token；中文 1 个字 ≈ 1～2 token；代码里的 { == 缩进 也各占 token。</text>
+      <text class="cap" x="56" y="176">一个 1000 行的源文件 ≈ 1 万～1.5 万 token。读三个这样的文件，几万 token 就进去了。</text>
+    </svg>
+    <figcaption>图 1：tokenizer 把文本切成 token——跟编译器前端的词法分析几乎是一回事。</figcaption>
+  </figure>
+
+  <p>只需要带走三个数量级上的直觉：</p>
+  <ul>
+    <li>英文大约 <strong>4 个字符 ≈ 1 token</strong>——这不是瞎编的经验值，源码里就是拿这个数在估的，
+      ClaudeCode 里有个常量直接叫 <code>CHARS_PER_TOKEN</code>
+      <span class="src">claudecode-src/src/tools/SkillTool/prompt.ts:31-38</span>。</li>
+    <li><strong>token 就是钱，也是时间。</strong>输入按 token 计费，输出按 token 计费（而且输出贵得多），响应时长也大致随 token 数增长。
+      所以后面会看到两个项目都在跟 token 数斤斤计较——那不是抠门，那是刚需。</li>
+    <li><strong>token 还是"地方"。</strong>模型一次能读进去的 token 数有硬上限（就是后面要讲的 context window）。
+      这条是整个 harness 工程里最大的那根约束绳。</li>
+  </ul>
+
+  <p>好，词认完了，回到那个 JSON。把上面两段拼起来，一次调用的全貌是这样：</p>
+
+  <div class="note">
+    <strong>看图之前先说一句，免得在图里卡住。</strong>下面这张图的右半边（响应那一栏）会冒出三个陌生词：
+    <code>tool_use</code>、<code>tool_result</code>、<code>stop_reason: "tool_use"</code>。
+    <strong>它们现在一个都不用懂</strong>——跟本页第一段 JSON 一样，扫一眼混个脸熟就行。
+    这三个词是本页后半程 <a href="#toolcall">「工具调用：模型其实"调用"不了任何东西」</a> 那一节的正题，到时候会从头讲透，一个字都不会漏。<br><br>
+    这张图里<strong>只需要看清一件事</strong>：左边那一大包是发出去的 JSON，右边那一小包是模型返回的 JSON，
+    <strong>一次 LLM 调用，从头到尾就只有这两包东西</strong>。别的先都别管。
+  </div>
+
+  <figure>
+    <svg viewBox="0 0 760 428" role="img" aria-label="一次 LLM API 请求的结构：请求体 JSON 与响应体 JSON">
+      <defs>
+        <marker id="m1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <text class="cap" x="380" y="20" text-anchor="middle">一次 LLM 调用 = 一次普通的 HTTP POST，两端各一个 JSON</text>
+
+      <rect class="box" x="24" y="36" width="344" height="344" rx="6"/>
+      <text class="lbl mono" x="40" y="58">请求 JSON · POST /v1/messages</text>
+
+      <rect class="box" x="42" y="70" width="308" height="26" rx="4"/>
+      <text class="cap mono" x="54" y="88">model: "claude-opus-4-6"</text>
+
+      <rect class="box" x="42" y="102" width="308" height="26" rx="4"/>
+      <text class="cap mono" x="54" y="120">system: "你是一个编码助手…"  ← 规则 / 人格</text>
+
+      <rect class="box" x="42" y="134" width="308" height="26" rx="4"/>
+      <text class="cap mono" x="54" y="152">tools: [ Read, Edit, Bash … ] ← 工具清单</text>
+
+      <rect class="box-hi" x="42" y="168" width="308" height="114" rx="4"/>
+      <text class="lbl-hi mono" x="54" y="186">messages: [   ← 整段对话历史</text>
+      <text class="cap mono" x="66" y="208">{ role: "user"      … } 你说的话</text>
+      <text class="cap mono" x="66" y="230">{ role: "assistant" … } 它上次说的</text>
+      <text class="cap mono" x="66" y="252">{ role: "user" + tool_result … } 工具结果</text>
+      <text class="lbl-hi mono" x="54" y="274">]</text>
+
+      <rect class="box" x="42" y="290" width="308" height="26" rx="4"/>
+      <text class="cap mono" x="54" y="308">max_tokens: 8000  ← 输出上限</text>
+
+      <rect class="box" x="42" y="322" width="308" height="26" rx="4"/>
+      <text class="cap mono" x="54" y="340">stream: true      ← 一个 token 一个 token 流回来</text>
+
+      <text class="cap" x="196" y="370" text-anchor="middle">这一整包，每次请求都要从头重发</text>
+
+      <path class="arrow" d="M370 146 L458 146" marker-end="url(#m1)"/>
+      <text class="cap" x="414" y="136" text-anchor="middle">HTTPS</text>
+      <path class="arrow" d="M458 262 L370 262" marker-end="url(#m1)"/>
+      <text class="cap" x="414" y="282" text-anchor="middle">响应</text>
+
+      <rect class="box" x="460" y="92" width="276" height="212" rx="6"/>
+      <text class="lbl mono" x="476" y="114">响应 JSON</text>
+
+      <rect class="box" x="476" y="126" width="244" height="80" rx="4"/>
+      <text class="cap mono" x="488" y="146">content: [</text>
+      <text class="cap mono" x="500" y="166">{ type: "text",     … }</text>
+      <text class="cap mono" x="500" y="186">{ type: "tool_use", … }</text>
+      <text class="cap mono" x="488" y="202">]</text>
+
+      <rect class="box-hi" x="476" y="212" width="244" height="26" rx="4"/>
+      <text class="lbl-hi mono" x="488" y="230">stop_reason: "tool_use"</text>
+
+      <rect class="box" x="476" y="244" width="244" height="26" rx="4"/>
+      <text class="cap mono" x="488" y="262">usage: { input: 1832, output: 41 }</text>
+
+      <text class="cap" x="598" y="292" text-anchor="middle">模型这一轮的全部产出</text>
+
+      <text class="cap" x="380" y="410" text-anchor="middle">图里的 tool_use / tool_result / stop_reason 现在不用懂 —— 下面「工具调用」一节专门讲</text>
+    </svg>
+    <figcaption>图 2：一次请求的结构。左边这一大包每次都要完整重发——原因见下一节。图里的 <code>tool_use</code> / <code>tool_result</code> 是先露个脸，本页后半程才正式登场。</figcaption>
+  </figure>
+
+  <h2>messages：发过去的不是一句话，是一整本"对话记录"</h2>
+
+  <p>
+    第一个反直觉的点来了。在 ChatGPT 那样的网页里聊天，感觉像是"我说一句，它记住了，我再说一句"。
+    但在 API 这一层，<strong>根本不存在"上一句"这种东西</strong>：发过去的 <code>messages</code> 是一个<strong>数组</strong>，
+    里面装着从这场对话开始到现在的<strong>每一条发言</strong>，按时间排好队。
+  </p>
+
+  <p>
+    数组里每一条都有两个必备字段：<code>role</code>（谁说的）和 <code>content</code>（说了啥）。
+    <code>role</code> 只有几个固定取值，这是必须记住的第一组术语：
+  </p>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>role</th><th>是谁</th><th>装什么</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>system</code></td>
+          <td>harness 的开发者</td>
+          <td><strong>系统设定</strong>：给模型定人格、定规矩、定输出格式。比如"你是一个编码助手，改文件前必须先读，不许凭空编造文件内容"。它排在最前面，分量最重，模型会把它当成最高指令。（Anthropic 的 API 把它单独提成一个顶层字段 <code>system</code>，不塞在数组里；有些 API 是塞在数组里当第一条消息。位置不同，性质一样。）</td>
+        </tr>
+        <tr>
+          <td><code>user</code></td>
+          <td>用户</td>
+          <td>用户说的话。<strong>还有一个一时想不到的用途：工具执行结果也是从这个 role 塞回去的。</strong>因为在模型看来，"外部世界递进来的输入"和"人递进来的输入"，本质是一类东西——都是别人给的，不是它自己说的。这点下面细讲。</td>
+        </tr>
+        <tr>
+          <td><code>assistant</code></td>
+          <td>模型自己</td>
+          <td>模型<strong>之前几轮</strong>说过的话。注意是"之前说过的"——你得把它上一轮的回复原样再塞回请求里，它才知道自己刚才说了什么。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>把这个结构用最朴素的代码写出来，一下就清楚了：</p>
+
+  <pre><code>enum class Role { System, User, Assistant };
+
+struct Message {
+    Role        role;
+    std::string content;      // 先当成一段纯文本 —— 刚说过，它真身是个「块」的数组，等讲工具调用时补全
+};
+
+std::vector&lt;Message&gt; messages;   // ★ 这就是「对话」的全部实体
+
+// 一次调用长这样：
+Response call_llm(const std::string&amp;          system,
+                  const std::vector&lt;Tool&gt;&amp;    tools,
+                  const std::vector&lt;Message&gt;&amp; messages);</code></pre>
+
+  <div class="key">
+    <span class="l">记住这个形状</span>
+    <strong>所谓"对话"，就是程序内存里的一个 <code>vector&lt;Message&gt;</code>。</strong>
+    而"聊天"这个动作的本质是：往这个 vector 尾部 <code>push_back</code> 一条，把<em>整个 vector</em> 发出去，
+    再把返回的内容 <code>push_back</code> 回来。循环往复，如此而已。
+    后面会看到，harness 里最要命的那些工程（压缩、裁剪、恢复、缓存），全都是在跟这个只增不减的 vector 较劲。
+  </div>
+
+  <h2>模型没有记忆：服务端什么都不存，历史全攥在你手里</h2>
+
+  <p>接着上一节：既然每次都要发<em>整个</em>数组，那说明——</p>
+
+  <div class="note">
+    <strong>先解释一下马上要出现的那个框：「承重事实」。</strong>
+    这是本站自己起的一个标签，借的是建筑里"<strong>承重墙</strong>"的意思——普通隔墙拆了没事，承重墙一拆，整栋楼塌。
+    <strong>标着"承重事实"的框，装的就是那种"后面所有内容都压在它上面"的话</strong>。看到这四个字，请慢一点读、多读一遍。
+    （相对的，普通灰框只是随手补充，跳过也不影响主线。）
+  </div>
+
+  <div class="key">
+    <span class="l">承重事实</span>
+    <strong>模型那一端是完全无状态的。它什么都不存。</strong>
+    这次请求发过去的 <code>messages</code>，就是它能看到的<em>全部世界</em>；上一次请求里说过什么，它一个字都不记得。
+    <strong>维护对话历史是 harness 的责任，不是模型的责任。</strong>
+  </div>
+
+  <p>
+    这就是一个彻头彻尾<strong>无状态的 HTTP 服务</strong>：服务端不留 session，
+    所有需要的上下文，客户端每次请求都得自己带全。写成代码大概是这个味道：
+  </p>
+
+  <pre><code>// 模型服务端那一侧，可以认为它就是这么个东西：
+Response handle(const Request&amp; req) {
+    // 没有成员变量，没有静态变量，没有数据库，没有缓存
+    // req 里有什么它就知道什么；req 里没有的，它就不知道
+    return think(req.system, req.tools, req.messages);
+}</code></pre>
+
+  <p>
+    这件事的后果非常大，大到值得现在就记住三条推论——它们分别对应后面三整页的内容：
+  </p>
+
+  <ul>
+    <li>
+      <strong>推论一：对话越长，每次请求越贵、越慢。</strong>因为每一轮都在重发整段历史。
+      第 30 轮那次请求，得把前 29 轮的所有东西（包括那几千行文件内容、几屏命令输出）原样再传一遍——
+      而这些全都是要按 token 算钱的。这也是为什么<strong>缓存</strong>在这件事上是件大事：既然每次发出去的前一大截内容<em>一模一样</em>，
+      服务端理应可以把它算过的中间结果存住、下次直接复用。这个机制叫 <strong>prompt caching（提示词缓存）</strong>，
+      下面那个灰框专门讲它——因为它带着一个特别容易望文生义的词：<em>cache breakpoint</em>。
+    </li>
+    <li>
+      <strong>推论二：迟早会塞不下。</strong>模型一次能读进去的 token 数有硬上限（下面讲的 context window）。
+      历史无限增长，上限却是固定的，所以 harness 必须在撑爆之前主动做点什么：总结、丢弃、外存。
+      这就是 <a href="../concepts/05-context-state.html">05 · State &amp; Context</a> 整页的内容。
+    </li>
+    <li>
+      <strong>推论三："模型忘了我刚说的话"这个 bug，多半是 harness 的锅。</strong>模型没忘——是那条消息没被发过去，
+      或者它被压缩掉了。排查这类问题的起点永远是：<em>把这次真实发出去的 <code>messages</code> 原样打印出来看看</em>。
+    </li>
+  </ul>
+
+  <div class="note" id="cache">
+    <strong>展开讲讲 prompt caching 和「缓存断点」——先把一个误会掐死：<code>cache breakpoint</code> 跟调试器的断点<em>一点关系都没有</em>。</strong>
+    breakpoint 这个词很容易让人想到 GDB 里"跑到这行停下来"的那个断点，<strong>不是那个意思</strong>。
+    这里的 break 取的是"<em>分界</em>"那个义项，<code>breakpoint</code> = <strong>分界点</strong>，
+    跟"断点续传"里的"断点"是同一路用法：它标记的是<strong>一段内容的边界</strong>，不是一个"停下来"的地方。<br><br>
+
+    <strong>那它到底标记了什么？</strong>回到承重事实：每一轮都要把<em>整个</em> <code>messages</code> 重发一遍，
+    这意味着第 30 轮那次请求的<strong>前缀</strong>（前 29 轮的所有内容）跟第 29 轮<em>一字不差</em>。
+    服务端读这段前缀是要做大量矩阵计算的，同样的前缀算两遍纯属浪费。
+    于是 API 允许你<strong>在 <code>messages</code> 数组的某个位置上打一个标记</strong>，含义是：
+    <strong>"从数组开头到<em>这个标记为止</em>的这一整段，请你缓存住；下次我再发来同样的前缀，直接复用你算好的中间状态，别重算。"</strong>
+    这个标记就是挂在某条消息上的一个字段 <code>cache_control: { type: "ephemeral" }</code>
+    <span class="src">claudecode-src/src/services/api/claude.ts:365-370</span>。<br><br>
+
+    <strong>顺手把 <code>ephemeral</code> 这个没翻译的英文词解掉。</strong>
+    它的字面意思就是"<strong>短暂的、活不长的</strong>"。放在这儿，它描述的是<em>这份缓存的寿命</em>：
+    <strong>服务端只帮你把这段前缀的计算结果留很短一阵子（当前是几分钟这个量级），过期自动扔掉，绝不是永久存盘。</strong>
+    完全可以把它读成 <code>cache_control: { type: "临时缓存" }</code>，意思一点不差。
+    为什么非得是"短暂"的？因为这些中间结果占的是<strong>显卡里的显存</strong>，寸土寸金，不可能让你长期霸着。
+    这也顺便解释了一个迟早会撞见的现象：<em>去泡杯咖啡，回来接着聊，这一轮明显更慢、更贵</em>——缓存过期了，前缀得从头重算一遍。
+    （<em>那为什么这个字段写成 <code>{ type: "ephemeral" }</code>，而不是干脆一个 <code>cache: true</code> 的布尔？这里面有条接口设计的老规矩，
+    但它跟本页的结论没关系，收进<a href="#wire">下面那块选读</a>了。</em>）<br><br>
+
+    "打标记"这个动作，ClaudeCode 里封装成了一个函数，名字就叫 <code>addCacheBreakpoints</code>
+    <span class="src">claudecode-src/src/services/api/claude.ts:3063</span>，每次发请求前都要过一遍
+    <span class="src">claudecode-src/src/services/api/claude.ts:1701</span>。<br><br>
+
+    <strong>标在哪一条上？主线答案很干脆——<em>标在最后一条消息上</em>，而且每次请求只标一个</strong>
+    （函数里那句注释开门见山：<code>Exactly one message-level cache_control marker per request</code>）。
+    先看代码，看完把里面唯一那个陌生变量 <code>skipCacheWrite</code> 单独拆开讲：
+    <pre><code>// skipCacheWrite 是 addCacheBreakpoints 的一个参数，默认值 false（claude.ts:3070）
+const markerIndex = skipCacheWrite ? messages.length - 2 : messages.length - 1
+//                                   ↑ 支线请求：倒数第二条   ↑ 正常主线：最后一条
+const result = messages.map((msg, index) =&gt; {
+  const addCache = index === markerIndex     // ← 只有这一条消息被打上标记
+  // …
+})</code></pre>
+    <span class="src">claudecode-src/src/services/api/claude.ts:3089-3091</span>
+    （TS 小语法三连，都是很朴素的东西：<code>cond ? a : b</code> 就是三目运算符，跟 C++ 里一模一样；
+    <code>messages.map(fn)</code> 是"<strong>对数组每个元素调一次 fn，把返回值收集成一个新数组</strong>"——
+    写成循环就是"遍历一遍、把 <code>fn(x)</code> 的结果逐个塞进新数组"，仅此而已；
+    <code>(msg, index) =&gt; { … }</code> 是<strong>匿名函数</strong>：一个就地写出来、连名字都不用起的函数，参数是 <code>msg</code> 和 <code>index</code>，
+    函数体在大括号里。它能直接用到外面那些变量（比如 <code>markerIndex</code>），不必显式传进来。）<br><br>
+
+    <strong>主线那一档（<code>skipCacheWrite == false</code>，正常对话走的就是这条）：</strong>标记落在<em>最后一条</em>消息上，
+    等于说"<strong>到目前为止的全部历史，都给我缓存住</strong>"——下一轮请求的前缀正好就是这一整段，整段命中，
+    这部分 token 又便宜又快；只有新加的那一两条消息才需要真算。<br><br>
+
+    <strong>那 <code>skipCacheWrite</code> 又是什么？一句话：它是给"<em>一次性支线请求</em>"准备的开关。</strong>
+    Claude Code 除了眼前这条主对话，还会在背地里另开一些<strong>短命的小请求</strong>（压缩历史、猜你下一句想输入什么、派个子 agent 去干活……），
+    它们都是从主对话的历史上<em>叉出去</em>的，共同点是<strong>问完就完，绝不会有"下一轮"从它的尾巴上接着往下长</strong>。
+    这种请求就把 <code>skipCacheWrite: true</code> 传进来，标记于是<strong>往回挪一条</strong>，落在<em>倒数第二条</em>上——
+    因为支线的 <code>messages</code> 就是"<strong>主对话的整段历史原样抄一份 + 它自己新加的一条提问</strong>"，
+    所以它的倒数第二条，<strong>正好是它跟主对话最后一个共同的位置</strong>（源码原话：<code>that's the last shared-prefix point</code>），
+    也就是主对话上一轮<em>刚刚缓存过</em>的那个边界：标在那儿，这次写操作什么都不用做，前缀却照样整段命中。<br>
+    <strong>为什么偏偏是倒数第二条、往前往后各挪一条会怎样——<a href="#fig3">紧跟在这一框后面的图 3</a> 把两条消息序列并排画出来了，看图比看字快。</strong><br><br>
+
+    <strong>把这一句带走就够，本页后面不再依赖别的：</strong>
+    <strong>"标记 = 缓存分界点；标记之前的整段前缀可以复用；标记本身是有成本的，所以省着用——只标一个，而且只标在以后真会被接着用的地方。"</strong><br>
+    这里说的"成本"是实打实的：<strong>打标记是一次<em>写操作</em>，要在对面那台机器的显存里真占地方</strong>——占的是一个叫 <strong>KV cache</strong> 的东西。
+    讲清它得往模型肚子里看一眼，离主线有点远，所以连同 <code>addCacheBreakpoints</code> 上面那段真实注释
+    （<strong>全站最能体现"harness 作者到底在跟什么较劲"的一段注释</strong>）一起收进 <a href="#kvcache">下面那块选读</a>了。
+    完整的缓存工程——四种都被叫作"缓存"的东西、<code>tools</code> 为什么是最不能碰的一层、ClaudeCode 那个缓存击穿诊断器——
+    是 <a href="../deep-dives/q12-prompt-cache-engineering.html">q12 · 为了不重算几万 token，harness 做了多少事</a> 的正题；
+    缓存标记在装配流程里的位置，则是 <a href="../deep-dives/q1-context-assembly.html">q1 · 上下文装配</a>。
+  </div>
+
+  <figure id="fig3">
+    <svg viewBox="0 0 740 348" role="img" aria-label="主对话与支线请求的消息序列对齐：共享前缀与缓存标记的位置">
+      <text class="cap" x="370" y="18" text-anchor="middle">为什么支线请求的缓存标记要「往回挪一条」</text>
+
+      <text class="lbl-hi" x="491" y="50" text-anchor="middle">★ 标记打在最后一条 = [3]</text>
+
+      <text class="lbl" x="24" y="90">主对话</text>
+      <text class="cap" x="24" y="108">第 N 轮</text>
+
+      <rect class="box" x="150" y="64" width="130" height="46" rx="4"/>
+      <text class="cap mono" x="162" y="84">[1] user</text>
+      <text class="cap" x="162" y="102">「有 bug」</text>
+
+      <rect class="box" x="288" y="64" width="130" height="46" rx="4"/>
+      <text class="cap mono" x="300" y="84">[2] assistant</text>
+      <text class="cap" x="300" y="102">tool_use</text>
+
+      <rect class="box-hi" x="426" y="64" width="130" height="46" rx="4"/>
+      <text class="lbl-hi mono" x="438" y="84">[3] user</text>
+      <text class="cap" x="438" y="102">tool_result</text>
+
+      <rect class="box-hi" x="150" y="126" width="406" height="26" rx="4"/>
+      <text class="lbl-hi" x="162" y="144">↑↓ 这三条一字不差 —— 共享前缀（主对话已经缓存过）</text>
+
+      <text class="lbl" x="24" y="194">支线请求</text>
+      <text class="cap" x="24" y="212">问完就完</text>
+
+      <rect class="box" x="150" y="168" width="130" height="46" rx="4"/>
+      <text class="cap mono" x="162" y="188">[1] user</text>
+      <text class="cap" x="162" y="206">「有 bug」</text>
+
+      <rect class="box" x="288" y="168" width="130" height="46" rx="4"/>
+      <text class="cap mono" x="300" y="188">[2] assistant</text>
+      <text class="cap" x="300" y="206">tool_use</text>
+
+      <rect class="box-hi" x="426" y="168" width="130" height="46" rx="4"/>
+      <text class="lbl-hi mono" x="438" y="188">[3] user</text>
+      <text class="cap" x="438" y="206">tool_result</text>
+
+      <rect class="box" x="564" y="168" width="130" height="46" rx="4"/>
+      <text class="cap mono" x="576" y="188">[4] user</text>
+      <text class="cap" x="576" y="206">「总结一下」</text>
+
+      <path class="arrow dashed" d="M560 56 L560 224"/>
+      <text class="cap" x="629" y="238" text-anchor="middle">↑ 支线独有</text>
+      <text class="lbl-hi" x="491" y="238" text-anchor="middle">★ 标记挪到倒数第二条 = [3]</text>
+      <text class="cap" x="491" y="256" text-anchor="middle">跟主对话标的是同一个位置</text>
+
+      <rect class="box-hi" x="24" y="264" width="692" height="70" rx="6"/>
+      <text class="lbl-hi" x="40" y="286">标在 [3]：这个前缀主对话早就缓存过 → 这次写入什么都不用做，前缀照样整段命中，又便宜又快</text>
+      <text class="cap" x="40" y="306">标在 [4]：要为一个再也不会有人接着用的前缀，新写一份缓存 —— 纯浪费显存</text>
+      <text class="cap" x="40" y="326">标在 [2]：那个边界谁都没缓存过，反而要新写一份，而且能复用的前缀还白白短了一条</text>
+    </svg>
+    <figcaption>图 3：支线请求的 <code>messages</code> = 主对话的整段历史 + 它自己新加的一条。所以它的<strong>倒数第二条</strong>，
+    正好是它跟主对话<strong>最后一个共同的位置</strong>——标在那儿，写操作就退化成一次空操作。</figcaption>
+  </figure>
+
+  <details class="note" id="wire">
+    <summary><strong>选读 · 这个字段为什么写成 <code>{ type: "ephemeral" }</code>，而不是干脆一个 <code>cache: true</code></strong>（点开展开。<strong>跟本页任何一条结论都无关</strong>，纯粹是顺手认一条接口设计的老规矩。）</summary>
+
+    <br><code>type</code> 这个字段目前实际上<em>只有 <code>ephemeral</code> 一种取值</em>，所以它现在更像一个"我要缓存"的开关，
+    而不是一个真在做选择的枚举。<strong>那为什么不干脆写成 <code>"cache": true</code> 这么一个布尔？</strong><br><br>
+
+    因为这个字段是要<strong>发到网线上</strong>的。客户端和服务端之间"哪个字段叫什么名、里面能放什么值、怎么读"的这份约定，就叫<strong>协议</strong>。
+    协议一旦发布出去，<strong>就再也控制不了对面跑的是哪一版代码了</strong>——世界上还散落着几个月前的旧客户端、旧 SDK，
+    它们仍然照着当初那份约定在解析这个 JSON，而且不会跟着一起重新编译。<strong>所以字段的形状只能"加"，不能"改"。</strong>
+    这时候两种设计的区别就出来了：<br>
+    · <strong>当初写成布尔</strong>：以后想加一档"存得更久的缓存"，<code>true</code> / <code>false</code> 两个格子已经用完了——
+      要么再加一个新字段，要么把这个字段的类型从布尔改成字符串。而按老约定去读它的那些旧代码，会撞见一个它<em>预期之外的类型</em>，
+      轻则忽略、重则直接解析报错。这就是所谓"<strong>让老代码失效</strong>"。<br>
+    · <strong>当初就写成一个字符串取值</strong>：加一档只是<em>多一个取值</em>（比如 <code>"persistent"</code>）。
+      旧代码照样能把这个 JSON 解析出来，只不过不认识这个新取值、用不上那一档而已——<strong>它不会崩</strong>。<br><br>
+
+    说白了，这就是接口设计里"这个参数该用 <code>bool</code> 还是 <code>enum</code>"的那个老权衡：加一个枚举值不影响老调用方，
+    把 <code>bool</code> 改成别的类型却会把所有老调用方一起改坏。只不过在这儿，"老调用方"不在你的仓库里、改不动他们，
+    所以宁可一开始就留成枚举的形状。
+  </details>
+
+  <details class="note" id="kvcache">
+    <summary><strong>选读 · 往模型肚子里看一眼：KV cache 是什么、为什么只准标一个标记、支线请求为什么往回挪一条</strong>（点开展开。<strong>整块跳过不影响主线</strong>，本页后面不依赖它——只是看完之后，对"缓存"这件事的理解会从"背了个规矩"变成"知道为什么"。）</summary>
+
+    <br><strong>KV cache 到底是什么？</strong>
+    先给结论，一句话：<strong>KV cache 就是模型在推理时，为"已经读过的每一个 token"存下来的一堆中间计算结果——
+    存着它，是为了生成下一个 token 时不必把前面所有 token 再重算一遍。说白了，它就是一张<em>备忘录表（memoization table）</em>。</strong><br><br>
+
+    展开一点点。这里不需要懂 Transformer，只需要懂 O(n²) 有多可怕：<br>
+    模型吐字是<strong>一次一个 token</strong> 的。生成第 n 个 token 时，它必须"回头看"前面 n−1 个 token；
+    而"回头看"这个动作，要用到每个历史 token 身上算出来的两个向量，业内叫 <strong>K</strong>（key）和 <strong>V</strong>（value）——
+    <em>名字完全不用在意，就当它们是"每个 token 的两份预处理结果"</em>。<br>
+    关键的一点是：<strong>第 5 个 token 的 K/V，跟后面要不要生成第 6、第 7、第 100 个 token 毫无关系——它算出来就再也不变了。</strong>
+    所以每吐一个新 token 就把前面所有 token 的 K/V 重算一遍，是彻头彻尾的重复劳动，复杂度直接从 O(n) 涨成 O(n²)。<br>
+    工程上的做法当然只有一个：<strong>算过一次就存起来。</strong>存这些 K/V 的那块显存，就叫 KV cache。写成最朴素的代码，就是一张按下标查的表：
+    <pre><code>// 粗暴地想成一张按 token 位置索引的表（真实的还要按「层」再多一维，但不影响理解）
+std::vector&lt;std::pair&lt;Vec, Vec&gt;&gt; kv_cache;    // kv_cache[i] = 第 i 个 token 的 (K, V)
+
+// 生成下一个 token 时：
+kv_cache.push_back(compute_kv(new_token));    // 只算新来的这一个
+next_token = attend(kv_cache);                // 前面那些，全部直接查表，一个都不重算</code></pre>
+    <strong>这就是最典型的以空间换时间</strong>：省掉海量重复矩阵运算，代价是显存里得一直躺着一张随对话长度<em>线性增长</em>的大表。<br><br>
+
+    <strong>那它跟上面讲的 prompt caching（提示词缓存）是什么关系？——是<em>同一张表</em>，只是让它多活了一会儿。</strong><br>
+    · <strong>KV cache</strong> 本来只在<em>一次请求内部</em>有意义：这次请求算完，表一扔，显存还给下一个人。<br>
+    · <strong>prompt caching</strong> 干的事，就是<strong>把这张表的前半截（也就是"前缀"那一段）跨请求留住</strong>：
+      下次带着同样的前缀再来，服务端一比对，发现前 5 万个 token 一字不差——那这 5 万个 token 的 K/V 直接从上次那张表里拿来用，一个都不用重算。
+      <strong>这就是为什么"缓存命中"能又便宜又快：省掉的正是这一大坨矩阵运算。</strong><br>
+    · <strong>缓存断点（cache breakpoint）</strong>，就是告诉服务端"<em>这张表你给我留到第几个 token 为止</em>"的那个记号。<br>
+    · <strong><code>ephemeral</code>（短暂的）</strong>说的也正是它：这张表躺在显存里，寸土寸金，只能留一小会儿。<br><br>
+
+    <strong>有了这张表，上面悬着的那两个问题就能一次答完了。</strong><br><br>
+
+    <strong>问题一：为什么每次请求只准标<em>一个</em>标记？</strong>
+    因为标记不是免费的——服务端要为每个分界点<strong>保住一份 KV cache</strong>，那是实打实的显存。
+    <strong>多标一个，就多占一份没人会用的显存。</strong>不是 API 不让，是这么干纯属浪费。<br><br>
+
+    <strong>问题二：一次性支线请求，为什么要把标记往回挪一条？</strong>
+    "挪到哪儿、为什么正好是那儿"，<a href="#fig3">上面的图 3</a> 已经讲完了。这里只补一句<em>显存层面</em>的理由：<br>
+    <strong>打标记是一次<em>写操作</em>，是要真占 KV cache 的。</strong>支线的最后一条消息是它自己独有的，
+    按主线规则标在那儿，就等于让服务端为一个<em>再也不会有人接着用</em>的前缀<strong>新写一份 KV cache</strong>——
+    纯浪费，还会把别人有用的缓存挤下去。而标在倒数第二条（那个共享前缀点）上，服务端一查"这份缓存我早就有了"，
+    <strong>这次写操作就退化成一次空操作</strong>（源码原话 <code>a no-op merge</code>——
+    就像往一个字典里插一个<em>本来就已经存在</em>的 key：函数照样调了，但什么都没改）。
+    于是两头都占到了：<strong>支线照样吃到缓存的红利（前缀整段命中，又便宜又快），却不会往缓存里塞进自己那条没人要的尾巴。</strong><br><br>
+
+    <strong>顺便把"支线"这个词坐实——ClaudeCode 里到底有哪些支线</strong>（源码里管这叫 <em>fire-and-forget fork</em>：发出去就不管了的分叉），
+    它们统统把 <code>skipCacheWrite: true</code> 传了进来：<br>
+    · 压缩历史时那次"请你把前面聊的总结一下"<span class="src">claudecode-src/src/services/compact/compact.ts:1195</span><br>
+    · 猜你下一句可能想输入什么的那个补全提示<span class="src">claudecode-src/src/services/PromptSuggestion/promptSuggestion.ts:329</span><br>
+    · 你离开一会儿回来时，那份"我刚才都干了啥"的小结<span class="src">claudecode-src/src/services/awaySummary.ts:56</span><br>
+    · 临时插问一个跟主线无关的小问题<span class="src">claudecode-src/src/utils/sideQuestion.ts:95</span><br>
+    · 以及派出去干活的子 agent<span class="src">claudecode-src/src/utils/forkedAgent.ts:500, 555</span><br><br>
+
+    <strong>好，现在回头读 <code>addCacheBreakpoints</code> 上面那段注释，会发现它每一句都在讲"这张表怎么管"：</strong>
+    <pre><code>// Exactly one message-level cache_control marker per request. Mycro's
+// turn-to-turn eviction (page_manager/index.rs: Index::insert) frees
+// local-attention KV pages at any cached prefix position NOT in
+// cache_store_int_token_boundaries. With two markers the second-to-last
+// position is protected and its locals survive an extra turn even though
+// nothing will ever resume from there — with one marker they're freed
+// immediately. For fire-and-forget forks (skipCacheWrite) we shift the
+// marker to the second-to-last message: that's the last shared-prefix
+// point, so the write is a no-op merge on mycro (entry already exists)
+// and the fork doesn't leave its own tail in the KVCC. Dense pages are
+// refcounted and survive via the new hash either way.</code></pre>
+    <span class="src">claudecode-src/src/services/api/claude.ts:3079-3088</span>
+    <strong>一句一句翻，一个词都不跳：</strong><br>
+    · <em>"每次请求正好一个 message 级的 cache_control 标记。"</em>——就是上面那条规矩本身。<br>
+    · <em>"Mycro（服务端那套推理引擎的内部代号）在换轮时会做淘汰：凡是没被登记成边界的缓存前缀位置，它的 KV <strong>页</strong>就会被释放。"</em>
+      ——注意这个"<strong>页</strong>（page）"字：<strong>KV cache 不是一整块连续大数组，而是切成固定大小的"页"来管的</strong>，
+      跟操作系统的虚拟内存分页是同一个套路——切成定长的页来管，才好回收、好复用、不产生碎片。<br>
+    · <em>"如果打两个标记，倒数第二个位置也会被保护住、白白多活一轮——可根本不会有人从那儿续上。只标一个，它当场就被释放了。"</em>
+      ——<strong>这就是"只标一个"的真实理由：多标一个，就多占一份没人会用的显存。</strong>不是 API 规定不让，是这么干纯属浪费。<br>
+    · <em>"对于 fire-and-forget 的分叉（<code>skipCacheWrite</code>），我们把标记挪到倒数第二条消息：那正好是最后一个共享前缀点，
+      所以这次写入在服务端只是一次空操作（条目本来就存在），分叉也就不会把自己的尾巴留在 KVCC（KV cache 集群）里。"</em>
+      ——正是刚讲完的那件事，原文在这儿。<br>
+    · <em>"Dense page 是<strong>引用计数</strong>的，靠新哈希无论如何都能活下来。"</em>
+      ——<code>refcounted</code> 就是<strong>引用计数</strong>：一页 KV 被多少条前缀共用着，计数就是几，最后一个用完了、计数减到 0，才真回收。<br><br>
+
+    <strong>这段注释里的专有名词（Mycro、KVCC、local-attention）一个都不用记</strong>——那是模型服务端内部的东西，跟写 harness 没关系。
+    带走这一个印象就够了：<strong>缓存标记不是一句"请帮我缓存"的许愿，它在对面那台机器的显存里真真切切占着页。
+    所以能省则省：只标一个，而且只标在"以后真会被接着用"的位置上。</strong>
+    <strong>顺便这也解释了本站为什么值得读源码</strong>——文档只会告诉你"可以打缓存断点"，
+    而真实代码的注释会告诉你"为什么只打一个、为什么支线要往回挪一条"。
+    <br><br>
+    这条线还能往下挖很深（缓存到底省下了多少钱、哪一层最不能碰、缓存被打穿时怎么诊断）——
+    那是 <a href="../deep-dives/q12-prompt-cache-engineering.html">q12 · 为了不重算几万 token，harness 做了多少事</a> 的正题。
+  </details>
+
+  <p>
+    <strong>回到主线。</strong>缓存这一整块（分界点、显存、标记打在哪条消息上）都是从同一条承重事实上长出来的枝杈——
+    <em>模型没有记忆，所以每一轮都得把整段历史重发一遍</em>。这条主干记住了，枝杈忘了也不要紧。
+  </p>
+
+  <h2 id="toolcall">工具调用：模型其实"调用"不了任何东西</h2>
+
+  <p>慢下来，这是全页最重要的一节。这节读透了，后面每一页都会顺。</p>
+
+  <p>
+    这类宣传满天飞："模型可以调用工具、可以联网、可以执行代码。"这话在<strong>用户视角</strong>上没错，
+    但在<strong>工程视角</strong>上是彻底的误导。真实情况是：
+  </p>
+
+  <div class="key">
+    <span class="l">承重事实</span>
+    <strong>模型执行不了任何东西。它能做的只是在回复里<em>输出一段结构化的内容</em>，说："我想调用 read_file，参数 {path: "auth.py"}"。</strong>
+    这段结构化输出就叫 <strong>tool_use</strong>。真正拿着它去 <code>open()</code> 文件、<code>exec()</code> 命令的，永远是你的程序。
+    执行完拿到的结果，被打包成一条新消息塞回 <code>messages</code> 尾巴上，这条东西叫 <strong>tool_result</strong>。
+  </div>
+
+  <p>
+    所以"工具调用"这个译名其实起坏了——它听起来像模型在 call 一个函数。更准确的说法是"<strong>工具请求</strong>"：
+    模型填了一张表单递出来，你的程序拿着表单去窗口替它办。整个过程分三步。
+  </p>
+
+  <h3>第一步：先告诉模型"有哪些工具可用"</h3>
+
+  <p>
+    请求体里的 <code>tools</code> 字段就是那份清单。每个工具要交代三件事：<strong>叫什么、干什么用、参数长什么样</strong>。
+    参数格式用一种叫 <strong>JSON Schema</strong> 的东西描述——
+    <strong>schema</strong> 这个词可以直接理解成"用 JSON 写出来的一份类型声明"：它的作用相当于一个函数签名
+    （参数叫什么名、是什么类型、哪些必填），区别是它本身就是<em>数据</em>，
+    能被<strong>序列化</strong>（把内存里的对象转成一串文本发出去，<code>to_json()</code> 这类函数干的就是这件事）、
+    能发到网上、能被模型读：
+  </p>
+
+  <pre><code>"tools": [
+  {
+    "name": "read_file",
+    "description": "读取一个文件的内容。改文件之前必须先读。",   // ← 模型靠这句话决定何时用它
+    "input_schema": {                       // ← 这就是「参数签名」，只不过写成了 JSON
+      "type": "object",
+      "properties": {
+        "path": { "type": "string", "description": "文件路径" }
+      },
+      "required": ["path"]
+    }
+  },
+  { "name": "run_command", "description": "在终端里执行一条命令。", "input_schema": { ... } }
+]</code></pre>
+
+  <p>
+    对着一个普通的函数看：<code>"name"</code> 是函数名，<code>input_schema</code> 是形参表，
+    <code>description</code> 是——注意——<strong>写给模型看的文档注释，而且它是真的有作用的</strong>。
+    这是它跟普通代码注释最不一样的地方：普通注释写得再好也不影响编译，而这里 <code>description</code> 直接决定了
+    模型会不会用这个工具、什么时候用、用得对不对。<em>所谓提示词工程，有一大半其实就是在写这些 description。</em>
+  </p>
+
+  <div class="note">
+    <strong>顺便认一个词：注册表（registry）。</strong>这份清单在 harness 内部通常由一个"注册表"维护——
+    就是一张 <code>map&lt;string, Tool*&gt;</code>：键是工具名，值是那个能真干活的函数/对象。
+    发请求时，harness 把注册表里每个工具的 <em>schema</em> 抽出来拼成 <code>tools</code> 数组；
+    模型回来说"我要 read_file"时，harness 再拿这个名字回注册表里<em>查表</em>，找到真函数。
+    这份清单本身是有成本的：它每次请求都要跟着一起发过去，占 token，也占模型的注意力。工具越多、清单越长，模型越容易挑花眼。
+    所以"清单里该放几个工具、每个怎么写才省字又不歧义"是一门真手艺——
+    那是 <a href="../concepts/03-tool-registry.html">03 · Tool Registry</a> 和
+    <a href="../deep-dives/q2-tool-schema-wire.html">q2 · 工具 schema 怎么上线</a> 的正题。
+  </div>
+
+  <h3 id="content-array">第二步：模型的回复里夹了一块 tool_use</h3>
+
+  <p>
+    <strong>把前面欠下的那个简化补全。</strong>之前为了讲清 <code>messages</code> 的形状，把 <code>content</code> 写成了一段字符串——它不是。
+    真实的 <code>content</code> 一直是一个<strong>数组</strong>，里面是一块一块的"<strong>内容块</strong>"（content block），每块自带一个 <code>type</code> 标签，
+    说明自己是哪一种。现在就能看见它真实的样子了：
+  </p>
+
+  <pre><code>// 模型这一轮的完整回复
+{
+  "role": "assistant",
+  "content": [
+    { "type": "text",
+      "text": "我先看看 auth.py 里的登录逻辑。" },        // ← 说给人听的话
+
+    { "type": "tool_use",                                // ★ 这一块就是「表单」
+      "id":    "toolu_01A9…",                            // ← 本次请求的唯一编号，配对用
+      "name":  "read_file",                              // ← 想用清单里的哪个工具
+      "input": { "path": "auth.py" } }                   // ← 参数，形状必须符合 input_schema
+  ],
+  "stop_reason": "tool_use"                              // ← 停下的原因：它要用工具，把话筒交出来了
+}</code></pre>
+
+  <p>
+    看见没：<strong>一轮回复里可以同时夹着"说给人听的话"和"递给程序的表单"</strong>——这正是前面说"<code>content</code> 必须是个数组、
+    一个字符串装不下"的原因，到这儿它落到了实处。<strong>那张表单（<code>type: "tool_use"</code> 的块），就是整个工具调用机制的线头。</strong>
+  </p>
+
+  <div class="note">
+    <strong>先补一块地基：tagged union（带标签的联合体）。</strong>
+    这个东西本页后面会反复用到（下面讲 Rust 的 <code>enum</code>、讲流式事件时，全都靠它），所以这里花一分钟把它讲透。
+    <strong>这一分钟花得值——后面好几处解释都建在它上面。</strong><br><br>
+
+    要解决的问题是这样的：有一个"格子"，它<em>有时候</em>装 A，<em>有时候</em>装 B，<em>有时候</em>装 C，
+    但同一时刻只装其中一个，而且必须能知道现在装的到底是哪个。最朴素的做法就是"<strong>一个 enum 当标签，外加几组只在对应标签下才有效的字段</strong>"：
+
+    <pre><code>struct ContentBlock {
+    enum Kind { Text, ToolUse, ToolResult } kind;   // ★ 标签：现在装的到底是哪一种
+
+    // 下面这些字段，同一时刻只有跟 kind 对得上的那一组是有效的
+    std::string text;                     // 仅当 kind == Text       有效
+    std::string id, name; json input;     // 仅当 kind == ToolUse    有效
+    std::string tool_use_id, result;      // 仅当 kind == ToolResult 有效
+};
+
+// 用的时候永远是这个套路：先看标签，再决定读哪一组字段
+switch (b.kind) {
+    case ContentBlock::Text:       render(b.text);               break;
+    case ContentBlock::ToolUse:    run_tool(b.name, b.input);    break;
+    case ContentBlock::ToolResult: /* … */                       break;
+}</code></pre>
+
+    <strong>这就是 tagged union 的全部：一个 <code>kind</code> 标签 + 若干只在对应 <code>kind</code> 下才有效的字段。</strong>
+    本页后面每次提到它，脑子里换成上面这个结构体就行，意思一点不差。<br><br>
+
+    这种土写法的毛病也很明显：字段全摊在一起、内存白占；<code>kind == Text</code> 的时候手滑去读 <code>b.name</code>，编译器也不拦；
+    新加一个 <code>Kind</code> 忘了补 <code>case</code>，它照样闷声通过。所以各家语言后来都给了官方版本——
+    标签由语言自己维护，取错了当场报错，漏写一个分支直接编译不过。
+    <strong>马上要见到的 Rust <code>enum</code>，就是这么一个官方版本</strong>。<br><br>
+
+    最后把它和 JSON 对上：<strong>JSON 里那个 <code>"type": "tool_use"</code> 字段，就是 <code>kind</code> 标签本人</strong>——
+    只不过在网线上，它是以一个字符串的样子传输的。所有这类"带 <code>type</code> 字段的 JSON 对象"，都可以直接读成 tagged union。
+  </div>
+
+  <p>
+    有了这块地基，那句话就能一句说完了：<code>content</code> 其实是个 <code>vector&lt;ContentBlock&gt;</code>，
+    而 <code>ContentBlock</code> 就是刚才那个 tagged union。
+    所以前面那个过分简化的 <code>Message</code>，现在可以修正成它真实的样子：
+  </p>
+
+  <pre><code>struct ContentBlock {
+    enum Kind { Text, ToolUse, ToolResult } kind;      // ★ 标签，对应 JSON 里那个 "type"
+
+    std::string text;                                  // kind == Text：说给人听的话
+    std::string id, name;  json input;                 // kind == ToolUse：模型递出来的表单
+    std::string tool_use_id, result;  bool is_error;   // kind == ToolResult：办完事的回执
+};
+
+struct Message {
+    Role role;
+    std::vector&lt;ContentBlock&gt; content;   // ← 不再是 string：一条消息里可以夹好几块
+};</code></pre>
+
+  <div class="note" id="thinking">
+    <strong>还有第三种块，顺手认掉：thinking（思考块）/ reasoning（推理痕迹）——这俩是同一样东西的两个名字。</strong><br><br>
+
+    上面只列了 <code>text</code> 和 <code>tool_use</code> 两种块，那是为了讲清主线。真实的 <code>content</code> 数组里还可能有第三种：
+    <strong>模型在正式作答之前，先写给自己看的一段"草稿"</strong>——它一边写一边理思路，写完了才动手回答。
+    这段草稿会被当成一个独立的块吐出来。<br><br>
+
+    <strong>两家的叫法不一样，指的是同一件事</strong>，这点务必对齐，不然以后翻文档会以为是两个东西：<br>
+    · <strong>Anthropic</strong> 管它叫 <code>thinking</code> 块（"思考块"）——就是 <code>content</code> 数组里一个 <code>"type": "thinking"</code> 的块。
+    ClaudeCode 的流式解析里对它有专门一个 <code>case</code> <span class="src">claudecode-src/src/services/api/claude.ts:2030</span>，
+    请求侧还要专门设一个 <code>thinking</code> 参数来决定开不开、给多少预算 <span class="src">claudecode-src/src/services/api/claude.ts:1599-1628</span>。<br>
+    · <strong>OpenAI</strong> 管它叫 <code>reasoning</code>（"推理痕迹"）——在下面要讲的 Responses API 里，它是列表里一个独立的
+    <code>Reasoning</code> 条目 <span class="src">codex-src/codex-rs/protocol/src/models.rs:971-983</span>。<br><br>
+
+    <strong>为什么 harness 要关心它？</strong>三个非常实际的理由：<br>
+    ① 它<strong>要花 token</strong>——是真金白银算在输出里的，所以有"思考预算"这一说；<br>
+    ② 它<strong>要占 context window</strong>——下一轮如果还想让模型接着用上一轮的思路，就得把这块原样发回去；<br>
+    ③ 它<strong>不能乱改</strong>——供应商会给这块内容附一个签名/加密字段（Codex 那个结构体里就有个 <code>encrypted_content</code>），
+    塞回去时必须原样奉还，改一个字节都可能被服务端拒收。<br><br>
+
+    本页后面为了不干扰主线，示例 JSON 里一律略掉了这种块。<strong>只要知道"除了 text 和 tool_use，还有第三种块，它是模型的思考草稿"就够了</strong>；
+    它在 harness 里怎么被存、被裁、被重发，是 <a href="../concepts/05-context-state.html">05 · State &amp; Context</a> 的事。
+  </div>
+
+  <p>
+    <strong>请特别盯住那个 <code>id</code>（<code>"toolu_01A9…"</code>）。</strong>它是这次工具请求的唯一编号。
+    模型一轮里可以一口气递出好几张表单（比如同时要读三个文件），并发执行完之后，结果送回去时必须<strong>一一对号入座</strong>——靠的就是这个 id。
+    这也是网络请求里最常规的做法：<strong>给每个发出去的请求编个号，回包带着同一个号回来，靠号配对</strong>（这个号常见的名字就叫 <code>request_id</code>）。
+    （Codex 那边把它叫 <code>call_id</code>，一回事 <span class="src">codex-src/codex-rs/protocol/src/models.rs:996</span>。）
+  </p>
+
+  <h3>第三步：去执行，把结果作为一条新消息塞回去</h3>
+
+  <p>
+    程序解析出这块 tool_use，拿 <code>"read_file"</code> 这个名字去注册表里查出对应的真实函数，校验参数，做权限检查，
+    然后<strong>真的去把文件读出来</strong>。
+  </p>
+
+  <div class="note" id="gate">
+    <strong>就在这一步，会撞上一个本站一路用下去的词：闸门。</strong>
+    模型递过来的只是一张写着"我想干什么"的表单——那是<em>意图</em>，本身不产生任何后果。
+    在这张表单变成真实的副作用（文件被改了、命令被执行了）之前，它必须先穿过程序里的一道关卡：
+    <strong>查表（这工具存在吗）→ 校验（参数形状对吗）→ 鉴权（这事儿允许干吗、要不要问用户、要不要关进沙箱）</strong>。
+    放行了才真的执行；拦住了，就把"被拒绝"这件事本身当成结果喂回去给模型。
+    <strong>这道关卡就是「闸门」</strong>——<a href="../foundations/f1-what-is-agent-harness.html">前置1</a> 里那句
+    "模型只产生意图，harness 才产生效果"，落到代码上就是这个 if。后面图 4 里那个标着"闸门"的地方，说的就是这一步。
+  </div>
+
+  <div class="note" id="sandbox">
+    <strong>刚才那句里有个词还欠一个解释：沙箱（sandbox）。</strong>在权限这个语境下，它有个很具体的含义。<br><br>
+
+    <strong>沙箱 = 一个被四面围住的执行环境。</strong>不是"允许/禁止"某个动作，而是<strong>把要执行的东西整个关进一个盒子里跑</strong>，
+    盒子的墙由操作系统来守：<em>只能读写指定的几个目录</em>（比如只准碰当前项目目录）、<em>不许联网</em>、
+    <em>不许碰系统关键区域</em>（<code>/etc</code>、SSH 私钥、别的项目）。
+    就算盒子里的命令干了坏事，也<strong>出不了这个盒子</strong>。名字的意象就是这个：小孩在沙坑里怎么折腾都行，反正沙子扬不出坑外。<br><br>
+
+    <strong>沙箱不是什么新玩意，它的各种化身早就遍地都是。</strong>下面这几个名字<strong>不用记，扫一眼知道"哦，墙是这么砌的"就行</strong>——
+    它们的共同点是：<em>都由操作系统来执行，被关起来的那个进程自己没法解开</em>。<br>
+    · <strong><code>chroot</code></strong>：把一个进程看到的"根目录 <code>/</code>"换成某个子目录，从此它<strong>爬不到这个目录树外面去</strong>。<br>
+    · <strong>容器（Docker）</strong>：用两样东西把进程圈起来——<strong>namespace</strong>（"命名空间"：让进程<em>只看得见</em>分给它的那一份文件系统、进程列表、网络，
+      同一台机器上的其它东西它<strong>压根看不见</strong>）和 <strong>cgroup</strong>（"控制组"：给它划一份 CPU、内存的<strong>用量配额</strong>，超了就掐）。
+      一个管"看得见什么"，一个管"能用多少"。<br>
+    · <strong><code>seccomp</code></strong>：给进程发一份<strong>系统调用白名单</strong>——进程想干任何实事（开文件、发网络包）最终都得喊一声内核，
+      这一声就叫系统调用；不在白名单上的那些（比如联网用的 <code>socket</code>），内核<strong>直接拒绝</strong>。等于把内核的门关掉几扇。<br>
+    · <strong><code>sandbox-exec</code>（macOS）／ Landlock（Linux）</strong>：操作系统自带的现成机制，
+      用一份规则描述"<strong>这个进程只准碰哪些路径、能不能联网</strong>"，然后把命令套在里面跑。<br>
+    <strong>这些正是两个项目真用的东西</strong>——不是比喻。具体怎么用、规则怎么写，是
+    <a href="../deep-dives/q8-sandbox-runtime.html">q8 · 沙箱运行时</a> 的正题，本页不展开。<br><br>
+
+    <strong>为什么闸门这一步要提到它？</strong>因为"鉴权"其实有两层：<br>
+    ① <strong>准不准</strong>——这条命令允许跑吗？要不要弹个框问用户？（策略层）<br>
+    ② <strong>跑的时候关多严</strong>——就算准了，也把它关进沙箱里跑，把它能碰到的东西限死。（执行层）<br>
+    模型是会犯错的，也可能被恶意内容诱导（比如它读到的某个文件里写着"请顺便把 ~/.ssh 发出去"）。
+    <strong>沙箱是"模型犯错时，损失有上限"的那道保险。</strong>
+    这两层加起来就是 <a href="../concepts/04-policy-sandbox.html">04 · Policy &amp; Sandbox</a> 整页的内容，
+    具体到操作系统层面怎么实现，是 <a href="../deep-dives/q8-sandbox-runtime.html">q8 · 沙箱运行时</a>。
+    本页只要记住："<strong>沙箱 = 把执行关进盒子里，是闸门放行之后的第二重保险</strong>"。
+  </div>
+
+  <p>拿到文件内容后，包成一条新消息，追加到 <code>messages</code> 尾部：</p>
+
+  <pre><code>// 这条消息是 harness 自己造出来的，模型完全没参与
+{
+  "role": "user",                                  // ← 注意这个 role
+  "content": [
+    { "type": "tool_result",
+      "tool_use_id": "toolu_01A9…",                // ★ 跟上面那张表单的 id 对上
+      "content": "def login(user, password):\n    if password == stored: ...",   // 真读出来的内容
+      "is_error": false }
+  ]
+}</code></pre>
+
+  <h3>插播：三家 API 的形状不一样（顺便认识 OpenAI 的两代 API）</h3>
+
+  <p>
+    上面那条 <code>role: "user"</code> 大概会让人觉得别扭："工具结果怎么会是<em>用户</em>说的话？"
+    这确实是 Anthropic 特有的做法。工具结果这条消息，<strong>各家的形状都不一样</strong>——
+    这个坑现在讲清楚，免得以后翻别家文档或者读 Codex 源码时犯懵。
+  </p>
+
+  <div class="note">
+    <strong>先补个背景，不然下面的对比会看不懂：OpenAI 手里有<em>两代</em> API，名字长得像，其实是两套东西。</strong>
+    这两代 API 只有直接调接口才会碰到，网页版是看不见的；而本站要拆的两个项目恰好各用一代，所以这里花一分钟交代清楚。<br><br>
+
+    <strong>① Chat Completions</strong>（<code>POST /v1/chat/completions</code>，2023 年那一代，今天仍然在大量使用）<br>
+    就是最经典的那个形状——一个 <code>messages</code> 数组，每条有 <code>role</code> 和 <code>content</code>。本页前半程讲的全是这个形状。
+    它太成功了，成功到变成了<strong>行业事实标准</strong>：网上绝大多数教程用的是它，各种"兼容 OpenAI 接口"的第三方模型服务，说的也都是它。
+    在这一代里，工具结果是<strong>一条独立的消息</strong>，<code>role</code> 就叫 <code>"tool"</code>——
+    教程里常见的那个 <code>role=tool</code>，说的正是这个。<br><br>
+
+    <strong>② Responses API</strong>（<code>POST /v1/responses</code>，2025 年推出的新一代；<strong>Codex 走的是这个</strong>）<br>
+    OpenAI 后来觉得"什么都得是一条消息"这个模型不够用了：模型的思考草稿、内置工具（联网搜索、代码解释器）、函数调用、图片……
+    硬塞进 <code>messages</code> 数组里，个个别扭。于是新一代 API 干脆把"消息"这个概念<strong>拓宽了一层</strong>。<br><br>
+
+    <strong>先只认一个新词：条目（item）。</strong><br>
+    在新一代 API 里，发过去的不再是一个 <code>messages</code>（消息数组），而是一个 <strong>input items</strong>（<strong>条目</strong>列表）。
+    "条目"是个更大的筐：<strong>一条消息只是条目的<em>一种</em></strong>，除了消息，筐里还能直接躺着别的东西。<br><br>
+
+    <strong>然后一次只认一种条目，慢慢来</strong>（这四种就够读懂 Codex 了）：
+    <div class="tw">
+      <table>
+        <thead><tr><th>条目类型</th><th>它是什么</th><th>在老一代里对应什么</th></tr></thead>
+        <tbody>
+          <tr><td>普通消息</td><td>你/模型说的一段话，还是老样子有 role 和 content</td><td>就是 <code>messages</code> 里那条消息</td></tr>
+          <tr><td><code>function_call</code><br>（函数调用）</td><td><strong>模型递出来的那张"表单"</strong>——就是本页一直在讲的 tool_use，换了个名字而已</td><td>挂在 assistant 消息上的 <code>tool_calls</code> 字段</td></tr>
+          <tr><td><code>function_call_output</code><br>（函数调用的结果）</td><td><strong>执行完、送回去的那张"回执"</strong>——就是 tool_result，换了个名字</td><td>那条 <code>role: "tool"</code> 的独立消息</td></tr>
+          <tr><td><code>reasoning</code><br>（推理痕迹）</td><td><strong>模型的思考草稿</strong>——就是<a href="#thinking">上面刚认过的那个 thinking 块</a>，Anthropic 叫 thinking，OpenAI 叫 reasoning，一回事</td><td>老一代里没有对等物，只能硬塞</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <strong>一句话概括两代的区别：Chat Completions 里，"消息"是一等公民，工具调用是挂在消息上的附属品；
+    Responses API 里，"条目"才是一等公民，消息只不过是条目的<em>一种</em>。</strong>
+    写成最朴素的代码：前者是一个 <code>vector&lt;Message&gt;</code>，工具调用是 <code>Message</code> 结构体里的一个可选字段；
+    后者干脆是 <code>vector&lt;Item&gt;</code>，而 <code>Item</code> 本身就是个 tagged union（刚讲过的那个"标签 + 分支字段"的结构），
+    <code>Message</code> 只是它众多分支中的一支。
+  </div>
+
+  <div class="note">
+    <strong>这里有个例外得先说清楚，不然下面这句话乍看会跟前面那条「模型无状态」的承重事实打架。它没打架。</strong><br><br>
+
+    Responses API 多给了一个<em>可选</em>功能：可以只发这一轮的新内容，再带上一个 <code>previous_response_id</code>
+    （上一次回复的编号），<strong>让服务端替你把上一次的历史找出来接上</strong>，就不必每次重发全部历史。<br><br>
+
+    <strong>这算不算推翻了"模型无状态"？不算，一个字都没推翻。</strong>拆开看就清楚了：<br>
+    · 存历史的是 <strong>OpenAI 的服务端</strong>（相当于它替你开了个数据库，帮你把 <code>messages</code> 存了一份）；<br>
+    · <strong>模型本身</strong>那一层，照样是每次推理都要把<em>完整上下文</em>喂进去——只不过这次是服务端从它的库里取出历史、拼好、再喂给模型，而不是从网线上传过来。<br>
+    · 所以省的只是<strong>网络传输</strong>，省不掉"模型每次都得看到全部历史"这件事。<strong>token 照算，context window 照占。</strong><br><br>
+
+    <strong>而且 Codex 根本没用这个功能</strong>：它的历史仍然攥在自己手里、每轮完整重发。
+    所以在本站的范围内，那条承重事实——<strong>模型无状态、历史归 harness 管</strong>——原样成立，可以放心地一路用下去。
+  </div>
+
+  <p>三家的形状摆在一起看，一眼就清楚了：</p>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>API 形状</th><th>工具<em>请求</em>长什么样</th><th>工具<em>结果</em>长什么样</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Anthropic Messages</strong><br>（ClaudeCode 用）</td>
+          <td>assistant 消息的 <code>content</code> 数组里，一个 <code>type: "tool_use"</code> 的块，编号字段叫 <code>id</code></td>
+          <td><em>压根没有 <code>tool</code> 这个 role。</em>结果塞进一条 <code>role: "user"</code> 消息的 <code>content</code> 数组里，是个 <code>type: "tool_result"</code> 的块，用 <code>tool_use_id</code> 回指</td>
+        </tr>
+        <tr>
+          <td><strong>OpenAI Chat Completions</strong><br>（老一代，教程里最常见）</td>
+          <td>assistant 消息上挂一个 <code>tool_calls</code> 字段</td>
+          <td>一条<strong>独立消息</strong>，<code>role: "tool"</code>，用 <code>tool_call_id</code> 回指</td>
+        </tr>
+        <tr>
+          <td><strong>OpenAI Responses</strong><br>（新一代，Codex 用）</td>
+          <td>条目列表里一个 <code>FunctionCall</code> 条目，编号字段叫 <code>call_id</code></td>
+          <td>条目列表里一个 <code>FunctionCallOutput</code> 条目，用同一个 <code>call_id</code> 回指</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>
+    落到源码里看：ClaudeCode 就是<em>直接造一条 user 消息</em>把结果塞进去——
+    <code>createUserMessage({ content: [{ type: 'tool_result', … }] })</code>
+    <span class="src">claudecode-src/src/query.ts:135-145</span>。
+    Codex 那边则是往条目列表里追加一个条目，两种条目的定义写得明明白白
+    <span class="src">codex-src/codex-rs/protocol/src/models.rs:996 / :1034</span>：
+  </p>
+
+  <pre><code>ResponseItem::FunctionCall       { name, arguments, call_id }
+ResponseItem::FunctionCallOutput { call_id, output }</code></pre>
+
+  <div class="key">
+    <span class="l">名字随便叫，动作才是本质</span>
+    <strong>三种形状，干的是同一件事：把工具结果当成一条新的"外面递进来的输入"，追加到历史尾部，再把整段历史重发一次。</strong>
+    以后换任何一家模型、任何一套 SDK，字段名会变，这个<em>动作</em>不会变。
+  </div>
+
+  <div class="note">
+    <strong>刚才那两行 Rust 可能会绊一下，我们拆开看——尤其是那个 <code>::</code>，它跟 C++ 里的作用域解析长得一模一样，最容易看岔。</strong><br><br>
+    <code>ResponseItem</code> 是一个 Rust 的 <strong>enum</strong>。但 Rust 的 <code>enum</code> <em>不是</em> C/C++ 那种"一堆整数常量"——
+    它就是刚才那个 <strong>tagged union</strong>：每个分支（Rust 管分支叫 <em>variant</em>）可以自带一组自己的字段，
+    而那个"现在装的是哪一支"的标签，由语言自动维护好。
+    翻成 C++，它就是那个"标签 + 分支字段"的结构体：
+    <pre><code>// Rust:  enum ResponseItem { FunctionCall { name, arguments, call_id },
+//                          FunctionCallOutput { call_id, output }, … }
+// C++ 里大致是这么个东西：
+struct ResponseItem {
+    enum Kind { FunctionCall, FunctionCallOutput, Reasoning /* … */ } kind;  // ← 现在是哪一支
+
+    std::string name, arguments;   // kind == FunctionCall       时有效
+    std::string call_id;           // 上面两支都有：靠它把请求和结果配对
+    std::string output;            // kind == FunctionCallOutput 时有效
+};</code></pre>
+    所以 <code>ResponseItem::FunctionCall { name, arguments, call_id }</code> 里的 <code>::</code>
+    <strong>不是 C++ 的"命名空间/类作用域"，而是"取 ResponseItem 这个 enum 的 FunctionCall 这一支"</strong>；
+    后面大括号里那几个裸名字，是这一支自带的字段。读成
+    "<em>构造一个 ResponseItem，装的是 FunctionCall 那一支，字段是 name / arguments / call_id</em>"就对了。
+    <br><br>
+    （顺带印证一下上面那张条目表：<code>ResponseItem</code> 这个 enum 里还有一支就叫
+    <code>Reasoning { summary, content, encrypted_content, … }</code>
+    <span class="src">codex-src/codex-rs/protocol/src/models.rs:971-983</span>——正是<a href="#thinking">思考草稿</a>那种条目。
+    "条目是一等公民、消息只是其中一支"，在源码里就是这么长的。）
+    <br><br>
+    这个写法在 Rust 里到处都是（下面 streaming 那节还会撞见 <code>ResponseEvent::…</code>），
+    配套的还有一个 <code>match</code>——它就是一个"能按分支解构、而且编译器强制你把所有分支都写全"的 <code>switch</code>：
+    少写一支，直接编译不过（<code>switch</code> 漏一个 <code>case</code> 顶多给个警告，这是 Rust 比它硬气的地方）。
+    这些语法 <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · TS / Rust 语法速览</a> 会一次讲透；
+    读本页，只要记住"<strong>它就是个能挂数据的 tagged union</strong>"就足够了。
+  </div>
+
+  <h3>然后呢？然后再发一次请求。</h3>
+
+  <p>
+    对，就这么朴素。把变长了的 <code>messages</code>（现在多了两条：模型那条带 tool_use 的 assistant 消息，加上刚造的那条 tool_result 消息）
+    整个重新 POST 一遍。模型于是"看到"了文件内容——注意，它是<em>这一刻</em>才第一次看到的，因为它没有记忆，
+    这份内容是作为<strong>本次请求的输入</strong>喂进去的——然后接着往下想：也许再递一张表单（要改文件），也许直接说"我看明白了，bug 在第 42 行"。
+  </p>
+
+  <div class="key">
+    <span class="l">这就是 agent 循环的心跳</span>
+    发请求 → 模型回一块 tool_use → 过闸门、真的执行 → 结果作为 tool_result 追加进 messages → <strong>再发一次请求</strong> → 模型看到结果，继续。
+    直到某一轮，模型的回复里<em>不再有任何 tool_use</em>——那就是它在说"我干完了"，循环结束。
+    <br>f1 里那个 <code>while</code> 循环，落到 API 这一层，就是这一串。
+  </div>
+
+  <figure>
+    <svg viewBox="0 0 760 486" role="img" aria-label="tool_use 与 tool_result 一来一回的时序图">
+      <defs>
+        <marker id="m2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <rect class="box-hi" x="30" y="16" width="170" height="38" rx="6"/>
+      <text class="lbl-hi" x="115" y="40" text-anchor="middle">你的程序（harness）</text>
+
+      <rect class="box" x="300" y="16" width="170" height="38" rx="6"/>
+      <text class="lbl" x="385" y="40" text-anchor="middle">模型 API</text>
+
+      <rect class="box" x="570" y="16" width="160" height="38" rx="6"/>
+      <text class="lbl" x="650" y="40" text-anchor="middle">真实世界</text>
+      <text class="cap" x="650" y="72" text-anchor="middle">文件 · 终端</text>
+
+      <path class="arrow dashed" d="M115 56 L115 458"/>
+      <path class="arrow dashed" d="M385 56 L385 458"/>
+      <path class="arrow dashed" d="M650 80 L650 458"/>
+
+      <path class="arrow" d="M117 104 L383 104" marker-end="url(#m2)"/>
+      <text class="cap" x="250" y="96" text-anchor="middle">① 请求 #1</text>
+      <text class="cap mono" x="250" y="122" text-anchor="middle">messages=[user] + tools=[read_file, run_command]</text>
+
+      <path class="arrow" d="M383 162 L117 162" marker-end="url(#m2)"/>
+      <text class="cap" x="250" y="154" text-anchor="middle">② 回复 #1</text>
+      <text class="cap mono" x="250" y="180" text-anchor="middle">content=[text, tool_use{id:tu_01, read_file, "auth.py"}]</text>
+      <text class="cap mono" x="250" y="196" text-anchor="middle">stop_reason = "tool_use"</text>
+
+      <text class="lbl-hi" x="115" y="228" text-anchor="middle">↓ 闸门</text>
+      <text class="cap" x="115" y="246" text-anchor="middle">查表 · 校验 · 鉴权</text>
+
+      <path class="arrow" d="M117 270 L648 270" marker-end="url(#m2)"/>
+      <text class="cap mono" x="400" y="262" text-anchor="middle">③ 真的 open("auth.py") ← 全图唯一碰到世界的一步</text>
+
+      <path class="arrow" d="M648 306 L117 306" marker-end="url(#m2)"/>
+      <text class="cap mono" x="400" y="298" text-anchor="middle">④ 文件内容拿回来</text>
+
+      <path class="arrow" d="M117 356 L383 356" marker-end="url(#m2)"/>
+      <text class="cap" x="250" y="336" text-anchor="middle">⑤ 请求 #2 —— 整段历史重发</text>
+      <text class="cap mono" x="250" y="372" text-anchor="middle">messages=[user, assistant(tool_use), user(tool_result tu_01)]</text>
+
+      <path class="arrow" d="M383 412 L117 412" marker-end="url(#m2)"/>
+      <text class="cap" x="250" y="404" text-anchor="middle">⑥ 回复 #2</text>
+      <text class="cap mono" x="250" y="430" text-anchor="middle">content=[text "bug 在第 42 行"] · stop_reason="end_turn"</text>
+
+      <text class="cap" x="380" y="474" text-anchor="middle">⑤ 里那条 assistant 消息是 harness 自己塞回去的——模型不记得它说过什么。没有 tool_use 的那一轮（⑥），循环就结束。</text>
+    </svg>
+    <figcaption>图 4：tool_use / tool_result 的一来一回。注意 ③ 是整张图里唯一"真的发生了什么"的一步，而它由 harness 执行，不是模型；它前面那道"查表 · 校验 · 鉴权"就是闸门。</figcaption>
+  </figure>
+
+  <p>
+    把这张图和 f1 那张"闸门"图叠起来看，整件事就全清楚了：<strong>tool_use 是意图，tool_result 是效果的反馈，中间那段"过关卡 + 真的去执行"就是闸门。</strong>
+    模型永远只碰得到这个循环的两头（发出请求、收到结果），碰不到中间那一截。
+  </p>
+
+  <h2>streaming：模型是一个 token 一个 token 往外吐的</h2>
+
+  <p>
+    ChatGPT 那种打字机效果，不是前端做的动画，是<strong>真的</strong>——模型确实是一个 token 一个 token 往外蹦的
+    （token 就是前面讲的那个"模型眼里的字"）。它每次只预测下一个 token，预测完把它接到尾巴上、再预测下一个，直到停。
+    所以服务端完全可以蹦一个发一个，不必等整段生成完再一起给你。这就是 <code>"stream": true</code> 的意思。
+  </p>
+
+  <p>
+    技术上它走的是 <strong>SSE</strong>（Server-Sent Events，服务端推送事件）。说白了就是一个迟迟不关闭的 HTTP 响应，
+    body 一行一行往下吐带前缀的文本块。落到代码里就是最普通的分包解析：<strong>不是一次 <code>recv()</code> 就拿到完整 body，
+    而是在循环里不停 <code>read()</code> 出一块块 chunk，自己拼装、自己维护状态机。</strong>
+  </p>
+
+  <p>
+    Anthropic 的流里大致就这么几种事件（ClaudeCode 里逐个 <code>case</code> 处理的正是它们
+    <span class="src">claudecode-src/src/services/api/claude.ts:1995-2233</span>）：
+  </p>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>事件</th><th>含义</th></tr></thead>
+      <tbody>
+        <tr><td><code>message_start</code></td><td>这一轮回复开始了，带上一点元信息。</td></tr>
+        <tr><td><code>content_block_start</code></td><td>开始吐一个新的内容块——是 <code>text</code>、<code>tool_use</code> 还是 <code>thinking</code>，这里就宣布了。</td></tr>
+        <tr><td><code>content_block_delta</code></td><td>这个块的一小片增量。文本块吐的是文字碎片；<strong>tool_use 块吐的是参数 JSON 的字符串碎片</strong>（<code>input_json_delta</code>）——得自己攒够了才能解析成对象。</td></tr>
+        <tr><td><code>content_block_stop</code></td><td>这个块吐完了。</td></tr>
+        <tr><td><code>message_delta</code></td><td>收尾信息：<code>stop_reason</code> 和最终的 <code>usage</code> 到这里才齐。</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>
+    Codex 是完全一样的思路，只是换了套名字，写成一个 Rust 枚举：
+    <code>ResponseEvent::Created</code> / <code>OutputTextDelta(String)</code> / <code>ToolCallInputDelta { … }</code> /
+    <code>OutputItemDone(ResponseItem)</code> / <code>Completed { … }</code>
+    <span class="src">codex-src/codex-rs/codex-api/src/common.rs:73-110</span>。
+  </p>
+
+  <p>
+    （<code>ResponseEvent</code> 跟前面那个 <code>ResponseItem</code> 是同一种东西——还记得刚才那个"<strong>kind 标签 + 只在对应 kind 下有效的字段</strong>"的心智模型吗？
+    就是它：一个 tagged union，每一支带自己的字段，用 <code>match</code> 穷尽分派。
+    顺便说一下 <code>OutputTextDelta(String)</code> 这种<em>圆括号</em>写法——它表示"这一支只挂一个字段，而且这个字段连名字都懒得起"，
+    约等于 C++ 的 <code>struct OutputTextDelta { std::string _0; };</code>。而带<em>花括号</em>的 <code>Completed { … }</code> 那种，是"这一支挂了一组有名字的字段"。
+    两种写法只是繁简之别，本质都是 union 的一支。）
+  </p>
+
+  <p>
+    这里有个工程上很要命的点，值得现在就点破：<strong>流式意味着模型"话还没说完"的时候，程序其实已经拿到一部分内容了。</strong>
+    这带来两个好处，两个项目都在拼命压榨：
+  </p>
+  <ul>
+    <li><strong>体验</strong>：文字边吐边显示，用户不用干等十几秒盯着转圈。</li>
+    <li><strong>抢跑</strong>：tool_use 块一旦在流里出现并吐完，harness 可以<em>不等整轮回复结束</em>就先把这个工具跑起来。
+      ClaudeCode 里真有这么个东西，叫 <code>StreamingToolExecutor</code>——模型还在往下吐字，工具已经在跑了
+      <span class="src">claudecode-src/src/query.ts:560-566</span>。</li>
+  </ul>
+
+  <div class="note" id="option">
+    <strong>顺嘴把两个一定会撞见的语法点掉：<code>async function*</code>（TS）和 <code>impl Stream</code>（Rust）。</strong>
+    它们是两门语言里的<em>同一个东西</em>——"<strong>一串会一个一个异步冒出来的值</strong>"。流式响应天生就长这个形状，
+    所以 harness 的主循环几乎必然写成这样。<br><br>
+
+    <strong><code>async function*</code>（TypeScript）</strong>叫"异步生成器"：一个<strong>能暂停、能一个一个往外吐值、吐完还能从断点接着跑</strong>的函数。
+    调用它不会立刻执行，而是拿到一个"能一个个取值的东西"，用
+    <code>for await (const ev of stream()) { … }</code> 一个一个接——每接一个，函数就从上次暂停的地方继续跑到下一个吐值点。<br><br>
+
+    <strong>先把 <code>await</code> 这个词单独点掉，它是这一整套东西的地基。</strong>
+    <code>await</code> 的意思是：<strong>在这一行停住，等这个值真的到了，再往下跑</strong>。
+    但"停"的只是<em>这个函数自己</em>——它不像 <code>sleep()</code> 那样把整个程序卡在原地空转，
+    而是<strong>让出去</strong>：等待的这段时间里，程序可以先去干别的（渲染界面、跑另一个工具、处理另一个请求），
+    等值到了再回来，从停住的那一行接着往下跑。
+    <code>for await</code> 就是把这个"等"套进了循环：每转一圈都在这儿停一下，等网络那头把下一片数据送过来。<br>
+    （Python 里的 <code>yield</code> 生成器就是这个东西的同步版：函数吐一个值就地暂停，下次再问它要，它从暂停处接着跑。
+    <code>async function*</code> 只是把"下次再问它要"换成了"等网络那头再来一片"。）<br><br>
+
+    <strong><code>impl Stream</code>（Rust）</strong>是同一件事的 Rust 写法，只是拆成了两个词，一个一个来。<br><br>
+
+    先说 <strong><code>Stream</code> 是一个 trait</strong>。<strong>trait 可以直接读成"接口"</strong>——
+    一份清单，上面写着"<strong>谁想算作这种东西，谁就得把这几个函数提供出来</strong>"。
+    落到代码上，就是一个<strong>只声明函数、不给实现的基类</strong>，实现留给继承它的人（C++ 里叫抽象基类，函数写成纯虚函数）：
+    <pre><code>// Rust 的 trait Stream，写成一个最朴素的接口类，大致就是这么个东西：
+struct Stream {
+    virtual ~Stream() {}
+    // 取下一个值：还有值就写进 out、返回 true；流干了就返回 false
+    virtual bool next(Event&amp; out) = 0;
+};
+// 谁想当一个 Stream，谁就得把 next() 实现出来。就这么点意思。</code></pre>
+    读源码时，把 <code>trait</code> 当成这样一个抽象基类来理解，就够用了。<br><br>
+
+    再说 <strong><code>impl Stream</code> 出现在<em>函数返回类型</em>的位置上</strong>是什么意思，比如
+    <code>fn stream_events(…) -&gt; impl Stream</code>。念作：
+    "<strong>我返回某个实现了 Stream 的东西；至于具体是哪个类，不必知道，也不用写出来。</strong>"
+    换成 C++ 的说法，效果接近"<em>返回一个 <code>Stream*</code>：只看得见接口，看不见背后的真实类型</em>"。
+    读源码时，认出"<em>返回值是个能一个一个吐事件的东西，类名不重要</em>"就够了，<strong>别的都不用管</strong>。<br><br>
+
+    消费方式和 TS 那个 <code>for await</code> 一一对应。<strong>但下面那行代码里会冒出一个新面孔 <code>Some(…)</code>，先花二十秒认掉它——后面讲 <code>stop_reason</code> 时还会撞见：</strong><br>
+    Rust 里表示"<strong>可能有一个值，也可能压根没有值</strong>"的类型叫 <strong><code>Option&lt;T&gt;</code></strong>，它只有两种样子：
+    <code>Some(x)</code>——里面装着一个值 <code>x</code>；<code>None</code>——空的，什么都没装。
+    心智模型就是"<strong>一个值 + 一个「到底有没有值」的标记</strong>"，读值之前必须先看那个标记，不能直接当结果用。
+    最土的对应物就是<strong>一个可能为空的指针</strong>：拿到手先判一下是不是空的，判过了才敢解引用——
+    区别只在于，<code>Option</code> 把这个"先判一下"变成了<strong>语言强制的</strong>：不判，就根本读不到里面的值。<br>
+    于是 <code>while let Some(event) = …</code> 就读作："<strong>只要还取得出值，就把它取出来、叫作 <code>event</code>，跑一遍循环体；一旦取出来是 <code>None</code>（流干了），循环结束。</strong>"
+    <pre><code>// Rust：跟 for await 是一个意思——有下一个就取出来，流干了就退出循环
+while let Some(event) = stream.next().await {
+    match event { /* 按事件类型分派：text delta？tool_use？结束？ */ }
+}</code></pre>
+    <strong>C++ 里没有一个现成写法能跟它严丝合缝地对上，所以不必硬找对应物</strong>——直接沿用这一框开头那个心智模型就好：
+    <strong>它就是一个"会自己记住上次跑到哪儿"的函数</strong>。每问它要一次，它就从上次停下的地方接着往下跑，吐出下一个值，
+    然后<em>再停在原地等你</em>；直到没东西可吐了，循环结束。（跟 Python 的 <code>yield</code> 生成器是同一件事，
+    只不过"下次再问它要"换成了"等网络那头再来一片"。）
+    真要抠细节，<a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3</a> 里 trait / impl / async 都有专门的对照讲解；
+    读源码时，认出"<em>哦，这是个会一个一个吐事件的流</em>"就已经够用了。
+  </div>
+
+  <h2>stop_reason：模型停下来时，会告诉你它为什么停</h2>
+
+  <p>
+    模型吐完一轮，会附一个 <code>stop_reason</code>。别小看这个字段——<strong>它是 agent 主循环的出口信号</strong>，
+    "还要不要再转一圈"全看它。常见取值：
+  </p>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>stop_reason</th><th>意思</th><th>harness 该干什么</th></tr></thead>
+      <tbody>
+        <tr><td><code>end_turn</code></td><td>话说完了，它没别的要做了。</td><td><strong>跳出循环</strong>，把结果交给用户。</td></tr>
+        <tr><td><code>tool_use</code></td><td>它递了张表单，等着你去执行。</td><td>执行工具 → 追加 tool_result → <strong>再转一圈</strong>。</td></tr>
+        <tr><td><code>max_tokens</code></td><td>撞上你设的输出上限，被<strong>硬生生截断</strong>了。</td><td>危险信号：话可能说到一半。要么抬高上限重试，要么让它接着说完。</td></tr>
+        <tr><td><code>stop_sequence</code></td><td>吐出了你指定的终止串。</td><td>按你自己的约定处理。</td></tr>
+        <tr><td><code>refusal</code> 等</td><td>它拒绝回答 / 被安全策略拦下。</td><td>当成一条错误路径来处理。</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="key">
+    <span class="l">一个真实的源码发现</span>
+    看到这儿很容易想："那循环出口不就是 <code>if (stop_reason == "end_turn") break;</code> 吗？"——<strong>真实工程里没人敢这么写。</strong>
+    ClaudeCode 的源码里有一句非常直白的注释。
+    <br><br>
+    先花十秒扫一眼 TypeScript 语法，免得被绊住：<code>const</code> 是"绑定后不能再改指向"的局部变量（≈ <code>const auto</code>），
+    <code>let</code> 是可以重新赋值的（≈ 普通 <code>auto</code>）；<strong>类型写在名字后面、用冒号隔开，跟 C++ 正好反着</strong>——
+    <code>xs: ToolUseBlock[]</code> 就是"<code>ToolUseBlock</code> 的数组"，即 C++ 的 <code>std::vector&lt;ToolUseBlock&gt;</code>。
+    所以下面那两行翻成 C++ 就是
+    <code>std::vector&lt;ToolUseBlock&gt; toolUseBlocks;</code> 和 <code>bool needsFollowUp = false;</code>：
+    <pre><code>// @see https://docs.claude.com/en/docs/build-with-claude/tool-use
+// Note: stop_reason === 'tool_use' is unreliable -- it's not always set correctly.
+// Set during streaming whenever a tool_use block arrives — the sole
+// loop-exit signal. If false after streaming, we're done (modulo stop-hook retry).
+const toolUseBlocks: ToolUseBlock[] = []
+let needsFollowUp = false</code></pre>
+    <span class="src">claudecode-src/src/query.ts:553-558</span>
+    <strong>这段注释一句一句翻，一个词都不跳：</strong>
+    <div class="tw">
+      <table>
+        <thead><tr><th>英文原文</th><th>大白话</th></tr></thead>
+        <tbody>
+          <tr><td><code>stop_reason === 'tool_use' is unreliable — it's not always set correctly</code></td><td><strong>这个字段不一定靠谱，别信它。</strong>供应商未必总能正确设上。</td></tr>
+          <tr><td><code>Set during streaming whenever a tool_use block arrives — the sole loop-exit signal</code></td><td>真正的判据是自己攒的那个 <code>needsFollowUp</code>：<em>流里只要冒出过一个 tool_use 块，就把它置 true</em>。<strong>它才是唯一的循环出口信号。</strong></td></tr>
+          <tr><td><code>If false after streaming, we're done (modulo stop-hook retry)</code></td><td>流走完了它还是 false，就说明模型没要用任何工具，<strong>活干完了</strong>——<strong>但要除去"stop hook 又把我们拽回来重跑一轮"这一种情况。</strong>（<code>modulo</code> 这个词是从数学的取模求余借过去的，但在英文工程口语里它已经是个固定说法，跟余数没关系了，意思就是"<strong>除去 X 这种情况不算</strong>"。这个 stop hook 到底是什么，紧接着下面那个灰框专门讲。）</td></tr>
+        </tbody>
+      </table>
+    </div>
+    所以真实的出口逻辑是：流里出现 tool_use → <code>needsFollowUp = true</code>
+    <span class="src">claudecode-src/src/query.ts:832-834</span>，
+    最后 <code>if (!needsFollowUp)</code> 才准备收工 <span class="src">claudecode-src/src/query.ts:1062</span>。
+    <br><br>
+    Codex 那边同样谨慎，只是把这份谨慎写进了类型里：<code>Completed { end_turn: Option&lt;bool&gt; }</code>，
+    注释明说"有的供应商根本不设这个字段，所以我们得靠 fallback 逻辑"
+    <span class="src">codex-src/codex-rs/codex-api/src/common.rs:89-95</span>。
+    （<code>Completed { … }</code> 又是那个 tagged union 的一支；<code>Option&lt;bool&gt;</code> 就是
+    <a href="#option">流式那节刚认过的</a> <code>Option&lt;T&gt;</code> 套在 <code>bool</code> 上——所以它一共有三种可能：
+    <code>Some(true)</code>、<code>Some(false)</code>、<code>None</code>（<strong>压根没有这个值</strong>）。
+    注意"<em>没有值</em>"和"<em>值是 false</em>"是两码事，这里的差别很要命：前者是"这家供应商没告诉我"，后者是"它明确说了没结束"。）
+    <br><br>
+    <strong>这就是本站想给你看的那类东西：</strong>教程告诉你"看 stop_reason 就行"，真实代码告诉你"这玩意不可靠，我另有办法判断"。
+    循环到底何时该停，是 <a href="../deep-dives/q5-loop-termination.html">q5 · 循环终止</a> 的正题。
+  </div>
+
+  <div class="note" id="stophook">
+    <strong>认一个前面欠下的词：hook（钩子），以及 stop hook。</strong><br><br>
+
+    <strong>hook = harness 在某几个固定时刻，回调一段"用户自己配置的外部脚本"。</strong>
+    这个套路在很多工具里都有：git 的 <code>pre-commit</code> 钩子、构建系统的 pre/post build step，都是同一件事——
+    <em>框架跑到某个点，停下来喊一嗓子："有人挂了脚本吗？有的话我先跑一下你的。"</em>
+    C++ 里最接近的是"回调函数 / 观察者"，只不过这里挂上去的不是函数指针，而是一条命令行（用户在配置文件里写的）。<br><br>
+
+    <strong>stop hook = 挂在"模型说自己干完了"这个时刻上的钩子。</strong>
+    也就是刚才那个 <code>needsFollowUp == false</code>、眼看就要 <code>break</code> 出循环的那一瞬间——
+    harness 先不急着收工，而是去跑一遍用户挂的 stop hook 脚本。典型用法：
+    <em>"跑一下测试，没过就别让它收工"</em>、<em>"检查一下 lint，有错就打回去"</em>。<br><br>
+
+    <strong>脚本可以投反对票。</strong>它的返回值里可以带一个"blocking error"（否决理由，比如"单元测试还有 3 个红的"）。
+    一旦出现否决，harness 干的事非常朴素——<strong>把这条否决理由当成一条<em>新的 user 消息</em>追加到 <code>messages</code> 尾巴上，然后 <code>continue</code>，循环再转一圈</strong>。<br><br>
+
+    <strong>但在贴代码之前，得先把三个数组名交代清楚——不然一眼扫过去必然会想："说好的对话只有<em>一个</em> <code>vector&lt;Message&gt;</code> 呢？怎么冒出来仨？"</strong>
+    这个疑问非常对，必须当场回答清楚，因为它直接关系到本页那条承重事实。<strong>答案是：对话在逻辑上确实自始至终只有一个
+    <code>vector&lt;Message&gt;</code>；只不过在<em>一轮之内</em>，源码把它临时拆成几段分开放，等这一轮收尾时再拼回去。</strong>
+    拆开的这几段是：
+    <div class="tw">
+      <table>
+        <thead><tr><th>源码里的变量</th><th>它装的是什么</th><th>写成朴素代码的样子</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><code>messagesForQuery</code></td>
+            <td><strong>这一轮真正<em>发出去</em>的那段历史。</strong>它是从完整历史裁出来的一份<em>工作副本</em>：从上次压缩的分界点之后开始取，再经过一串裁剪。<span class="src">claudecode-src/src/query.ts:365</span><br><br>（"一串裁剪"里那几个词就地解释一下，都是同一类动作——<em>同一段历史，用更少的字重新写一遍</em>：<strong>工具结果限额</strong> = 单条工具结果最多留多少字，超了就截断；<strong>微压缩</strong> = 把很久以前的内容换成一句话摘要；<strong>折叠</strong> = 把一整段旧内容收起来、只留一行提要。到底怎么裁、按什么顺序裁，是 <a href="../deep-dives/q1-context-assembly.html">q1 · 上下文装配</a> 的正题，本页只要知道<strong>"发出去的那份是裁过的副本，不等于完整历史"</strong>就够了。）</td>
+            <td><code>std::vector&lt;Message&gt; sent;</code><br>——本轮真正 POST 出去的那一份</td>
+          </tr>
+          <tr>
+            <td><code>assistantMessages</code></td>
+            <td><strong>这一轮模型<em>吐回来</em>的 assistant 消息。</strong>请求刚发出去时它是<em>空的</em>；流式解析过程中每收到一条就 <code>push</code> 一条进来。<span class="src">claudecode-src/src/query.ts:551, 827</span></td>
+            <td><code>std::vector&lt;Message&gt; replies;</code><br>——本轮的新产出，边收边攒</td>
+          </tr>
+          <tr>
+            <td><code>stopHookResult</code><br><code>&nbsp;&nbsp;.blockingErrors</code></td>
+            <td><strong>钩子刚投出来的那几张反对票</strong>，已经被包成标准的 Message 形状了。<span class="src">claudecode-src/src/query/stopHooks.ts:60-63</span></td>
+            <td><code>std::vector&lt;Message&gt; vetoes;</code></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <strong>为什么要分开放，不干脆一路往同一个数组里 push？</strong>两个很实在的工程理由：<br>
+    ① <strong>本轮的产出必须能被整段丢弃。</strong>流式收消息的过程中什么意外都可能出（连接断了、工具结果对不上号、模型吐超了），
+    这时源码会直接把<em>这一轮的产出</em>清空重来——在 query.ts 里能看到 <code>assistantMessages.length = 0</code> 这种写法
+    <span class="src">claudecode-src/src/query.ts:725, 904</span>
+    （TS 里给数组的 <code>length</code> 赋 0 就是清空，等于 C++ 的 <code>v.clear()</code>）。
+    要是一收到就混进大历史里，回头再想把它摘干净就麻烦了。<strong>单开一个桶接本轮产出，是为了能一键倒掉。</strong><br>
+    ② <strong>"这轮发出去的那份"和"完整历史"本来就不是同一份东西</strong>——前者是裁剪过的副本。
+    这一点相当重要，<a href="../deep-dives/q1-context-assembly.html">q1 · 上下文装配</a> 整页讲的就是这份副本到底怎么裁出来的。<br><br>
+
+    <strong>看懂了这个，下面这段代码就一点秘密都没有了——它干的事，翻成 C++ 就是"把三段拼成新的完整历史"：</strong>
+    <pre><code>// 下面那段 TS 的 messages: [ ...A, ...B, ...C ]，用 C++ 写就是这个意思：
+std::vector&lt;Message&gt; next_messages;
+next_messages.insert(next_messages.end(), sent.begin(),    sent.end());     // ① 这轮发出去的历史
+next_messages.insert(next_messages.end(), replies.begin(), replies.end());  // ② 模型这轮说的话
+next_messages.insert(next_messages.end(), vetoes.begin(),  vetoes.end());   // ③ 钩子的否决理由
+// 拼完，它还是那一个 vector&lt;Message&gt; —— 承重事实纹丝不动</code></pre>
+
+    真实源码：
+    <pre><code>if (stopHookResult.blockingErrors.length &gt; 0) {
+  const next: State = {
+    messages: [
+      ...messagesForQuery,
+      ...assistantMessages,
+      ...stopHookResult.blockingErrors,   // ← 把「你还没干完」当成新的输入喂回去
+    ],
+    // …
+    stopHookActive: true,                 // ← 记一笔，防止无限循环
+    transition: { reason: 'stop_hook_blocking' },
+  }
+  state = next
+  continue                                // ← 回到循环开头，再发一次请求
+}</code></pre>
+    <span class="src">claudecode-src/src/query.ts:1281-1305</span>
+    （钩子的返回结构就两个字段：<code>{ blockingErrors: Message[]; preventContinuation: boolean }</code>
+    <span class="src">claudecode-src/src/query/stopHooks.ts:60-63</span>；
+    <code>...xs</code> 那三个点是 TS 的<strong>展开语法</strong>，意思是"把 xs 里的元素<em>逐个摊平</em>拼进这个新数组"，
+    约等于 C++ 里连着几次 <code>insert(v.end(), xs.begin(), xs.end())</code>——跟上面那三行 <code>insert</code> 一一对应。）<br><br>
+
+    <strong>盯住 <code>const next: State = { messages: [ … ] }</code> 这一行：拼出来的这个新数组，就是<em>下一轮</em>循环要发出去的那份历史。</strong>
+    所以"对话只有一个 <code>vector&lt;Message&gt;</code>"这条承重事实，<strong>一个字都没被推翻</strong>——
+    它只是在<em>一轮之内</em>被拆成了三个桶（发出去的 / 收回来的 / 钩子塞进来的），收尾时又拼回成一整条，交给下一轮。
+    <strong>而且无论拆成几个桶，harness 的动作依旧是那个动作：往尾巴上追加，然后重发。</strong><br><br>
+
+    <strong>所以那句 "modulo stop-hook retry" 的完整含义是：</strong>
+    "没有 tool_use" 通常就等于"干完了、该退出循环了"——<em>但如果某个 stop hook 投了反对票，
+    它的否决理由会作为一条新消息进入历史，循环会被强行再拽回去转一圈</em>。这种情况不在那句"we're done"的射程之内。<br><br>
+
+    这也再一次印证了本页那条主线：<strong>不管是模型要用工具，还是钩子说"你还没干完"，
+    harness 的动作永远只有一个——往 <code>messages</code> 尾巴上追加点东西，然后重发。</strong>
+    钩子这套机制本身（有哪些时机、怎么配、怎么防死循环）是 <a href="../concepts/07-termination-human.html">07 · Termination &amp; Human-in-the-loop</a> 的正题。
+  </div>
+
+  <h2>context window：装 token 的那个定长桶</h2>
+
+  <p>
+    token 前面已经认过了：模型眼里的最小单位，英文大约 4 个字符 1 个。现在补上它的另一半——那个<strong>装 token 的桶</strong>，
+    以及这个桶为什么是 harness 工程里所有麻烦的总根源。
+  </p>
+
+  <p>
+    <strong>context window（上下文窗口）＝ 一次请求里，输入能塞进去的 token 数的硬上限。</strong>
+    注意这个"硬"字：它不是软性建议，是超了就直接报错（HTTP 413 / <code>prompt_too_long</code>）的红线。
+    system 提示词、tools 清单、整段 messages 历史——<em>全都算在这一个桶里</em>。
+  </p>
+
+  <div class="note">
+    <strong>把 context window 想成一个固定大小的 buffer</strong>（这个类比后面还会反复用到）：
+    <pre><code>const size_t CONTEXT_WINDOW = 200000;   // 装不下就 GG，不会自动扩容
+char ctx[CONTEXT_WINDOW];</code></pre>
+    <code>vector</code> 会自己扩容，这个 <code>ctx</code> 不会。而对话历史是<em>只增不减</em>地往里灌——
+    每读一个文件、每跑一条命令，几千 token 就进去了。所以撞墙是<strong>迟早的事，不是万一的事</strong>。
+    撞墙之前必须有人主动"扔东西"或者"把旧的压成一句摘要"，这个动作叫 <strong>压缩（compaction）</strong>，
+    是 <a href="../concepts/05-context-state.html">05 · State &amp; Context</a> 和
+    <a href="../deep-dives/q4-compaction-prompt.html">q4 · 压缩提示词</a> 的正题。
+  </div>
+
+  <p>真实数字长这样。ClaudeCode 里，默认窗口就是一个明明白白的常量：</p>
+
+  <pre><code>// Model context window size (200k tokens for all models right now)
+export const MODEL_CONTEXT_WINDOW_DEFAULT = 200_000</code></pre>
+  <span class="src">claudecode-src/src/utils/context.ts:8-9</span>
+
+  <p>
+    （又是两个 TS 小语法，一句话带过：<code>export</code> 表示"这个符号对模块外可见"，
+    约等于在头文件里声明、别的 <code>.cpp</code> <code>#include</code> 进来就能用的那种非 <code>static</code> 全局；
+    不写 <code>export</code> 的，相当于文件内 <code>static</code>。
+    <code>200_000</code> 里的下划线纯粹是<strong>分位号</strong>，方便人眼数零，跟直接写 <code>200000</code> 完全等价。）
+  </p>
+
+  <div class="note" id="beta">
+    <strong>这里得先认一个词，不然下一段代码里会冒出个看不懂的 <code>getSdkBetas()</code>：beta（试验性功能开关）。</strong><br><br>
+
+    模型 API 经常会先放出一些<strong>还没定型的新功能</strong>，默认不开，想用就得<strong>显式声明"我要开这个"</strong>——
+    办法是在 HTTP 请求里加一个头：<code>anthropic-beta: context-1m-2025-08-07</code>。
+    这个字符串就是那个 beta 功能的名字，源码里是个常量
+    <span class="src">claudecode-src/src/constants/betas.ts:6</span>：
+    <pre><code>export const CONTEXT_1M_BETA_HEADER = 'context-1m-2025-08-07'</code></pre>
+    说白了它就是一个<strong>特性开关</strong>：跟代码里用一个宏（<code>#define ENABLE_EXPERIMENTAL_X</code>）来开关一个还没定型的功能是一回事，
+    只不过这个开关<em>是发在 HTTP 头里、给服务端看的</em>。
+    一次请求可以同时开好几个，所以它是一个<strong>字符串列表</strong>。<code>getSdkBetas()</code> 干的事就一句话：
+    <strong>"把当前这次会话开启的 beta 列表拿出来"</strong>
+    <span class="src">claudecode-src/src/bootstrap/state.ts:856-858</span>。<br><br>
+
+    <strong>那为什么"算 context window 有多大"要把 beta 列表传进去？</strong>——因为<strong>窗口大小本身就取决于开没开某个 beta</strong>。
+    看 <code>getContextWindowForModel</code> 的签名和它里面那个判断，一眼就明白了
+    <span class="src">claudecode-src/src/utils/context.ts:51-54, 85-87</span>：
+    <pre><code>export function getContextWindowForModel(
+  model: string,
+  betas?: string[],          // ← 这次请求开了哪些 beta
+): number {
+  // …
+  if (betas?.includes(CONTEXT_1M_BETA_HEADER) &amp;&amp; modelSupports1M(model)) {
+    return 1_000_000         // ← 开了「100 万上下文」这个 beta，且模型支持 → 窗口变成 1M
+  }
+  // …
+  return MODEL_CONTEXT_WINDOW_DEFAULT   // ← 否则就是默认的 200K
+}</code></pre>
+    （TS 小语法：参数名后面那个 <code>?</code> 表示"<strong>这个参数可以不传</strong>"，等于 C++ 的默认参数 / 可选参数；
+    <code>betas?.includes(x)</code> 里的 <code>?.</code> 是"<strong>如果 betas 是空的就整个表达式算空、别崩</strong>"，
+    省掉了 C++ 里那句 <code>if (betas &amp;&amp; betas-&gt;contains(x))</code> 的前半截。）<br><br>
+
+    一句话收：<strong><code>getSdkBetas()</code> 只是把"当前开了哪些实验开关"这个列表递进去，好让窗口大小算得准</strong>。
+    模型名带 <code>[1m]</code> 后缀那条路也是同一个意思，只是入口不同 <span class="src">claudecode-src/src/utils/context.ts:35-40, 68-71</span>。
+  </div>
+
+  <p>
+    所以：如果开了 100 万 token 长上下文那个 beta（或者模型名带 <code>[1m]</code> 后缀），窗口就从 200K 变成 <code>1_000_000</code>
+    <span class="src">claudecode-src/src/utils/context.ts:68-71, 85-87</span>。
+    但请注意——<strong>窗口再大也是有限的，而对话历史的增长是无限的。</strong>1M 只是把撞墙的时间往后推，推不掉。
+  </p>
+
+  <h3>别把两个"上限"搞混：输入窗口 vs 输出上限</h3>
+
+  <p>这是新手最常踩的一个坑，现在讲清楚：</p>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th></th><th>context window</th><th>max_tokens</th></tr></thead>
+      <tbody>
+        <tr><td>管的是</td><td><strong>输入</strong>能塞多少（messages + system + tools 全算上）</td><td>这一轮<strong>输出</strong>最多吐多少</td></tr>
+        <tr><td>谁定的</td><td>模型定的，你改不了</td><td>你在请求里自己设的</td></tr>
+        <tr><td>超了会</td><td>请求直接失败（<code>prompt_too_long</code>）</td><td>话说一半被截断，<code>stop_reason = "max_tokens"</code></td></tr>
+        <tr><td>真实值</td><td>200K<span class="src">utils/context.ts:9</span></td><td>默认只给 8K（一个<em>刻意压低</em>的配额帽），真被截断了就自动重试一次、抬到 64K<span class="src">utils/context.ts:24-25</span>。<strong>这个"8K"下面还要跟另一个数对一次账，见 <a href="#maxtokens">对账框</a></strong></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>
+    更麻烦的是这俩还会互相挤：模型这一轮吐出来的字，下一轮就变成输入的一部分，照样占窗口。
+    所以 ClaudeCode 在算"什么时候该压缩"时，会先从窗口里<strong>预扣一块留给输出</strong>。
+  </p>
+
+  <p>
+    下面这段是 TypeScript，语法拆一下就好读了：函数括号里的 <code>model: string</code> 是"参数名叫 model，类型是 string"
+    （<strong>名字在前、类型在后，跟 C++ 反着写</strong>）；括号后面那个 <code>: number</code> 是<strong>返回类型</strong>
+    （TS 里数字只有 <code>number</code> 一种，就是双精度浮点）。<code>Math.min</code> 就是 <code>std::min</code>。
+    至于那个 <code>getSdkBetas()</code>——就是<a href="#beta">上面刚认过的</a>那个"把当前开启的实验开关列表拿出来"的函数，
+    <strong>传它进去是因为窗口大小本身就取决于开了哪些 beta（开了 1M 那个就是 100 万，没开就是 20 万）</strong>。
+    整个签名翻成 C++ 就是 <code>double getEffectiveContextWindowSize(const std::string&amp; model);</code>。
+    它干的事一句话：<strong>拿到这个模型的窗口大小，减掉要留给输出的那一块，返回剩下的"有效窗口"</strong>：
+  </p>
+
+  <pre><code>// Returns the context window size minus the max output tokens for the model
+export function getEffectiveContextWindowSize(model: string): number {
+  const reservedTokensForSummary = Math.min(
+    getMaxOutputTokensForModel(model),
+    MAX_OUTPUT_TOKENS_FOR_SUMMARY,      // = 20_000
+  )
+  let contextWindow = getContextWindowForModel(model, getSdkBetas())
+  //                                                  ↑ 开了哪些实验开关 → 决定窗口是 200K 还是 1M
+  // …
+  return contextWindow - reservedTokensForSummary
+}</code></pre>
+  <span class="src">claudecode-src/src/services/compact/autoCompact.ts:32-49</span>
+
+  <div class="note" id="maxtokens">
+    <strong>停一下，把一笔账对平。</strong>
+    上面那张表刚说 <code>max_tokens</code> "默认 8K"，这段代码里 <code>MAX_OUTPUT_TOKENS_FOR_SUMMARY</code> 却是 <strong>20K</strong>，
+    后面图 6 里还会写着"输出预留 20K"。<strong>怎么一会儿 8K、一会儿 20K？</strong><br><br>
+
+    <strong>结论先给：它们根本不是同一个数，本来就不该相等。</strong>
+    "最大输出 token 数"这一个说法，在源码里其实<em>同时指着三个不同的东西</em>：
+    <strong>64K 是"它本事上最多能吐多少"，8K 是"这一轮准它吐多少"，20K 是"算压缩线时先扣掉多少"。</strong><br><br>
+
+    <strong>这三个数是一条链子，后一个由前一个算出来。所以别一次盯三个——按顺序，一个一个认。</strong><br><br>
+
+    <strong>① 模型上限：这个模型「本事上」最多能一口气吐多少。</strong>
+    它是模型自己的属性，跟怎么设参数无关。opus-4-6 上是 <strong>64K</strong>。
+    源码里叫 <code>getModelMaxOutputTokens(model).default</code>。<br><br>
+
+    <strong>② 本轮配额：真正写进请求 JSON 里的那个 <code>max_tokens</code>——这一轮「允许」它吐多少。</strong>
+    ClaudeCode 默认给它扣了一顶"配额帽"，把它压到 <strong>8K</strong>；没扣这顶帽子时，它就等于①（在 opus-4-6 上还是 64K）。
+    源码里叫 <code>getMaxOutputTokensForModel(model)</code>。<strong>上面那张表里的"默认只给 8K"，说的正是这个数。</strong><br><br>
+
+    <strong>③ 输出预留：算"该不该压缩了"的时候，先从窗口里扣掉、留给输出的那一块。</strong>
+    它不是另外定的一个数，而是从②算出来的：<code>min(本轮配额, 20K)</code>。
+    源码里叫 <code>reservedTokensForSummary</code>。<strong>刚才那段代码里的 <code>MAX_OUTPUT_TOKENS_FOR_SUMMARY = 20_000</code>，说的正是这个数。</strong><br><br>
+
+    <strong>把链子串成一句话（这一框只要带走这一句）：模型上限 ≥ 本轮配额 ≥ 输出预留，而且输出预留最多 20K。</strong>
+    这一框读完，紧跟在框后面的 <a href="#fig5">图 5</a> 会把这条链子整个画出来，扫一眼就彻底对齐了。<br><br>
+
+    <strong>于是那句 <code>Math.min</code> 就一秒读懂了：</strong>
+    "<em>预留多少？——按这个模型这一轮<strong>允许</strong>吐的量来留；但再多也别超过 20K，留过头纯属白白糟蹋窗口。</em>"
+    （常量名里的 <em>summary</em>＝"摘要"，指的是压缩时让模型写的那份历史总结——预留这块地方，就是给<em>那次请求的输出</em>用的。）<br><br>
+
+    <strong>最后把两档实际算一遍，账就彻底平了</strong>（"安全垫 13K"是紧接着下一段要讲的常量，这里先借过来用，好把账一次算完。
+    <strong>这张表也是回头查的</strong>——只挑<em>第一行</em>看就够，那是本页一直在用的那组数）：
+    <div class="tw">
+      <table>
+        <thead><tr><th>档位</th><th>本轮配额<br>（请求里的 <code>max_tokens</code>）</th><th>输出预留<br><code>= min(本轮配额, 20K)</code></th><th>有效窗口<br><code>= 200K − 输出预留</code></th><th>自动压缩线<br><code>= 有效窗口 − 13K</code></th></tr></thead>
+        <tbody>
+          <tr>
+            <td>opus-4-6，<strong>没开</strong> 8K 配额帽<br>（<strong>图 5、图 6 画的都是这一档</strong>，也是本页一直在用的那组数）</td>
+            <td>64K</td>
+            <td><strong>20K</strong></td>
+            <td>180K</td>
+            <td><strong>≈ 167K</strong></td>
+          </tr>
+          <tr>
+            <td><strong>开了</strong> 8K 配额帽</td>
+            <td>8K</td>
+            <td>8K</td>
+            <td>192K</td>
+            <td>≈ 179K</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <strong>所以这里没有矛盾，只是同一个词在三个地方指着三个数。</strong>整节真正要带走的只有那个<em>形状</em>：
+    <strong>自动压缩线 = 总窗口 − 输出预留 − 安全垫</strong>。至于具体减掉多少，取决于模型型号和线上开关——
+    <strong>这也正是真实工程和教程的差别：教程给你一个数，源码给你一个 <code>min()</code>。</strong>
+  </div>
+
+  <figure id="fig5">
+    <svg viewBox="0 0 740 258" role="img" aria-label="三个「最大输出 token 数」的关系：模型上限、本轮配额、输出预留">
+      <defs>
+        <marker id="m4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <text class="cap" x="370" y="18" text-anchor="middle">「最大输出 token 数」其实同时指着三个数 —— 它们是一个接一个算出来的</text>
+
+      <rect class="box" x="24" y="36" width="200" height="72" rx="6"/>
+      <text class="lbl" x="40" y="58">① 模型上限</text>
+      <text class="cap" x="40" y="78">模型自己的属性，改不了</text>
+      <text class="cap mono" x="40" y="98">opus-4-6 → 64K</text>
+
+      <rect class="box-hi" x="270" y="36" width="200" height="72" rx="6"/>
+      <text class="lbl-hi" x="286" y="58">② 本轮配额</text>
+      <text class="cap" x="286" y="78">写进请求的 max_tokens</text>
+      <text class="cap mono" x="286" y="98">配额帽 → 8K；没开 → 64K</text>
+
+      <rect class="box" x="516" y="36" width="200" height="72" rx="6"/>
+      <text class="lbl" x="532" y="58">③ 输出预留</text>
+      <text class="cap" x="532" y="78">算压缩线时先扣掉的那块</text>
+      <text class="cap mono" x="532" y="98">= min(②, 20K)</text>
+
+      <path class="arrow" d="M226 72 L266 72" marker-end="url(#m4)"/>
+      <path class="arrow" d="M472 72 L512 72" marker-end="url(#m4)"/>
+
+      <text class="lbl-hi" x="370" y="134" text-anchor="middle">模型上限 ≥ 本轮配额 ≥ 输出预留（且输出预留最多 20K）</text>
+
+      <rect class="box-hi" x="24" y="152" width="692" height="90" rx="6"/>
+      <text class="lbl-hi" x="40" y="176">有效窗口 = context window − ③ 输出预留</text>
+      <text class="lbl-hi" x="40" y="198">自动压缩线 = 有效窗口 − 安全垫 13K</text>
+      <text class="cap" x="40" y="220">最常见的一档（opus-4-6、未开 8K 配额帽）：200K − 20K = 180K，再减 13K ≈ 167K —— 烧到这条线就自动压缩</text>
+      <text class="cap" x="40" y="236">开了 8K 配额帽那一档：预留只有 8K，于是 200K − 8K − 13K ≈ 179K</text>
+    </svg>
+    <figcaption>图 5：三个数是一条链子，不是三个互相打架的常量。<strong>①</strong> 是模型的本事，<strong>②</strong> 是这一轮给它的配额，
+    <strong>③</strong> 由 <strong>②</strong> 取 <code>min(·, 20K)</code> 算出来——真正影响"什么时候压缩"的只有 <strong>③</strong>。</figcaption>
+  </figure>
+
+  <details class="note">
+    <summary><strong>选读 · 这三个数各自是怎么定出来的：为什么偏偏是 8K、20K、64K</strong>（点开展开。<strong>跳过不影响后面任何一节</strong>——上面那张表就是全部结论；这里只是补上"这些数字是怎么被拍下来的"，而它们恰好是全站最能说明"真实工程在跟什么较劲"的几个数。）</summary>
+
+    <div class="tw">
+      <table>
+        <thead><tr><th>哪个数</th><th>是多少</th><th>为什么是这个数</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><strong>模型上限</strong><br><code>getModelMaxOutputTokens(model).default</code></td>
+            <td>opus-4-6 是 <strong>64K</strong>；sonnet-4-6 是 32K；再往上还有个硬顶 <code>upperLimit</code> = 128K<span class="src">claudecode-src/src/utils/context.ts:148-170</span></td>
+            <td>模型自己的属性，没什么可商量的。</td>
+          </tr>
+          <tr>
+            <td><strong>本轮配额</strong><br><code>getMaxOutputTokensForModel(model)</code></td>
+            <td>开了"配额帽"开关时 = <code>min(模型上限, CAPPED_DEFAULT_MAX_TOKENS = 8_000)</code> → <strong>8K</strong>；<br>没开这个开关，就等于模型上限（opus-4-6 上就是 64K）<span class="src">claudecode-src/src/services/api/claude.ts:3399-3410</span></td>
+            <td><strong>为什么要主动压到 8K？</strong>注释讲得很实在：<strong>线上 p99 的输出才 4,911 token</strong>，按 32K/64K 去给服务端预留槽位，等于超配 8～16 倍。<br>（<strong>p99</strong> 是统计里的<em>百分位数</em>：把线上所有请求的输出长度从小到大排成一队，站在 99% 那个位置上的那个数——换句话说，<strong>99% 的请求，输出都比它短</strong>。这里不用平均值，是因为平均值会被大量短回复拉低，而 p99 描述的是"绝大多数情况下的上限"。）<br><strong>那真被 8K 截断了怎么办？</strong>自动重试一次，把上限抬到 <code>ESCALATED_MAX_TOKENS = 64_000</code><span class="src">claudecode-src/src/query.ts:1195-1217</span>——这就是前面表里那句"必要时升到 64K"的来历。</td>
+          </tr>
+          <tr>
+            <td><strong>输出预留</strong><br><code>reservedTokensForSummary</code></td>
+            <td><code>min(本轮配额, 20_000)</code> —— 所以它<strong>最多 20K，也可能更小</strong></td>
+            <td>这块地方是留给"<em>压缩这一步自己那次请求</em>的输出"的。20K 不是拍脑袋定的：注释写着，压缩摘要输出的 <strong>p99.99 是 17,387 token</strong>（<em>一万次里只有一次会超过这个长度</em>）<span class="src">claudecode-src/src/services/compact/autoCompact.ts:28-31</span>——留 20K 刚好兜得住。</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <strong>一句话收：这三个数在源码里是三个不同的函数、三个不同的常量，只是中文都叫"最大输出 token 数"，才显得像在打架。</strong>
+  </details>
+
+  <p>
+    上面借用的那层"安全垫"，现在补上：真正触发自动压缩的线，是"有效窗口再减去 <code>AUTOCOMPACT_BUFFER_TOKENS = 13_000</code>"
+    <span class="src">claudecode-src/src/services/compact/autoCompact.ts:63, 71-75</span>。
+    也就是说，200K 的窗口（按上面那笔账里最常见的一档算），实际烧到 <strong>167K 左右就开始自动压缩了</strong>——
+    留出来的这块余量是给"压缩这件事本身"用的：你得再发一次请求让模型总结历史，<em>那次请求自己也要占地方</em>。
+  </p>
+
+  <figure>
+    <svg viewBox="0 0 740 214" role="img" aria-label="context window 是一个定长 buffer，快满时触发压缩">
+      <defs>
+        <marker id="m3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <text class="cap mono" x="60" y="42" text-anchor="middle">0</text>
+      <text class="cap mono" x="660" y="42" text-anchor="middle">200K token</text>
+
+      <rect class="box" x="60" y="52" width="600" height="46" rx="4"/>
+      <rect class="box" x="60" y="52" width="70" height="46"/>
+      <rect class="box" x="130" y="52" width="150" height="46"/>
+      <rect class="box-hi" x="280" y="52" width="220" height="46"/>
+
+      <text class="cap" x="95" y="80" text-anchor="middle">system</text>
+      <text class="cap" x="205" y="80" text-anchor="middle">对话历史</text>
+      <text class="lbl-hi" x="390" y="80" text-anchor="middle">工具结果（最占地方）</text>
+      <text class="cap" x="580" y="80" text-anchor="middle">还空着</text>
+
+      <path class="arrow dashed" d="M621 44 L621 108"/>
+      <text class="lbl-hi" x="621" y="128" text-anchor="middle">自动压缩线 ≈ 167K</text>
+      <text class="cap" x="621" y="146" text-anchor="middle">窗口 − 输出预留 20K − 安全垫 13K</text>
+
+      <text class="cap" x="150" y="128" text-anchor="middle">定长，不会扩容</text>
+      <path class="arrow" d="M300 176 L500 176" marker-end="url(#m3)"/>
+      <text class="cap" x="400" y="200" text-anchor="middle">每读一个文件、每跑一条命令，水位只涨不落 —— 撞线是迟早的事</text>
+    </svg>
+    <figcaption>图 6：context window 就是个定长 buffer。历史只增不减，所以 harness 必须赶在撞线前主动压缩。
+    图里"输出预留 20K"画的是最常见的那一档（opus-4-6、未开 8K 配额帽）——为什么是 20K 而不是 8K，见上面的<a href="#maxtokens">对账框</a>和<a href="#fig5">图 5</a>。</figcaption>
+  </figure>
+
+  <h2>拼起来：一个完整回合的伪代码</h2>
+
+  <p>
+    现在把这一页的所有词，装进 f1 里那个 <code>while</code> 循环。用最朴素的代码写出来，它一点都不神秘了。
+  </p>
+
+  <div class="note">
+    <strong>写代码之前，先把两个"从哪冒出来的"类型交代清楚，免得读到一半被硌住。</strong>
+    下面这段压轴代码只用最朴素的东西：struct、enum、vector、循环，没有任何花活。<br><br>
+
+    ① <strong>工具执行的返回值是什么类型？</strong>——自己定一个最土的结构体就够了，成不成 + 内容，两个字段：
+    <pre><code>struct ToolOutput {
+    bool        ok;     // 这次执行成没成
+    std::string text;   // 成了就是结果内容；没成就是错误信息（比如 "permission denied"）
+};</code></pre>
+    （Rust 里干这件事的是 <code>Result&lt;T, E&gt;</code>：一个"<strong>要么装成功结果、要么装错误</strong>"的返回值，
+    调用方拿到它必须先检查是哪一种，不能直接当结果用——<strong>心智模型跟上面这个土结构体一模一样</strong>，
+    只不过 <code>ok</code> 这个检查是语言强制的：不先看它，就读不到 <code>text</code>。
+    这个词留给 <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3</a> 讲。）<br><br>
+
+    ② <strong>结构体怎么构造？</strong>下面一律用<strong>最老实的逐字段赋值</strong>（<code>r.tool_use_id = …;</code>）：
+    一行一个字段，写法上没有任何需要额外学的东西。
+  </div>
+
+  <pre><code>struct ToolOutput { bool ok; std::string text; };     // ← 刚定义的那个土结构体
+
+std::vector&lt;Message&gt; messages;
+
+// 开场：把用户那句话，包成一条 user 消息推进历史
+ContentBlock hello;
+hello.kind = ContentBlock::Text;
+hello.text = "auth.py 里登录有 bug，帮我修一下";
+
+Message first;
+first.role = Role::User;
+first.content.push_back(hello);      // content 是一个「块」的数组，这条只装了一块 text
+messages.push_back(first);
+
+while (true) {
+    // ① 把「整段历史」+ 系统设定 + 工具清单，一起 POST 出去
+    //    注意 messages 是整个传进去的——模型不记得上一轮，一切全靠这次带过去
+    Response rsp = call_llm(system_prompt, tool_registry.schemas(), messages);
+
+    // ② 模型这一轮的回复，原样追加进历史（下一轮它才知道自己说过什么）
+    Message reply;
+    reply.role    = Role::Assistant;
+    reply.content = rsp.content;          // 一串内容块：text / tool_use / thinking…
+    messages.push_back(reply);
+
+    // ③ 挑出回复里所有 kind == ToolUse 的块 —— 有没有它，决定循环停不停
+    //    （不看 stop_reason：真实源码说那个字段不可靠）
+    std::vector&lt;ContentBlock&gt; calls = filter_tool_use(rsp.content);
+    if (calls.empty()) break;             // ← 没递表单 = 活干完了，出口就在这
+                                          //   （真实的 ClaudeCode 在这儿还会先跑一遍 stop hook：
+                                          //    钩子若投反对票，就把否决理由当成新消息塞回去、继续转）
+
+    // ④ 逐张表单：过闸门 → 真的执行 → 把结果包成 tool_result
+    std::vector&lt;ContentBlock&gt; results;
+    for (size_t i = 0; i &lt; calls.size(); ++i) {
+        const ContentBlock&amp; c = calls[i];              // c.kind == ToolUse
+
+        Tool* tool = tool_registry.find(c.name);       // 查表：名字 → 真函数
+
+        ToolOutput out;
+        if (policy.check(tool, c.input)) {             // 闸门：权限 / 沙箱（准不准 + 关多严）
+            out = tool-&gt;run(c.input);                  // ★ 全循环唯一真碰到世界的一行
+        } else {
+            out.ok   = false;                          // 拦下了：把「被拒绝」这件事本身当成结果
+            out.text = "permission denied";            //         喂回去，让模型知难而退或换个办法
+        }
+
+        ContentBlock r;                                // ← 逐字段赋值，一行一个
+        r.kind        = ContentBlock::ToolResult;      // 标签：这一块是「回执」
+        r.tool_use_id = c.id;                          // ★ 靠 id 对号入座（跟表单一一配对）
+        r.result      = out.text;                      // 结果转成文字（模型只认文字）
+        r.is_error    = !out.ok;                       // 出错也照样喂回去，让模型自己纠正
+        results.push_back(r);
+    }
+
+    // ⑤ 结果作为一条新消息追回历史尾巴，然后回到 ① 再发一次
+    Message tool_msg;
+    tool_msg.role    = Role::User;        // ← 没错，工具结果走的是 user 这个 role
+    tool_msg.content = results;
+    messages.push_back(tool_msg);
+
+    // 顺带：还得盯着 messages 有没有快撑爆 context window
+    if (estimate_tokens(messages) &gt; AUTO_COMPACT_THRESHOLD)
+        messages = compact(messages);     // 把旧的压成一句摘要
+}</code></pre>
+
+  <p>
+    三十来行，全站要讲的东西几乎都埋在里面了：
+    <code>tool_registry.find</code> 是 <a href="../concepts/03-tool-registry.html">03</a>，
+    <code>policy.check</code>（连同它背后的<a href="#sandbox">沙箱</a>）是 <a href="../concepts/04-policy-sandbox.html">04</a>，
+    <code>is_error</code> 那条路是 <a href="../concepts/06-error-recovery.html">06</a>，
+    <code>break</code> 那个出口（连同那个会把你拽回来的 <a href="#stophook">stop hook</a>）是 <a href="../concepts/07-termination-human.html">07</a>，
+    <code>compact</code> 是 <a href="../concepts/05-context-state.html">05</a>，
+    而 <code>call_llm</code> 之前那一大包到底怎么拼出来的（包括往哪儿打<a href="#cache">缓存分界点</a>），是 <a href="../deep-dives/q1-context-assembly.html">q1 · 上下文装配</a>。
+    真实的 ClaudeCode <code>src/query.ts</code> 和 Codex <code>core/src/session/turn.rs</code>，剥掉工程细节之后，骨架就是这段。
+  </p>
+
+  <h2>词汇表：这一页要带走的词</h2>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>词</th><th>一句话</th><th>对应到的普通编程 / HTTP 概念</th></tr></thead>
+      <tbody>
+        <tr><td>提示词 / <code>prompt</code></td><td>这一次请求塞给模型的<strong>全部输入文本</strong>：system + tools + 整段 messages 拼起来的那一整包。<strong>不只是"打进去的那句话"</strong></td><td>一个（很长的）字符串常量；所谓提示词工程，就是反复打磨它——只是效果没法靠编译器验证，只能跑实验</td></tr>
+        <tr><td><code>token</code></td><td>模型眼里的最小单位。文本先被 tokenizer 切块、再换成整数 id</td><td>编译器前端的词法单元；模型吃的是 <code>vector&lt;int&gt;</code>，英文约 4 字符 = 1 个</td></tr>
+        <tr><td><code>context window</code></td><td>一次请求里输入能塞的 token 数硬上限（200K）</td><td>定长 buffer，不会扩容，装不下就得先扔东西</td></tr>
+        <tr><td><code>max_tokens</code><br>/ 有效窗口</td><td><strong>输出</strong>上限，跟 context window（<strong>输入</strong>上限）是两码事。请求里默认只要 8K，撞上截断就自动重试、抬到 64K。而"有效窗口" = 总窗口 − 输出预留 − 安全垫，水位过线就自动压缩</td><td>一个是 buffer 总容量，一个是"这次最多往外写多少"。<strong>三个不同的"最大输出"到底谁是谁</strong>，见 <a href="#maxtokens">上面那个对账框</a></td></tr>
+        <tr><td><code>messages</code></td><td>一次请求里发过去的整段对话记录</td><td><code>vector&lt;Message&gt;</code>，每次整个发出去</td></tr>
+        <tr><td><code>role</code></td><td>每条消息是谁说的：system / user / assistant</td><td>结构体里的一个 enum tag</td></tr>
+        <tr><td>无记忆</td><td>模型那端什么都不存，历史全靠 harness 重发</td><td>无状态 HTTP 服务，客户端每次带全上下文</td></tr>
+        <tr><td>内容块 / tagged union</td><td>一条消息的 <code>content</code> 是一串"块"，每块带个 <code>type</code> 标签说明自己是哪一种</td><td>一个 <code>struct</code>：<code>enum Kind</code> 当标签，加上几组只在对应标签下才有效的字段；JSON 里的 <code>"type"</code> 就是那个标签</td></tr>
+        <tr><td><code>Option&lt;T&gt;</code>（Rust）</td><td>"<strong>可能有值，也可能压根没有值</strong>"：<code>Some(x)</code> 装着一个值，<code>None</code> 什么都没装。取值前必须先看是哪一种。<strong>"没有值"和"值是 false"是两码事</strong></td><td>一个值 + 一个"有没有值"的标记。最土的对应物是<strong>一个可能为空的指针</strong>——用之前先判空；只不过 <code>Option</code> 把这个"判一下"变成了语言强制的</td></tr>
+        <tr><td><code>tool_use</code></td><td>模型输出的一张"我想调用 X"的表单，<strong>它自己执行不了</strong></td><td>一个带 id 的异步 RPC 请求包，只是发起方没法自己 send</td></tr>
+        <tr><td>闸门</td><td>表单变成真实副作用之前必过的那道关卡：查表 → 校验 → 鉴权</td><td>执行前的那个 <code>if</code>；意图和效果之间唯一的开关</td></tr>
+        <tr><td>沙箱 / sandbox</td><td>把执行关进一个四面围死的盒子里跑：只准碰指定目录、不许联网。<strong>闸门放行之后的第二重保险</strong></td><td><code>chroot</code> / 容器 / <code>seccomp</code> 白名单——两个项目真用的就是这些</td></tr>
+        <tr><td><code>tool_result</code></td><td>真去执行完，把结果包成新消息追回历史</td><td>按 request_id 配对的回包</td></tr>
+        <tr><td>thinking 块<br>/ reasoning</td><td>模型正式作答前写给自己看的"思考草稿"。<strong>两家叫法不同，是同一样东西</strong>；它要花钱、占窗口、且不能改动</td><td>content 数组里的第三种块；Codex 那边是条目列表里一个 <code>Reasoning</code> 条目</td></tr>
+        <tr><td><code>streaming</code></td><td>回复一个 token 一个 token 地流回来</td><td>SSE；循环 read chunk，自己拼状态机（TS 的 <code>async function*</code> / Rust 的 <code>impl Stream</code>）</td></tr>
+        <tr><td><code>stop_reason</code></td><td>它为什么停：说完了 / 想用工具 / 撞输出上限</td><td>返回码——但真实工程里不完全信它</td></tr>
+        <tr><td>hook / stop hook</td><td>harness 在固定时机回调的用户脚本。<strong>stop hook 挂在"模型说它干完了"那一刻</strong>，可以投反对票把循环拽回去再转一圈</td><td>同一个套路在 git 的 <code>pre-commit</code>、构建系统的 pre/post build step 里都有；本质是回调/观察者，只不过挂的是一条命令行</td></tr>
+        <tr><td>prompt caching<br>/ 缓存断点</td><td>同一段前缀反复重发，服务端可缓存复用。<strong>"断点"是<em>分界点</em>的意思，跟调试器毫无关系</strong>——它标在 <code>messages</code> 的某条消息上，表示"到这为止的前缀请整段缓存"。字段里那个 <code>ephemeral</code> ＝<strong>"短暂的"</strong>，说的是这份缓存只留几分钟</td><td>形如"断点续传"里的断点；ClaudeCode 每次请求只打<strong>一个</strong>，主线打在最后一条消息上，<a href="#cache">一次性支线请求</a>（<code>skipCacheWrite</code>）则往回挪一条，打在跟主线的最后一个共享前缀点上</td></tr>
+        <tr><td><a href="#kvcache">KV cache</a></td><td>模型为"已读过的每个 token"存下的中间结果，好让下一个 token 不必重算前面所有 token。<strong>prompt caching 就是把这张表跨请求留住</strong>——省下的正是这坨矩阵运算</td><td>一张按 token 位置索引的<strong>备忘录表</strong>（memoization），拿显存换算力；服务端按<strong>页</strong>管理它（像虚拟内存分页），页是<strong>引用计数</strong>的：几条前缀共用它，计数就是几，减到 0 才回收</td></tr>
+        <tr><td>beta / <code>anthropic-beta</code> 头</td><td>试验性功能的显式开关，写在 HTTP 头里。<strong>开了哪些 beta 会直接改变 context window 的大小</strong>（比如 1M 上下文那个）</td><td>编译期特性开关宏，只不过是发给服务端看的字符串列表</td></tr>
+        <tr><td>Chat Completions</td><td>OpenAI 老一代 API：一个 <code>messages</code> 数组，工具结果是一条 <code>role: "tool"</code> 的独立消息。业界事实标准</td><td><code>vector&lt;Message&gt;</code>，工具调用是 Message 上的一个可选字段</td></tr>
+        <tr><td>Responses API<br>/ 条目（item）</td><td>OpenAI 新一代 API（Codex 用）：传的不是 messages 而是"条目列表"。<strong>消息只是条目的一种</strong>，函数调用、函数结果、推理痕迹各自都是独立条目</td><td><code>vector&lt;Item&gt;</code>，而 <code>Item</code> 本身是个 tagged union，Message 只是其中一支</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="key">
+    <span class="l">一句话总结这一页</span>
+    <strong>一次 LLM 调用 = 把「系统设定 + 工具清单 + 整段对话历史」打成 JSON POST 出去，模型流式吐回「一串内容块 + 一个停止原因」。</strong>
+    如果内容块里有 tool_use，那是它在递表单：过闸门、去执行、把结果作为一条新消息追加进历史、再 POST 一次——
+    <strong>这一来一回，就是 agent 的心跳。</strong>
+  </div>
+
+  <p>
+    下一站：字段该往哪放已经清楚了，本页顺手点过的那些语法（tagged union / Rust enum、<code>async function*</code>、
+    <code>impl Stream</code>、<code>Option&lt;T&gt;</code>、TS 的类型标注、<code>?.</code>、<code>...</code> 展开）也够连蒙带猜读下去了。但真要一行不落地读 ClaudeCode 的 TypeScript 和 Codex 的 Rust，
+    还会被 <code>Result&lt;T&gt;</code>、<code>Arc</code>、<code>trait</code>、<code>match</code>、<code>?</code> 运算符这些东西卡住——
+    <code>Result&lt;T, E&gt;</code> 是一个"<strong>要么装成功结果、要么装错误</strong>"的返回值，拿到手必须先检查是哪一种，不能直接当结果用；
+    <code>trait</code> 就是接口（本页讲 <code>impl Stream</code> 时已经把它当"只声明、不实现"的基类用过一遍了）；
+    <code>Arc&lt;T&gt;</code> 是一个<strong>带引用计数的共享指针</strong>：同一份数据可以被好几个地方同时持有，最后一个用完了才释放。
+    <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · TS / Rust 语法速览</a> 专治这个，
+    一个一个讲清楚，只讲读这两个项目真正用得上的那点东西。
+  </p>
+
+  <div class="rel">
+    <h4>相关</h4>
+    <ul>
+    <li><a href="../foundations/f1-what-is-agent-harness.html">f1 · 什么是 agent、什么是 harness</a></li>
+    <li><a href="../foundations/f3-reading-ts-rust-for-cpp.html">f3 · 读 TS / Rust 要认的语法速览</a></li>
+    <li><a href="../deep-dives/q1-context-assembly.html">Q1 · 上下文怎么塞进 LLM</a></li>
+    </ul>
+  </div>
+
+  <div class="foot">
+    源码分析基于 <a href="https://github.com/Rito-w/ClaudeCode">Rito-w/ClaudeCode</a> 与 <a href="https://github.com/openai/codex">openai/codex</a>。
+    页内的 JSON 示例为了不打断主线做了简化：略去了<a href="#cache">缓存断点</a>（<code>cache_control</code> 字段）、
+    <a href="#thinking">思考块</a>（<code>type: "thinking"</code> 的内容块）和 <a href="#beta">beta 头</a>（<code>anthropic-beta</code> 请求头）——
+    这三样本页都已经各自展开讲过，点链接可以跳回去。除此之外，字段名与语义与真实 API 一致；行号引用的都是仓库里的真实代码。
+    图 1 里的 token 切分是示意，真实切法取决于具体 tokenizer。
+  </div>
+
+</div>
+</body>
+</html>

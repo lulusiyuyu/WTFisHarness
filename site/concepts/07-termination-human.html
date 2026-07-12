@@ -1,0 +1,1254 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Termination &amp; Human —— 终止与人类介入 · WTFisHarness</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<div class="wrap">
+
+  <nav class="nav">
+    <a href="../index.html" class="home">WTFisHarness</a>
+    <a href="../index.html#foundations">前置知识</a>
+    <a href="../index.html#concepts">九大组件</a>
+    <a href="../index.html#deep">专项深挖</a>
+    <a href="../graph.html">关系图</a>
+    <span class="spacer"></span>
+    <a href="https://github.com/Rito-w/ClaudeCode">ClaudeCode</a>
+    <a href="https://github.com/openai/codex">Codex</a>
+  </nav>
+
+  <div class="crumb"><a href="../index.html#concepts">九大组件</a> / 07 · termination-human</div>
+
+  <h1>Termination &amp; Human —— 终止与人类介入</h1>
+
+  <p class="lede">这一页讲第 07 个组件，属于「运行时层」。它只回答两个问题：<strong>那个一轮一轮转的循环，到底什么时候会停？</strong> 以及 <strong>当机器需要一个活人来拍板时，程序是把「人」当成一个正常的后端来对接，还是当成一个「异常」去 catch？</strong> 我们会把 ClaudeCode 和 Codex 两份真实源码摊开对照着看。剧透一下结论：循环有<strong>四个出口</strong>，而人的介入是不折不扣的<strong>一等公民</strong>——它走的是和「读一个文件」一模一样的管道。</p>
+
+  <div class="note">
+    <strong>两句话背景，只读这一页也不会懵。</strong>
+    <ul>
+      <li><strong>ClaudeCode 和 Codex 是什么？</strong> 两个<strong>跑在命令行终端里的 AI 编程助手</strong>：你用大白话给它派活（「把这个 bug 修了」），它自己去读文件、改代码、跑命令，干完回来汇报。前者出自 Anthropic，后者出自 OpenAI（导航栏右上角有它们的 GitHub 链接）。它们是本页反复解剖的两具「尸体」。</li>
+      <li><strong>「九大组件 / 三层」是什么？</strong> 本站把一个 harness 拆成九个组件，按「这件事<em>什么时候</em>被拍板」分三层：<strong>契约层</strong>（跑起来<em>之前</em>就定死的：任务目标、能用哪些工具、权限规则）、<strong>运行时层</strong>（跑的<em>过程中</em>一轮轮发生的：主循环、上下文管理、错误恢复，以及本页）、<strong>反馈层</strong>（跑<em>完之后</em>：追踪与评测）。完整九宫格见 <a href="../index.html#concepts">首页</a>。</li>
+    </ul>
+  </div>
+
+  <h2>先讲个场景：一个关在小黑屋里、只能传纸条的实习生</h2>
+
+  <p>想象你雇了个天才实习生，但他被关在一间没有网络、没有键盘、没有门把手的屋子里。他<strong>什么都干不了</strong>——不能读文件、不能敲命令、不能删库。他唯一能做的事，是<strong>往门缝底下塞纸条</strong>。</p>
+
+  <p>纸条上写的东西也很格式化，永远是这两种之一：</p>
+
+  <ul>
+    <li>「<strong>请帮我执行：读取 <code>src/main.cpp</code></strong>」——一个动作申请。</li>
+    <li>「<strong>我看完了，这个 bug 在第 42 行的空指针。</strong>」——一段纯文字。</li>
+  </ul>
+
+  <p>门外坐着<strong>你</strong>——准确地说，坐着一个由你写的程序。你捡起纸条，<em>你</em>去真的读那个文件，把内容抄下来，从门缝塞回去。他看了，又塞一张新纸条出来。你再去办。如此往复。</p>
+
+  <p>这个荒诞的小黑屋，就是 agent 的全部真相。屋里那位是 <strong>LLM</strong>（大语言模型，ChatGPT 背后就是它）——它只会「想」和「说」，一个字节的副作用都产生不了。门外那套「捡纸条、真去执行、把结果塞回去」的程序，就是 <strong>harness</strong>。而这一来一回反复转的圈，就是 <strong>agent loop（主循环）</strong>（见 <a href="../concepts/02-agent-loop.html">02 · 主循环</a>）。这个「模型只产生意图、不产生效果」的闸门思想，是整个 harness 的地基（<a href="../foundations/f1-what-is-agent-harness.html">前置1 · 什么是 agent、什么是 harness</a> 讲得最透）。</p>
+
+  <p>现在，问题来了。你要写门外那套程序，你会立刻撞上<strong>三件让人后背发凉的事</strong>：</p>
+
+  <ul>
+    <li><strong>他什么时候算「干完」了？</strong> 他不会敲门喊「报告，完事了」。他可能整理完就默默坐着，也可能一直给自己找活干。你的 <code>while</code> 循环，凭什么 <code>break</code>？——<em>没想清楚这件事，你的程序要么永远转下去（烧掉几千次 API 调用费），要么在他刚起了个头时就把他轰走。</em></li>
+    <li><strong>他递出「请执行 <code>rm -rf /</code>」的纸条时，你怎么办？</strong> 你要么闭着眼睛照办（迟早出事），要么一律不办（那他啥也干不成）。真正的答案显然是「有些事得先问问真人」——<em>可「问真人」这件事，在一个 <code>while</code> 循环里到底长什么样？</em></li>
+    <li><strong>你中途想喊停，喊得住吗？</strong> 他正在跑一条 20 分钟的编译命令，你反悔了。你按下 Ctrl-C 的那一刻，程序里发生了什么？那些「已经递出去、还没拿到结果」的纸条怎么办？</li>
+  </ul>
+
+  <p>这三件事，就是这一页的全部内容：<strong>循环怎么收工</strong>、<strong>人怎么在中途拍板</strong>、<strong>人怎么强行夺权</strong>。两个真实项目对这三件事的回答，惊人地一致，而且都有点反直觉。</p>
+
+  <div class="note">
+    <strong>本页会反复用到的几个词，先一次性讲清（都是白话，不用记）。</strong>
+    <ul>
+      <li><strong>工具（tool）</strong>：harness 事先摆出来、允许模型「点名申请」的一个个具体动作——「读文件」「跑 bash」「写文件」「问用户一个问题」。每个工具有名字和参数。就是上面那些纸条的<em>可选项清单</em>。</li>
+      <li><strong><code>tool_use</code></strong>：模型吐出来的那张「我想用某个工具、参数是这些」的纸条。<strong>它只是一个请求，模型自己执行不了。</strong></li>
+      <li><strong><code>tool_result</code></strong>：harness 真的把活干完之后，塞回给模型的那张「结果是这样」的纸条。（这两个词的确切协议长相，见 <a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 怎么被调用</a>。）</li>
+      <li><strong>token</strong>：模型眼里文本的最小单位，也是计费单位。一个汉字大约 1–2 个 token。</li>
+      <li><strong>context window（上下文窗口）</strong>：模型<em>没有记忆</em>——每问它一次，都得把之前<em>整段</em>对话重新发过去。这段东西的长度有硬上限，就叫上下文窗口。对话越滚越长，迟早撑爆。</li>
+      <li><strong>hook（钩子）</strong>：<em>用户自己写、事先挂在 harness 上</em>的一小段脚本。harness 跑到某几个固定时机会自动回头调它一下，让用户能<strong>不改 harness 源码</strong>就插一脚。本页只碰到两种时机：<strong>工具执行前</strong>（能放行/拦下/替真人做审批决策）和 <strong>循环准备收工那一刻</strong>（叫 <code>stop hook</code>，它有权喊「别停，接着干」）。</li>
+    </ul>
+  </div>
+
+  <div class="note">
+    <strong>还有六个名词，本页会零星路过——先在这儿混个眼熟，正文里第一次真用到时我会再点一遍，不用现在记。</strong>
+    <ul>
+      <li><strong>SDK</strong>（Software Development Kit）：<strong>一个项目对外开放的、给<em>别的程序</em>调用的那套库和接口</strong>。ClaudeCode 除了那个给人敲字用的终端界面，还把自己整套能力打包成一个 SDK：别人写的程序可以把它当成一个组件调起来——喂进去一段任务，它一条条往外吐消息（模型说了什么、跑了哪个工具、结果是什么），最后吐一条 <code>result</code> 消息交账（这次算成功还是失败、花了多少钱、哪些工具被拒过）。本页几处「上报给 SDK」「随 SDK 的 result 消息」，说的都是<em>把结果交到这个对外接口手上</em>，好让调用它的那个程序拿到。</li>
+      <li><strong>HTTP 状态码 400 / 413</strong>：harness 是通过一个普通的 <strong>HTTP 请求</strong>把整段对话发给模型服务的（<a href="../foundations/f2-how-llm-is-called.html">前置2</a> 有完整长相）。请求出错时，服务端回一个三位数的错误码。本页只会撞见两个：<strong><code>413</code> = 「请求体太大」</strong>（Payload Too Large——对话滚太长，塞爆了上下文窗口）；<strong><code>400</code> = 「请求本身就不合法」</strong>（Bad Request——比如你发过去的消息结构是残缺的，服务端根本读不下去）。看到数字就这么读，别的不用管。</li>
+      <li><strong>SSE</strong>（Server-Sent Events，服务端推送事件）：模型「一个字一个字往外蹦」的流式输出，走的就是这个协议。说白了它<em>就是一个迟迟不肯关闭的 HTTP 响应</em>——服务端把连接挂着，一小段一小段往里塞数据，客户端边收边解析，收完才关。不是 WebSocket，不是轮询，就是一个赖着不走的 HTTP 响应。（<a href="../foundations/f2-how-llm-is-called.html">前置2</a> 有一节专讲。）</li>
+      <li><strong>MCP</strong>（Model Context Protocol）：一个「<strong>给 agent 装插件</strong>」的开放标准。第三方写一个普通进程（MCP server），按这个协议把自己的一组工具挂出来，agent 启动时连上去，这些工具就出现在模型的可选工具清单里了。本页只在两个边角处路过它（一个远程审批工具、一处中断时的清理）。（<a href="../foundations/f4-two-architectures.html">前置4 · 两个项目的架构地图</a> 第 ⑤ 节讲了它的来龙去脉。）</li>
+      <li><strong>沙箱（sandbox）</strong>：一个<strong>被削了权的执行环境</strong>——把 agent 要跑的命令关进去，限制它能读写哪些目录、能不能上网。跑坏了，损害也出不了这个笼子。机制上，这个笼子是<strong>操作系统从外面把权限剥掉</strong>造出来的，主要两招：<strong>①把这个进程能看见的目录树砍到只剩指定的那一小块</strong>——别的目录它连存在都不知道，自然也读写不到（Linux 上这招叫 <code>chroot</code>）；<strong>②给它「能向操作系统提哪些请求」列一张白名单</strong>——程序想开文件、想联网、想起个新进程，其实都得喊操作系统代劳（这类请求叫<em>系统调用</em>），不在白名单上的一律当场驳回（Linux 上这套过滤器叫 <code>seccomp</code>）。<em><code>chroot</code> / <code>seccomp</code> 这两个名字现在完全不用记</em>，只要记住一句话：<strong>沙箱是外部强加的，不靠 agent 自觉。</strong> 本页在讲「什么时候该问人」时会大量用到这个词（沙箱越严，越不用问人；沙箱越宽，越得问）。<strong>沙箱本身的机制是另一页的主题：<a href="../concepts/04-policy-sandbox.html">04 · 策略与沙箱</a>。</strong></li>
+      <li><strong>子 agent（subagent） / 团队</strong>：一个 agent 干活时，可以<strong>派生出另一个 agent 去干子任务</strong>——就像你把活拆给下属。派活的那个叫<strong>主 agent</strong>（也叫 root thread / team-lead，就是你正在对话的那个），被派出去的叫<strong>子 agent</strong>（也叫 teammate / 队友）。它们之间靠一个<strong>「邮箱」（mailbox）</strong>互相递消息。<strong>这套东西整个是 <a href="../concepts/08-orchestration.html">08 · 编排</a> 的主题</strong>，本页只需要记住一件事：<em>子 agent 背后<strong>没有</strong>坐着一个活人</em>——这一条会在后面反复决定代码怎么写。</li>
+    </ul>
+  </div>
+
+  <div class="key">
+    <span class="l">这一页的四句话</span>
+    <span class="tag tag-cc">ClaudeCode</span>（TypeScript）和 <span class="tag tag-cx">Codex</span>（Rust）在实现上差得很远，但在「循环怎么停、人怎么介入」这层高度收敛。<strong>下面四句先记个大意，每一条后文都单开一节拆透：</strong>
+    <ol>
+      <li><strong>主循环没有「跑够 N 轮就停」的默认上限。</strong> 它就是个裸的无限循环。两个项目都是。</li>
+      <li><strong>模型根本没有「我做完了」这个信号。</strong> 收工靠的是一个布尔量——「这一轮它还要不要用工具」——由 harness <em>猜</em>出来。两边甚至都<strong>主动不信任</strong>模型 API 给的那个官方停止标志。</li>
+      <li><strong>循环只有四种出口</strong>：正常收工、护栏强停、人夺回控制、系统故障。</li>
+      <li><strong>「人来定夺」在代码层面是一等公民。</strong> 审批和提问走的是和普通工具调用<em>一模一样</em>的请求-响应管道——人只是一个「会让循环阻塞、等它回话」的特殊工具后端，不是一个被 <code>try/catch</code> 捞出来的异常。</li>
+    </ol>
+  </div>
+
+  <div class="note">
+    <strong>怎么读这一页（一分钟读法说明，能省你不少力气）。</strong>
+    <ul>
+      <li><strong>正文里那些密密麻麻的 <code>文件名:行号</code>，是给你事后核对源码用的<em>凭据</em>，不是要记的内容。</strong> 第一遍读<strong>整个跳过它们就行</strong>——每句话把括号里的行号抹掉，照样通顺。哪天你真把这两个仓库 clone 下来了，再顺着它们去翻。</li>
+      <li><strong>代码块也不必逐字读。</strong> 每段代码后面都跟着一段「这段在干什么」，看那个就够；再往下那些「某某语法点掉」的小字，是给想抠语法的人准备的，跳过不影响主线。</li>
+      <li><strong>全文只回答三个问题</strong>——就是上面实习生的三个担心：<strong>循环怎么停</strong>（一、二、三、四节）、<strong>人怎么在中途拍板</strong>（五、六节）、<strong>人怎么强行夺权</strong>（七节）。这是三个可以分次读的独立段落，读累了就在接缝处停。</li>
+    </ul>
+  </div>
+
+  <h2>一、模型怎么说「我做完了」？—— 它根本没有这句话</h2>
+
+  <p>先解决「实习生什么时候算干完」，因为它是整页的地基。</p>
+
+  <p>你可能会猜：模型每次回复里应该带个字段告诉 harness「我这次是真说完了」。API 确实有这么个字段——ClaudeCode 那边叫 <code>stop_reason</code>，Codex 那边叫 <code>end_turn</code>。<strong>但两个项目都不拿它当收工依据。</strong> ClaudeCode 的源码里有一句直白到近乎无奈的注释：这个字段「不可靠，不是每次都被正确设置」。</p>
+
+  <p>它们靠的是另一个更土、但更可靠的判据：<strong>看这一轮模型的输出里，到底有没有出现 <code>tool_use</code>。</strong> 回到小黑屋的比喻——</p>
+
+  <ul>
+    <li>他这一轮塞出来的纸条里，<strong>有动作申请</strong> → 说明他还要接着干 → 你去执行、把结果塞回去、<strong>转下一轮</strong>。</li>
+    <li>他这一轮<strong>只塞了纯文字、一个动作申请都没有</strong> → 他没别的要做了 → <strong>收工</strong>。</li>
+  </ul>
+
+  <p>就这么简单。<strong>模型交还控制权的唯一方式，就是「这一轮闭嘴、不再申请任何工具」。</strong> 它没有一个专门的「完成」按钮可按。ClaudeCode 用一个叫 <code>needsFollowUp</code>（「还需不需要再跑一轮」）的布尔量记录这件事，Codex 用 <code>needs_follow_up</code>——名字都几乎一样。</p>
+
+  <figure>
+    <svg viewBox="0 0 760 226" role="img" aria-label="needsFollowUp 分岔：靠有没有 tool_use 决定去留">
+      <defs>
+        <marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <rect class="box" x="24" y="88" width="150" height="52" rx="6"/>
+      <text class="lbl" x="99" y="110" text-anchor="middle">模型这一轮</text>
+      <text class="cap" x="99" y="128" text-anchor="middle">塞出来的纸条</text>
+
+      <rect class="box-hi" x="252" y="82" width="188" height="64" rx="8"/>
+      <text class="lbl-hi" x="346" y="110" text-anchor="middle">里面有 tool_use 吗？</text>
+      <text class="cap" x="346" y="128" text-anchor="middle">needsFollowUp / needs_follow_up</text>
+
+      <rect class="box" x="520" y="30" width="216" height="50" rx="6"/>
+      <text class="lbl" x="628" y="51" text-anchor="middle">有 → 执行工具</text>
+      <text class="cap" x="628" y="68" text-anchor="middle">tool_result 回填，转下一轮</text>
+
+      <rect class="box" x="520" y="154" width="216" height="50" rx="6"/>
+      <text class="lbl" x="628" y="175" text-anchor="middle">没有 → 走收尾分支</text>
+      <text class="cap mono" x="628" y="192" text-anchor="middle">completed · TurnComplete</text>
+
+      <g class="arrow">
+        <path d="M174 114 L248 114" marker-end="url(#a1)"/>
+        <path d="M440 102 C 478 74 486 56 516 56" marker-end="url(#a1)"/>
+        <path d="M440 126 C 478 156 486 178 516 178" marker-end="url(#a1)"/>
+        <path class="dashed" d="M628 30 L628 14 L99 14 L99 88" marker-end="url(#a1)"/>
+      </g>
+      <text class="cap" x="360" y="28" text-anchor="middle">继续下一轮（后面会看到：审批、提问也走这条回路）</text>
+    </svg>
+    <figcaption>循环去留的唯一分岔点：不是任何官方「停止信号」，而是「这一轮到底有没有申请工具」。有就转下一轮，没有就收尾。</figcaption>
+  </figure>
+
+  <h3>ClaudeCode：一个 async generator 里的裸 while(true)</h3>
+
+  <p>ClaudeCode 对外导出的函数叫 <code>query()</code>（<code>src/query.ts:219</code>），它包了一层 <code>queryLoop()</code>（<code>:241</code>），真正的循环体是：</p>
+
+  <pre><code>// src/query.ts:306-307
+// eslint-disable-next-line no-constant-condition
+while (true) {</code></pre>
+
+  <p>没了。就是个裸的 <code>while (true)</code>，里头<strong>没有任何「计数到 N 就退」的守卫</strong>。它的全部出口，是散落在函数各处的 12 个 <code>return { reason: ... }</code>（下一节有完整清单）。</p>
+
+  <p>这里要认一个新东西：<code>query()</code> 的返回类型是 TypeScript 的 <code>AsyncGenerator&lt;..., Terminal&gt;</code>（<code>src/query.ts:227</code>）。<strong>async generator（异步生成器）是一种「能<em>暂停</em>、能一路<em>吐出</em>一串中间值、最后再<em>返回</em>一个终值」的函数</strong>：普通函数 <code>return</code> 一次就彻底结束了；这种函数可以跑一段、往外扔一个值、<em>原地停住</em>，等调用方来取下一个时，再从停住的那一行接着往下跑。Python 里用 <code>yield</code> 写出来的生成器就是这个东西，只是这里的版本还能在中途等异步操作。它有两种「往外交东西」的方式，读代码时千万别混：</p>
+
+  <ul>
+    <li><code>yield x</code>：<strong>吐出</strong>一条中间消息（「模型说了句话」「工具跑完了」），循环还在转，调用方一条条接住。</li>
+    <li><code>return x</code>：<strong>返回</strong>终值，函数<em>结束</em>。这个终值就是「循环为什么停」的答案，形如 <code>{ reason: 'completed' }</code>。</li>
+  </ul>
+
+  <p>顺带一提，跨轮次的可变状态被封在一个 <code>State</code> 对象里（<code>:204-217</code>）。要进下一轮时，它不是 <code>continue</code> 一个自增计数器，而是<strong>构造一个<em>新的</em> <code>State</code> 赋给 <code>state</code> 再 <code>continue</code></strong>（<code>:1715-1727</code>）——也就是说，下一轮的状态<strong>不是在旧对象上原地改出来的，而是照着旧的重新造一个</strong>。（这种「不改旧的、只造新的」的写法有个名号叫<em>函数式风格</em>；知道有这么个说法就够了，它对理解终止没有任何影响。）轮次 <code>turnCount</code> 从 1 起数（<code>:276</code>），每进一轮 <code>nextTurnCount = turnCount + 1</code>（<code>:1679</code>）。</p>
+
+  <p>好，现在看那个决定去留的布尔量。每一轮开始时它被重置为 <code>false</code>：</p>
+
+  <pre><code>// src/query.ts:551-558
+const assistantMessages: AssistantMessage[] = []
+const toolResults: (UserMessage | AttachmentMessage)[] = []
+// @see https://docs.claude.com/en/docs/build-with-claude/tool-use
+// Note: stop_reason === 'tool_use' is unreliable -- it's not always set correctly.
+// Set during streaming whenever a tool_use block arrives — the sole
+// loop-exit signal. If false after streaming, we're done (modulo stop-hook retry).
+const toolUseBlocks: ToolUseBlock[] = []
+let needsFollowUp = false</code></pre>
+
+  <p>那段英文注释就是本节的全部论点，翻译过来：「<strong><code>stop_reason === 'tool_use'</code> 不可靠——它不总是被正确设置。</strong> 这个布尔量在流式接收期间、一旦有 <code>tool_use</code> 块到达就置位，它是<strong>唯一的循环退出信号</strong>。流结束后若它还是 false，我们就完事了（除非 stop hook 要重试）。」——源码作者自己把话说死了：<em>唯一</em>信号。</p>
+
+  <p>置位的地方在这里：</p>
+
+  <pre><code>// src/query.ts:826-835  —— 流式读取模型输出时，一见到 tool_use 就翻牌
+if (message.type === 'assistant') {
+  assistantMessages.push(message)
+  const msgToolUseBlocks = message.message.content.filter(
+    content =&gt; content.type === 'tool_use',
+  ) as ToolUseBlock[]
+  if (msgToolUseBlocks.length &gt; 0) {
+    toolUseBlocks.push(...msgToolUseBlocks)
+    needsFollowUp = true
+  }</code></pre>
+
+  <p><strong>这段在干什么（顺手把 TS 语法点掉）：</strong></p>
+  <ul>
+    <li><code>===</code> 三个等号：就是「相等比较」，读的时候<strong>当成一般语言里的 <code>==</code></strong> 就行。JS 里普通的 <code>==</code> 会做一堆容易出岔子的隐式类型转换（字符串和数字混着比也算相等），所以业界一律改用不做任何隐式转换的 <code>===</code>。</li>
+    <li>模型的回复是<strong>流式（streaming）</strong>到达的：不是等它把整段话生成完了再一坨发过来，而是<em>一小块一小块</em>地传回来，harness 边收边处理。<strong>底层协议就是前面混过眼熟的 SSE</strong>——一个迟迟不关闭的 HTTP 响应，服务端往里一段段塞（<a href="../foundations/f2-how-llm-is-called.html">前置2</a> 里有一次完整请求的长相）。harness 就在这个「边收边处理」的过程里，把类型是 <code>tool_use</code> 的内容块挑出来。<code>content.filter(...)</code> 就是「遍历这个数组、把满足条件的元素挑出来、拼成一个新数组」。</li>
+    <li><code>as ToolUseBlock[]</code> 是 TypeScript 的<strong>类型断言</strong>——跟编译器说一句「这批过滤出来的东西，你就当成 <code>ToolUseBlock</code> 数组看待」。<strong>它不是一次真正的类型转换</strong>：<code>as</code> 是<em>纯编译期</em>的一句标注，程序跑起来之后一个字节都不动、什么也不转。<strong>读代码时基本可以无视它。</strong></li>
+    <li><code>...msgToolUseBlocks</code> 那三个点是<strong>展开运算符</strong>：把一个数组「摊开」成一串参数塞进 <code>push</code>，效果就是<strong>把这个数组的元素<em>逐个</em>追加到目标数组末尾</strong>（而不是把整个数组当成<em>一个</em>元素塞进去——差别就在这儿）。</li>
+  </ul>
+
+  <p>只要这一轮里出现过<strong>哪怕一个</strong> <code>tool_use</code>，<code>needsFollowUp</code> 就是 <code>true</code>。流结束后：</p>
+  <ul>
+    <li><code>needsFollowUp === true</code> → 去执行工具（<code>runTools(...)</code>，<code>:1380-1382</code>），把 <code>tool_result</code> 拼进新 <code>State</code>，<code>continue</code> 转下一轮。</li>
+    <li><code>needsFollowUp === false</code> → 进入「收尾分支」（<code>:1062</code>），依次处理「被扣留的可恢复错误 → 输出截断恢复 → stop hook → token 预算判定」，全都不拦截时，最终 <code>return { reason: 'completed' }</code>（<code>:1357</code>）。<strong>这是绝大多数交互式会话的正常终点。</strong></li>
+  </ul>
+
+  <h3>Codex：同一个布尔量，多了两个来源</h3>
+
+  <p>Codex 是 Rust 写的。它有三层循环（详见 <a href="../foundations/f4-two-architectures.html">前置4 · 两个项目的架构地图</a>），我们关心的是最里层那个「调模型 → 跑工具 → 再调模型」的 <strong>turn 循环</strong>：<code>core/src/session/turn.rs:226</code> 的一个裸 <code>loop {}</code>（Rust 的 <code>loop</code> 就是「无条件转下去」的无限循环，等同于 <code>while (true)</code>）。外面还包着一个 task 循环（<code>tasks/regular.rs:73</code>，一个用户任务 = 多个 turn），以及一个<strong>永不结束的事件泵</strong>（<code>session/handlers.rs:714 submission_loop()</code>）。<strong>「事件泵」（event pump）就是最外面那个从头转到尾、只要程序没退出就一直转的循环</strong>：它<em>不停地从一个队列里取出外界丢进来的请求</em>——用户发了条新消息、按了 Ctrl-C、点了审批弹窗上的按钮——然后分派给对应的处理函数。它像水泵一样一刻不停地抽，所以叫「泵」。<em>本页后面提到「用户按了 Ctrl-C 之后发生了什么」，起点都是这个循环。</em></p>
+
+  <p><strong>读下面这段 Rust 之前，先认一个贯穿全篇、后面会出现七八次的写法：<code>.await</code>。</strong> 它跟在表达式后面（写成 <code>foo().await</code>），乍看像在访问一个叫 <code>await</code> 的成员——<em>它不是字段，是个关键字</em>。意思是：「在这里把当前函数<strong>挂起</strong>，等这件慢事（等磁盘、等网络、等另一个后台任务、<strong>等一个活人回话</strong>）办完，再从下一行接着跑」。唯一别扭的是它写在表达式<em>后面</em>，而不是像大多数语言那样写在前面。往后每次看到 <code>.await</code>，直接读成「<strong>等这件慢事办完</strong>」（更多例子见 <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · TS / Rust 语法速览</a>）。</p>
+
+  <pre><code>// core/src/session/turn.rs:305-320
+let has_pending_input = sess.input_queue.has_pending_input(&amp;sess.active_turn).await;
+...
+let needs_follow_up = model_needs_follow_up || has_pending_input;
+let token_limit_reached = token_status.token_limit_reached;</code></pre>
+
+  <p>第一行：去问一句「用户界面上有没有排队等着发的新消息」，这一问要等它算出结果（<code>.await</code>）。第三行是重点——<code>needs_follow_up</code> 由两个条件<strong>或</strong>起来（<code>||</code> 就是「逻辑或」，两边有一个成立就成立）：</p>
+
+  <ul>
+    <li><code>model_needs_follow_up</code>：模型这轮「还需要继续」。</li>
+    <li><code>has_pending_input</code>：<strong>用户在模型跑的时候，又在界面上排队塞了一条新消息进来。</strong> 这个很妙——<em>用户中途插话，本身就构成一个「必须再转一轮」的理由</em>，因为得把这条新消息喂给模型。人的介入在这里以最朴素的方式，直接参与了循环的去留判定。</li>
+  </ul>
+
+  <p>那 <code>model_needs_follow_up</code> 从哪来？它藏在一个结构体里：</p>
+
+  <pre><code>// core/src/session/turn.rs:1354-1356
+struct SamplingRequestResult {
+    needs_follow_up: bool,
+    last_agent_message: Option&lt;String&gt;,
+}</code></pre>
+
+  <p>（<code>Option&lt;String&gt;</code> 表示「<strong>这里可能有一段文字，也可能什么都没有</strong>」——取值之前必须先判断是哪一种，不能直接当字符串用。<strong>「有」写作 <code>Some(值)</code>，「没有」写作 <code>None</code></strong>——这两个词后面会反复出现，看见就这么读。）它在消费模型流事件的那个内层 <code>loop</code>（<code>turn.rs:1940 try_run_sampling_request()</code> → <code>:2003</code>）里被置位，一共<strong>三个来源</strong>：</p>
+
+  <ol>
+    <li><strong>模型发起了工具调用</strong>（<code>turn.rs:2134</code>，<code>needs_follow_up |= output_result.needs_follow_up;</code>）。那个 <code>output_result.needs_follow_up</code> 在 <code>stream_events_utils.rs:356</code> 被设为 <code>true</code>——具体是 <code>ToolRouter::build_tool_call</code> 成功解析出一个工具调用的时候。<strong>反过来说</strong>：当 <code>build_tool_call</code> 返回 <code>Ok(None)</code> 时，它就<em>保持默认的 <code>false</code></em>（<code>stream_events_utils.rs:359-391</code>）。
+      <div class="note"><strong><code>Ok(None)</code> 这个套娃写法，第一次见得拆开讲。</strong> 这是 Rust 的两层包装：<br>
+      外层 <code>Ok(...)</code> 属于 <strong><code>Result&lt;T, E&gt;</code></strong>：一个「<strong>要么装成功结果 <code>Ok(值)</code>，要么装错误 <code>Err(错误)</code></strong>」的返回值——拿到它必须<em>先检查是哪一种</em>，不能直接当结果用。<strong>Rust 没有异常</strong>，函数报错就靠返回一个 <code>Err</code>，而且编译器强制调用方处理它。<em>换个说法：「成功还是失败」不是靠抛异常从旁路蹦出来的，而是<strong>装在返回值里</strong>正大光明交到调用方手上的。</em><br>
+      内层 <code>None</code> 就是上一段刚讲的 <code>Option</code>——「没有值」。<br>
+      所以 <code>Ok(None)</code> 合起来读作：「<strong>解析这件事<em>成功</em>了，但解析的结果是『这里<em>没有</em>工具调用』</strong>」。也就是说，模型这一段输出不是一张动作申请纸条，只是一句普通的话、或者一段思考过程。既然没有工具调用，<code>needs_follow_up</code> 自然就保持 <code>false</code>——这一轮可以收工了。（<code>Result</code> 后面还会再见到，那时再细说。）</div>
+      这正是 <code>turn.rs:129-142</code> 的文件头注释描述的语义：「If the model sends only an assistant message, we record it and consider the turn complete.（模型只发了条消息 → 记下来 → 认为这一轮结束了。）」</li>
+    <li><strong>模型显式声明「本轮没完」</strong>——即 <code>end_turn: false</code>，下面马上讲。</li>
+    <li><strong>多 agent 场景下的邮箱抢占</strong>：<em>这是本页第一次碰到「多 agent」</em>——回忆前面混过眼熟的那个词：一个 agent 可以<strong>派生出子 agent</strong> 去干子活，它们之间靠一个<strong>「邮箱」</strong>互相投递消息（整套机制见 <a href="../concepts/08-orchestration.html">08 · 编排</a>）。这里的规则是：<strong>子 agent 有邮件要投递时，强制续轮并提前跳出流</strong>（<code>turn.rs:2136-2141</code>）——有信要送，这一轮就不能停。</li>
+  </ol>
+
+  <p><strong>停一下——短短几段里已经冒出好几个名字几乎一样的 <code>needs_follow_up</code> 了，趁热把它们钉在一张表里，免得往后读串。</strong> 要点只有一句：<strong>它们是<em>不同层级</em>的变量，值一层层往上汇总</strong>——最里头那个只管「刚解析的这一小段输出里有没有工具调用」，一路汇到最外头那个决定「turn 循环要不要再转一圈」。（表里的 <code>|=</code> 是「或等于」：<code>a |= b</code> 就是 <code>a = a || b</code>，只要有一个为真，结果就为真——用来把一堆来源<em>汇总</em>成一个布尔量。）</p>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>名字</th><th>住在哪儿</th><th>它代表「谁」还要不要再来一轮</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>output_result.needs_follow_up</code></td>
+          <td><span class="tag tag-cx">Codex</span> 一个结构体字段，<code>stream_events_utils.rs:356</code></td>
+          <td><strong>最里层。</strong> 只看模型吐出来的<em>这一小段</em>输出：从里面解析出一个工具调用了吗？解析出来了就是 <code>true</code>；是 <code>Ok(None)</code>（成功解析、但里面没有工具调用）就保持 <code>false</code>。</td>
+        </tr>
+        <tr>
+          <td><code>needs_follow_up</code><br><span class="src">（局部变量）</span></td>
+          <td><span class="tag tag-cx">Codex</span> <code>try_run_sampling_request()</code> 函数内，<code>turn.rs:2134</code></td>
+          <td>把这<em>一次调模型</em>的整个流里、所有小段的上一行结果<strong>汇总</strong>起来（<code>needs_follow_up |= output_result.needs_follow_up</code>），再叠上另外两个来源：<code>end_turn: false</code>、子 agent 的邮箱抢占。</td>
+        </tr>
+        <tr>
+          <td><code>SamplingRequestResult.needs_follow_up</code></td>
+          <td><span class="tag tag-cx">Codex</span> 一个结构体字段，<code>turn.rs:1355</code></td>
+          <td>上一行那个局部变量<strong>被装进结构体、带出函数</strong>而已——<em>同一个值，换了个地方待着</em>，没有新含义。</td>
+        </tr>
+        <tr>
+          <td><code>model_needs_follow_up</code></td>
+          <td><span class="tag tag-cx">Codex</span> turn 循环里，<code>turn.rs:305-320</code></td>
+          <td>上一行那个字段<strong>被取出来时改的名</strong>。改名是为了和下一行区分开：它只代表「<em>模型</em>那边还要不要继续」，<strong>不含用户的因素</strong>。</td>
+        </tr>
+        <tr>
+          <td><code>needs_follow_up</code><br><span class="src">（turn 循环里的那个）</span></td>
+          <td><span class="tag tag-cx">Codex</span> <code>turn.rs:307</code></td>
+          <td><strong>最终裁决，只有它决定循环去留。</strong> <code>model_needs_follow_up || has_pending_input</code>——模型要继续，<em>或者</em>用户中途插了话，都得再转一圈。下面那个 <code>if !needs_follow_up</code> 终止分支看的就是它。</td>
+        </tr>
+        <tr>
+          <td><code>needsFollowUp</code></td>
+          <td><span class="tag tag-cc">ClaudeCode</span> <code>queryLoop()</code> 内的局部变量，<code>query.ts:558</code></td>
+          <td><strong>和上面那一串没有任何关系</strong>——是<em>另一个项目、另一种语言</em>里的东西，只是名字撞了。ClaudeCode 压根没有这套层级：就一个孤零零的布尔量，流式接收时一见到 <code>tool_use</code> 就置 <code>true</code>。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p class="src">一句话记法：Codex 那边是「一小段 → 整个流 → 装进结构体 → 取出来改名 → 再或上『用户插了话』」<strong>五道往上汇总</strong>；ClaudeCode 那边就<strong>一个</strong>布尔量。名字长得像，但真正决定循环停不停的，只有各自最外面那一个。</p>
+
+  <p>然后是 turn 循环的终止分支本身，本页最该盯着看的一段代码：</p>
+
+  <pre><code>// core/src/session/turn.rs:373-417  —— turn 循环的终止分支
+if !needs_follow_up {
+    last_agent_message = sampling_request_last_agent_message;
+    let stop_outcome = run_turn_stop_hooks(...).await;   // stop hook 有最后一次拦截机会
+    if stop_outcome.should_block {
+        // hook 说"别停，接着干" → 注入一条 prompt，转下一圈
+        ...
+        stop_hook_active = true;
+        continue;
+    }
+    ...
+    if stop_outcome.should_stop {
+        break;                                            // hook 主动要求停 → break
+    }
+    if run_legacy_after_agent_hook(...).await {
+        return Ok(None);
+    }
+    break;                                                // ★ 正常收工
+}
+continue;                                                 // needs_follow_up=true → 再转一圈</code></pre>
+
+  <p><strong>读法：</strong> 不需要续跑（<code>!needs_follow_up</code>）时，先给用户挂的 <code>stop hook</code> 一次机会——它可以喊「别停」（<code>should_block</code> → <code>continue</code>，硬把循环拽回去），也可以喊「停」（<code>should_stop</code> → <code>break</code>）。都不拦，就走到最后那个 <code>break</code>，<strong>正常收工</strong>，对外发一个 <code>TurnComplete</code> 事件。否则（<code>needs_follow_up</code> 为真）直接 <code>continue</code> 转下一圈。整个循环的骨架，就这么点东西。</p>
+
+  <h3>那个官方停止信号 <code>end_turn</code>：故意做成三态</h3>
+
+  <p>Codex 用的是 OpenAI 的 Responses API，它没有老式的 <code>finish_reason: "stop"|"tool_calls"</code>，而是在 <code>response.completed</code> 事件上挂了一个<strong>可选</strong>字段 <code>end_turn</code>：</p>
+
+  <pre><code>// codex-rs/codex-api/src/common.rs:90-96
+Completed {
+    response_id: String,
+    token_usage: Option&lt;TokenUsage&gt;,
+    /// Did the model affirmatively end its turn? Some providers do not set this,
+    /// so we rely on fallback logic when this is `None`.
+    end_turn: Option&lt;bool&gt;,
+},</code></pre>
+
+  <p>那段注释自己就把设计意图说白了：「<strong>模型是否<em>主动</em>结束了本轮？有些 provider（模型服务商）根本不设这个字段，所以它是 <code>None</code> 时我们只能靠 fallback（回退）逻辑。</strong>」——而这个 fallback 就是「有没有工具调用」。</p>
+
+  <p>注意 <code>end_turn</code> 的类型是 <code>Option&lt;bool&gt;</code>，也就是<strong>三态</strong>：<code>Some(true)</code> / <code>Some(false)</code> / <code>None</code>。</p>
+
+  <p>这个字段是从流里解析出来的——解析代码在 <code>codex-api/src/sse/responses.rs:433-441</code>。<strong>路径里那个 <code>sse</code> 就是前面提过的 SSE</strong>（Server-Sent Events）：模型的回复不是一次性返回的，而是通过一个<em>迟不关闭的 HTTP 响应</em>一段段推过来的，每一段是一个「事件」（比如「又生成了几个字」「工具调用参数来了」「本次响应结束了」）。Codex 在 <code>sse/</code> 这个目录里解析这些事件，把它们变成 Rust 结构体。<code>response.completed</code> 就是最后那个「结束了」事件，反序列化的目标结构体长这样：</p>
+
+  <pre><code>// codex-rs/codex-api/src/sse/responses.rs:112-120
+struct ResponseCompleted {
+    id: String,
+    #[serde(default)]
+    usage: Option&lt;ResponseCompletedUsage&gt;,
+    #[serde(default)]
+    end_turn: Option&lt;bool&gt;,
+}</code></pre>
+
+  <p>（<strong>序列化 / 反序列化</strong>就是「把内存里的结构体变成 JSON 这类可传输的文本」和它的反向操作。serde 是 Rust 干这事的标准库。<code>#[serde(default)]</code> 是个属性标注，意思是「JSON 里<em>没有</em>这个字段的话，就用默认值填」——对 <code>Option</code> 来说，默认值就是 <code>None</code>。<strong>这一行就是「有些 provider 压根不发这个字段」在代码里的直接体现。</strong>）</p>
+
+  <p>三态怎么用？只有一行：</p>
+
+  <pre><code>// core/src/session/turn.rs:2298-2300
+if let Some(false) = end_turn {
+    needs_follow_up = true;   // 模型明说"我还没说完，继续"
+}</code></pre>
+
+  <p><code>if let Some(false) = end_turn</code> 是 Rust 的<strong>模式匹配</strong>——读作「<strong>当且仅当 <code>end_turn</code> 恰好是 <code>Some(false)</code> 时</strong>」。注意它一行干了两件事：<em>先问「里面到底有没有值」，再问「这个值是不是 false」</em>——换成别的语言得老老实实分两步写（先判断有没有值，有才能取出来看）。所以三态的语义是：</p>
+
+  <ul>
+    <li><code>Some(false)</code>：模型<em>明确地</em>说「我还没说完」→ <strong>强制续轮</strong>。这是唯一被信任的情况。</li>
+    <li><code>Some(true)</code> 或 <code>None</code>：<strong>不强制</strong>，落回「看这轮有没有 <code>tool_use</code>」这个土办法。</li>
+  </ul>
+
+  <p>翻译成人话：<strong>Codex 只信「模型说没完」，不信「模型说完了」。</strong> 这是一种非常防御性的设计——宁可多转一圈，也不能因为一个 provider 忘了设字段就把活儿干一半扔下。</p>
+
+  <div class="note">
+    <strong>为什么这值得单独强调？</strong> 因为它推翻了一个直觉。你会以为「循环什么时候停」是模型说了算的——<em>其实不是</em>。模型没有「完成」这个 token，它只能通过「这一轮不再申请工具」来<strong>暗示</strong>自己没活了，由 harness <strong>猜</strong>出来。两个独立团队都选择「不信官方停止信号、只信有没有 <code>tool_use</code>」，这不是巧合，是这套架构下的必然。
+  </div>
+
+  <div class="note">
+    <strong>那 ClaudeCode 的 <code>stop_reason</code> 就彻底废了吗？没有——它被降级成了一个「上报字段」。</strong>
+    <p>它在更外层的 <code>QueryEngine</code> 里被记下来（<code>src/QueryEngine.ts:663-664</code>、<code>:765-766</code>、<code>:806-807</code>，一个 <code>lastStopReason</code> 变量）。</p>
+    <p><strong>顺便说清 <code>query()</code> 和 <code>QueryEngine</code> 的关系</strong>（后文常出现）：<code>query()</code> 是那台一圈圈转、每转一圈 <code>yield</code> 一条消息的<strong>发动机</strong>；<code>QueryEngine</code> 是<em>包在外面</em>的<strong>驾驶座</strong>，用 <code>for await</code> 一条条接住这些消息、盯着仪表盘（花了多少钱）、最后把结果打包上报给 <strong>SDK</strong>（前面混过眼熟的那个词：ClaudeCode 对外开放的、给别的程序调用的那套接口——结果最终以一条 <code>result</code> 消息交到它手上）。</p>
+    <p><strong><code>stop_reason</code> 唯一剩下的活，是在「这次会话到底算成功还是失败」的判定里当兜底。</strong> 判定函数是 <code>isResultSuccessful()</code>（<code>src/utils/queryHelpers.ts:56-94</code>），它看的是<em>最后一条消息长什么样</em>，逻辑分三步走：</p>
+    <ol>
+      <li>最后一条是不是「<strong>以文字或思考结尾的助手消息</strong>」？是 → 成功。（模型好好地把话说完了。）</li>
+      <li>不是的话，它是不是「<strong>全是工具结果的用户消息</strong>」？是 → 也算成功。</li>
+      <li>两条都不满足呢？<strong>这时才轮到 <code>stop_reason</code> 出场</strong>：只要它等于 <code>'end_turn'</code>，仍然算成功（<code>:93</code>）。</li>
+    </ol>
+    <p>第 3 步是为了兜住一种边角情况（注释就写在 <code>:83-92</code>）：模型看完子任务的结果，<strong>决定啥也不说</strong>——于是 API 回来的东西是「<code>end_turn</code> + 零个内容块」。前两条规则都认不出这玩意儿，可它其实是一次正常的结束。<code>stop_reason</code> 就活在这个夹缝里，专门救这一种情况。</p>
+  </div>
+
+  <p class="src">第一节一句话小结：模型没有「我做完了」这个按钮；harness 靠「这一轮它还申不申请工具」自己猜，官方停止信号只当兜底。</p>
+
+  <h2>二、循环的四个出口</h2>
+
+  <p>既然主循环是个裸的无限循环（<code>src/query.ts:306-307</code> 的 <code>while (true)</code> / <code>turn.rs:226</code> 的 <code>loop {}</code>），里头又没有「计到 N 轮就退」的守卫，那它到底从哪些地方退出？</p>
+
+  <p>ClaudeCode 的出口全是显式的 <code>return { reason: ... }</code>，散落在循环各处，<strong>一共 12 个</strong>。Codex 的出口是 <code>break</code>（正常）或把错误往上抛（异常）。把它们按「为什么停」归类，正好是四种，而<strong>人的介入占其中一个</strong>：</p>
+
+  <figure>
+    <svg viewBox="0 0 760 292" role="img" aria-label="agent 循环的四个出口">
+      <defs>
+        <marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <g class="arrow">
+        <path class="dashed" d="M78 120 C 66 80 200 80 190 120" marker-end="url(#a2)"/>
+      </g>
+      <text class="cap" x="134" y="66" text-anchor="middle">有 tool_use / 用户插话 / end_turn:false → 转下一轮</text>
+      <text class="cap" x="134" y="82" text-anchor="middle">（审批 · 提问也在这条虚线上，不是出口）</text>
+
+      <rect class="box" x="40" y="120" width="180" height="70" rx="8"/>
+      <text class="lbl" x="130" y="150" text-anchor="middle">Agent Loop</text>
+      <text class="cap mono" x="130" y="170" text-anchor="middle">while(true) · loop{}</text>
+
+      <g class="arrow">
+        <path d="M220 142 C 380 72 440 71 552 71" marker-end="url(#a2)"/>
+        <path d="M220 152 C 400 128 440 126 552 126" marker-end="url(#a2)"/>
+        <path d="M220 162 C 400 181 440 181 552 181" marker-end="url(#a2)"/>
+        <path d="M220 172 C 400 236 440 236 552 236" marker-end="url(#a2)"/>
+      </g>
+      <text class="cap" x="366" y="90" text-anchor="middle">模型不再申请工具</text>
+      <text class="cap" x="378" y="120" text-anchor="middle">预算 / 轮次 / hook 触顶</text>
+      <text class="cap" x="378" y="172" text-anchor="middle">中断 / 拒绝且要求停手</text>
+      <text class="cap" x="378" y="228" text-anchor="middle">model · image · stream 出错</text>
+
+      <rect class="box" x="555" y="50" width="190" height="42" rx="6"/>
+      <text class="lbl" x="650" y="76" text-anchor="middle">① 正常收工</text>
+
+      <rect class="box" x="555" y="105" width="190" height="42" rx="6"/>
+      <text class="lbl" x="650" y="131" text-anchor="middle">② 护栏强停</text>
+
+      <rect class="box-hi" x="555" y="160" width="190" height="42" rx="6"/>
+      <text class="lbl-hi" x="650" y="186" text-anchor="middle">③ 人夺回控制</text>
+
+      <rect class="box" x="555" y="215" width="190" height="42" rx="6"/>
+      <text class="lbl" x="650" y="241" text-anchor="middle">④ 系统故障</text>
+    </svg>
+    <figcaption>循环没有「计数器出口」。四类出口里只有 ③ 由人主动触发；而人「介入但不终止」（审批、提问）其实发生在那条 loopback 虚线上——<strong>那不是出口，循环还在转。</strong></figcaption>
+  </figure>
+
+  <p>下面是 ClaudeCode <strong>全部 12 个</strong> <code>return</code> 点的清单。之所以能列全，是靠把 <code>query.ts</code> 里所有 <code>return { reason: ... }</code> 字面量挨个扫出来（原因见表格下面那个 note）。</p>
+
+  <p class="src">表里会出现 <code>413</code>：前面说过，这是 HTTP 的「请求体太大」——对话滚太长、塞爆了上下文窗口，服务端直接把请求打回来。</p>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>#</th><th>行号 <code>src/query.ts</code></th><th><code>reason</code></th><th>触发条件</th><th>归入</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>1</td><td><code>:646</code></td><td><code>blocking_limit</code></td><td>自动压缩被关掉时，token 估算撞到硬阻断线（给用户留手动 <code>/compact</code> 的空间）</td><td>② 护栏</td></tr>
+        <tr><td>2</td><td><code>:977</code></td><td><code>image_error</code></td><td>抛出 <code>ImageSizeError</code> / <code>ImageResizeError</code>：图太大</td><td>④ 故障</td></tr>
+        <tr><td>3</td><td><code>:996</code></td><td><code>model_error</code></td><td><code>deps.callModel</code> 抛异常（注释说「本不该发生」）</td><td>④ 故障</td></tr>
+        <tr><td>4</td><td><code>:1051</code></td><td><code>aborted_streaming</code></td><td>流式过程中 abort 信号被触发（Ctrl-C）</td><td>③ 人</td></tr>
+        <tr><td>5</td><td><code>:1175</code></td><td><code>image_error</code> / <code>prompt_too_long</code></td><td>被扣留的 <code>413</code>（请求体太大）/ 媒体错误，恢复失败</td><td>④ / ②</td></tr>
+        <tr><td>6</td><td><code>:1182</code></td><td><code>prompt_too_long</code></td><td>上下文塌缩扣留但救不回来，压缩也没用</td><td>② 护栏</td></tr>
+        <tr><td>7</td><td><code>:1264</code></td><td><code>completed</code></td><td>最后一条消息是 API 错误（限流/鉴权）→ <strong>不跑 stop hook</strong>，直接完成</td><td>① 收工</td></tr>
+        <tr><td>8</td><td><code>:1279</code></td><td><code>stop_hook_prevented</code></td><td>用户的 stop hook 返回 <code>continue:false</code>，主动阻止收尾</td><td>② 护栏</td></tr>
+        <tr><td>9</td><td><code>:1357</code></td><td><code>completed</code></td><td><strong>正常结束</strong>：<code>!needsFollowUp</code> 且各条恢复路径都不触发</td><td>① 收工</td></tr>
+        <tr><td>10</td><td><code>:1515</code></td><td><code>aborted_tools</code></td><td>工具执行阶段被 abort</td><td>③ 人</td></tr>
+        <tr><td>11</td><td><code>:1520</code></td><td><code>hook_stopped</code></td><td>工具产出 <code>hook_stopped_continuation</code> 附件（PreToolUse / PostToolUse hook 叫停）</td><td>③ 人（经 hook）</td></tr>
+        <tr><td>12</td><td><code>:1711</code></td><td><code>max_turns</code></td><td><code>maxTurns &amp;&amp; nextTurnCount &gt; maxTurns</code></td><td>② 护栏</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p class="src">reason 枚举全集：completed / blocking_limit / image_error / model_error / aborted_streaming / prompt_too_long / stop_hook_prevented / aborted_tools / hook_stopped / max_turns —— 其中 #9 是绝大多数交互式会话的正常终点</p>
+
+  <p>Codex 那边没有 12 个字面量，它的出口是结构化的：正常 <code>break</code>（<code>turn.rs:416</code>）→ 发 <code>TurnComplete</code> 事件（<code>tasks/mod.rs:772</code>）；异常则把一个 <code>Err</code> 一路往上抛，最后在 <code>on_task_finished()</code>（<code>tasks/mod.rs:563</code>）里二选一分流。四出口的对照：</p>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>出口</th><th>什么时候</th><th><span class="tag tag-cc">ClaudeCode</span></th><th><span class="tag tag-cx">Codex</span></th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>① 正常收工</td>
+          <td>模型不再申请工具</td>
+          <td><code>completed</code> <code>:1357</code></td>
+          <td><code>break</code> <code>turn.rs:416</code> → <code>TurnComplete</code> <code>tasks/mod.rs:772</code></td>
+        </tr>
+        <tr>
+          <td>② 护栏强停</td>
+          <td>预算 / 轮次 / 上下文 / hook 触顶</td>
+          <td><code>max_turns</code> <code>:1711</code> · <code>blocking_limit</code> <code>:646</code> · <code>stop_hook_prevented</code> <code>:1279</code> · <code>prompt_too_long</code> <code>:1182</code></td>
+          <td><code>SessionBudgetExceeded</code> · stop hook <code>should_stop</code> <code>turn.rs:387</code></td>
+        </tr>
+        <tr>
+          <td>③ 人夺回控制</td>
+          <td>中断，或审批被硬拒且要求停手</td>
+          <td><code>aborted_streaming</code> <code>:1051</code> · <code>aborted_tools</code> <code>:1515</code> · <code>hook_stopped</code> <code>:1520</code></td>
+          <td><code>TurnAborted{Interrupted}</code> <code>tasks/mod.rs:757</code>（<code>Op::Interrupt</code> / 审批时选 <code>Abort</code>）</td>
+        </tr>
+        <tr>
+          <td>④ 系统故障</td>
+          <td>模型 / 图像 / 流出错</td>
+          <td><code>image_error</code> <code>:977</code> · <code>model_error</code> <code>:996</code></td>
+          <td><code>CodexErr::Stream</code> <code>turn.rs:2031</code>（流在 <code>response.completed</code> 之前就断了）</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="note">
+    <strong>一个如实记录的还原缺口。</strong> 我们分析的 ClaudeCode 源码是从发布产物<em>反编译还原</em>出来的（原始 TS 并未公开）。<code>src/query.ts:104</code> 从 <code>./query/transitions.js</code> 导入了 <code>Terminal</code> 和 <code>Continue</code> 两个类型（本该是描述「终止」与「续跑」的联合类型），但还原出来的 <code>src/query/transitions.ts</code> <strong>只剩 3 行</strong>、只有一个空壳函数 <code>transitionQueryState()</code>，那两个类型定义在还原中丢了。所以上面那张 12 行的表，是靠<strong>扫遍字面量反推</strong>出来的，而不是照抄一个类型定义。Codex 那边不用反推——它的中止原因明明白白列在一个 Rust 枚举里（<code>protocol/src/protocol.rs:4133-4140</code>，本页后面会贴）。<strong>这个对比说明的是一件很具体的事：</strong>想搞清楚「这个循环到底会因为哪些原因停」，在 Codex 里翻一眼那个枚举定义就够了；在 ClaudeCode 里，你只能把整个文件里的 <code>return { reason: ... }</code> 一条条扫出来、自己拼一份清单出来。<em>同一个问题，一边是查定义，一边是做考古——而这份「考古」的活儿，本来是不必干的，是反编译把类型定义弄丢了才逼出来的。</em>
+  </div>
+
+  <h2>三、出口②：护栏——不靠数数，靠压缩 + 一堆硬闸</h2>
+
+  <p>回到实习生的第一个担心：他会不会一直给自己加活、原地空转、把 API 调用费烧光？既然不能靠「跑够 N 轮就踢出去」，那靠什么防无限循环？</p>
+
+  <p>两个项目的答案出奇一致：<strong>用「上下文压缩」把消耗压下去，而不是设迭代上限。</strong> 所谓<strong>压缩（compaction）</strong>，就是当对话滚得太长、快撑爆 context window 时，把老对话摘要成一小段、腾出空间接着跑（这是 <a href="../concepts/02-agent-loop.html">02 · 主循环</a> 和 <a href="../concepts/05-context-state.html">05 · 上下文与状态</a> 的主题）。Codex 的源码里有一行注释，直接把这套哲学讲穿了：</p>
+
+  <pre><code>// core/src/session/turn.rs:346  —— 设计者亲口说"我们不靠迭代计数防死循环"
+// as long as compaction works well in getting us way below the token
+// limit, we shouldn't worry about being in an infinite loop.
+// （只要压缩管用、能把 token 压到远低于上限，我们就不用担心陷入无限循环。）</code></pre>
+
+  <p>说白了，这是在<strong>赌一件事</strong>：只要每次撑爆前都能把上下文压瘦，模型就不会有机会永远转下去。在「压缩兜底」之上，两边各自又叠了几套彼此独立的<strong>硬闸</strong>——它们的存在感很低（大多数会话根本碰不到），但把确切常量记下来很有价值，因为它们暴露了作者的取舍。</p>
+
+  <h3><span class="tag tag-cc">ClaudeCode</span> 叠了四套，且互不相干</h3>
+
+  <p><strong>(1) <code>maxTurns</code>（轮次上限）——唯一一个「数够就停」的机制，但它没有默认值。</strong></p>
+
+  <p>命令行选项 <code>--max-turns &lt;turns&gt;</code>，帮助文本里写明 <strong>"only works with --print"</strong>（<code>src/main.tsx:982</code> 附近的 commander 定义；commander 是 JS 里最常用的那个命令行参数解析库）。<code>--print</code>（简写 <code>-p</code>）是<strong>非交互的批处理模式</strong>：跑完直接把结果打到 stdout，中间没人盯着。也就是说，<strong>日常那个交互式界面，压根不设轮次上限</strong>。判定在循环尾部：</p>
+
+  <pre><code>// src/query.ts:1704-1712
+if (maxTurns &amp;&amp; nextTurnCount &gt; maxTurns) {
+  yield createAttachmentMessage({
+    type: 'max_turns_reached',
+    maxTurns,
+    turnCount: nextTurnCount,
+  })
+  return { reason: 'max_turns', turnCount: nextTurnCount }
+}</code></pre>
+
+  <p>这里 <code>yield</code> 是那个 async generator 在<strong>吐出一条中间消息</strong>（告诉界面「到轮次上限了」），紧接着的 <code>return</code> 才真正带着 <code>reason</code> <strong>退出循环</strong>——前面讲过的两种「往外交东西」的方式，在这四行里都出现了。顺带认一个 TS 语法糖：对象字面量里孤零零的 <code>maxTurns</code>（而不是 <code>maxTurns: maxTurns</code>）叫<strong>属性简写</strong>——要塞进去的字段名和变量名同名时，只写一次就行。</p>
+
+  <p>另外两个细节：被 abort 时也会顺带补一条 <code>max_turns_reached</code> 附件（<code>:1506-1514</code>）；批处理层收到这个附件后，把 SDK 结果标成 <code>subtype: 'error_max_turns'</code> / <code>is_error: true</code>（<code>src/cli/print.ts:842-870</code>）。</p>
+
+  <p><strong>(2) <code>TOKEN_BUDGET</code>（token 预算 → 自动<em>续跑</em>）——注意，这个机制是让它<em>多干一会儿</em>。</strong></p>
+
+  <p>用户可以在 prompt 里直接写「<code>+500k</code>」或「use 2M tokens」，意思是「这活儿你可以多花点 token，别急着收」。解析器 <code>parseTokenBudget()</code> 认这些写法，倍率写死为 <code>k=1e3, m=1e6, b=1e9</code>（<code>src/utils/tokenBudget.ts:11-15</code>）。真正的续跑决策在另一个文件，两个关键常量：</p>
+
+  <pre><code>// src/query/tokenBudget.ts:3-4
+const COMPLETION_THRESHOLD = 0.9
+const DIMINISHING_THRESHOLD = 500</code></pre>
+
+  <p>决策逻辑（<code>checkTokenBudget()</code>，<code>src/query/tokenBudget.ts:45-93</code>）：</p>
+  <ul>
+    <li>是子 agent（<code>agentId</code> 存在）或预算 ≤ 0 → 直接 <code>stop</code>（<code>:51-53</code>）。<em>（子 agent 就是前面说的「被派出去干子活的分身」——它不该自作主张给自己加预算。）</em></li>
+    <li>还没进入「收益递减」且本轮已花 <code>turnTokens &lt; budget * 0.9</code> → <code>continue</code>：把 <code>continuationCount</code> 加一，返回一条<strong>推一把</strong>的文案（<code>:64-76</code>）。</li>
+    <li><strong>收益递减检测</strong>：连续续跑次数 <code>continuationCount &gt;= 3</code> <em>且</em> 最近两次每轮增量都不到 <code>500</code> token → 判定模型在空转，提前停（<code>:59-62</code>、<code>:78-90</code>）。</li>
+  </ul>
+
+  <p>那条「推一把」的文案本身就很有意思——它直接命令模型别偷懒总结：</p>
+
+  <pre><code>// src/utils/tokenBudget.ts:66-73
+export function getBudgetContinuationMessage(pct, turnTokens, budget): string {
+  const fmt = (n) =&gt; new Intl.NumberFormat('en-US').format(n)
+  return `Stopped at ${pct}% of token target (${fmt(turnTokens)} / ${fmt(budget)}). Keep working — do not summarize.`
+}</code></pre>
+
+  <p>（那个反引号包起来、里面嵌 <code>${...}</code> 的字符串是 JS 的<strong>模板字符串</strong>：<em>把变量的值直接拼进一句话里</em>，和 Python 的 f-string 是一回事。<code>(n) =&gt; ...</code> 是<strong>箭头函数</strong>——一个<em>没名字的小函数</em>，随手定义、随手当参数传给别人，Python 里的 <code>lambda</code> 就是它。）在主循环里，这段逻辑接在「正常收尾」之后、<code>return completed</code> 之前（<code>src/query.ts:1308-1355</code>）：如果决策是 <code>continue</code>，就把这条文案当成一条 <code>isMeta: true</code> 的用户消息塞进新 <code>State</code>（<code>isMeta</code> = 「这条消息其实不是真人说的，是 harness 自己伪造塞进去的」），打上 <code>transition: { reason: 'token_budget_continuation' }</code> 标记，<code>continue</code> 转下一轮（<code>:1316-1340</code>）。<strong>一条「假装是用户说的」的消息，就这样把一个本该结束的循环续上了。</strong></p>
+
+  <p><strong>(3) API <code>task_budget</code>（beta <code>task-budgets-2026-03-13</code>）——服务端倒计时。</strong></p>
+
+  <p>和上面那个完全不同：这是把一个总预算通过 <code>output_config.task_budget</code> 直接传给 API，由<strong>服务端</strong>在整段任务里倒计时（<code>QueryParams.taskBudget: { total }</code>，<code>src/query.ts:193-197</code>），每轮调 API 时随 <code>options.taskBudget</code> 下发（<code>:699-706</code>）。客户端唯一要做的事是在<strong>压缩发生的那个边界</strong>上帮服务端补算一下：未压缩时服务端能看到全量历史、自己会算；一旦压缩，服务端只看得到摘要，会<em>少算</em>掉被摘走的那段。所以客户端用一个循环内的 <code>taskBudgetRemaining</code> 累减，告诉服务端「压缩之前那段窗口的最终账是多少」（<code>:291</code>、<code>:508-515</code>、<code>:1138-1146</code>，设计意图详见 <code>:282-291</code> 的注释）。</p>
+
+  <p><strong>(4) <code>maxBudgetUsd</code>（美元预算）——不在主循环里。</strong></p>
+
+  <p>命令行 <code>--max-budget-usd</code>。它的判定<em>不在</em> <code>query()</code> 主循环，而在外层 <code>QueryEngine</code> 消费消息的那个循环里，每收到一条消息就查一次账：</p>
+
+  <pre><code>// src/QueryEngine.ts:972-1002
+if (maxBudgetUsd !== undefined &amp;&amp; getTotalCost() &gt;= maxBudgetUsd) {
+  ...
+  yield {
+    type: 'result',
+    subtype: 'error_max_budget_usd',
+    is_error: true,
+    ...
+    errors: [`Reached maximum budget ($${maxBudgetUsd})`],
+  }
+  return
+}</code></pre>
+
+  <p>注意这个 <code>return</code> 直接把<strong>整个外层 generator</strong> 干掉了——它不是给主循环发信号让它优雅退出，而是<strong>在外面把插头拔了</strong>。用前面那个比喻：驾驶座上的人看了眼油表，直接熄火下车，压根没跟发动机商量。</p>
+
+  <h3><span class="tag tag-cx">Codex</span> 只有两套，界限干净</h3>
+
+  <p><strong>(1) 上下文窗口 → 自动压缩（软限制，<em>不终止</em>）。</strong></p>
+
+  <p>判定在 <code>core/src/session/context_window.rs:24 context_window_token_status()</code>，产出一个结构体，关键字段是 <code>token_limit_reached</code>：</p>
+
+  <pre><code>// core/src/session/context_window.rs:65-71
+let full_context_window_limit_reached =
+    full_context_window_limit.is_some_and(|limit| active_context_tokens &gt;= limit);
+let token_limit_reached = auto_compact_scope_limit
+    .is_some_and(|limit| auto_compact_scope_tokens &gt;= limit)
+    || full_context_window_limit_reached;</code></pre>
+
+  <p>这里 <code>.is_some_and(|limit| ...)</code> 是 <code>Option</code> 上的一个方法，读作「<strong>如果里面有值，就拿这个值去跑一遍后面这个判断</strong>；没值就直接算 false」。<code>|limit| ...</code> 是 Rust 的<strong>闭包</strong>——就是刚说的那种「没名字的小函数」，<em>竖线 <code>|…|</code> 夹着的就是它的参数表</em>（Python 写作 <code>lambda limit: ...</code>，一个意思）。整段就是：「配置了自动压缩线且已超过」<strong>或</strong>「撞到了完整的上下文窗口上限」。</p>
+
+  <p>那这个 <code>auto_compact_token_limit</code> 到底是多少？每个模型可以在 <code>models-manager/models.json</code> 里单独配，但<strong>当前多数模型是 <code>null</code></strong>（<code>models.json:27</code>）——也就是没配。此时就退化为拿 <code>context_window</code> 本身当硬边界，比如 <code>372000</code>（<code>models.json:25</code>）。另外有两种统计口径（<code>AutoCompactTokenLimitScope</code>，<code>context_window.rs:30-56</code>）：<code>Total</code>（累计全部 token）或 <code>BodyAfterPrefix</code>（只算固定前缀之后的正文）。</p>
+
+  <p>触发点在 turn 循环里有三处：<strong>① turn 开始前</strong>（<code>turn.rs:157 run_pre_sampling_compact()</code> → <code>:809</code>：<code>if token_status.token_limit_reached { run_auto_compact(...) }</code>）；<strong>② turn 中途</strong>（<code>turn.rs:347-371</code>：<code>needs_follow_up</code> 为真且撞线时，就地压缩，然后 <code>continue</code> <em>继续同一个 turn</em>——<strong>压缩不是出口</strong>）；<strong>③ 模型主动要求</strong>（模型可以自己调一个 <code>new_context_window</code> 工具来请求重置上下文，<code>turn.rs:348</code>）。<code>run_auto_compact</code>（<code>turn.rs:955</code>）内部会按 feature 选不同实现：内联压缩 / OpenAI 后端的远程压缩 v1、v2（<code>:968</code>、<code>:977-988</code>）。</p>
+
+  <p><strong>(2) 会话级 token 硬预算 → <code>SessionBudgetExceeded</code>（<em>真终止</em>）。</strong></p>
+
+  <p>这是给云端任务和子 agent 用的硬上限：<strong>超了就报错终止，不压缩、不商量。</strong> 计量方式是<strong>加权</strong>的（输出 token 权重 <code>sampling_token_weight</code> + 未命中缓存的输入 token 权重 <code>prefill_token_weight</code>，<code>core/src/rollout_budget.rs:44-52</code>），累加到 <code>weighted_tokens_used &gt;= config.limit_tokens</code> 就翻牌：</p>
+
+  <pre><code>// core/src/session/rollout_budget.rs:26-36
+pub(crate) fn record_rollout_budget_usage(&amp;self, usage: &amp;TokenUsage) -&gt; CodexResult&lt;()&gt; {
+    if self.services.agent_control.rollout_budget().record_usage(usage) {
+        return Err(CodexErr::SessionBudgetExceeded);
+    }
+    Ok(())
+}</code></pre>
+
+  <p><strong>这段的 Rust 味道值得停一下——顺便把前面预告过的 <code>Result</code> 讲完整。</strong> 返回类型 <code>CodexResult&lt;()&gt;</code> 是 <code>Result</code> 的一个别名。前面说过：<code>Result&lt;T, E&gt;</code> <strong>要么装着 <code>Ok(值)</code>，要么装着 <code>Err(错误)</code>，拿到它得先检查是哪一种</strong>。<strong>Rust 没有异常</strong>，所有可能失败的函数都靠返回 <code>Result</code> 来报错——这两份源码里一遍遍出现的 <code>Ok(...)</code> / <code>Err(...)</code>，就是这个原因。这里的 <code>()</code> 是 Rust 的「空元组」，相当于 <code>void</code>——「成功了，但没有返回值」。所以整个函数在说：记一笔账；如果这笔账让预算爆了，就返回一个 <code>Err</code>；否则返回 <code>Ok(())</code>（「成了，没什么可给你的」）。</p>
+
+  <p>调用点在处理 <code>Completed</code> 事件的地方（<code>turn.rs:2290-2297</code>），拿到 <code>Err</code> 就 <code>break Err(err)</code>，这个错误顺着 Rust 的 <code>?</code> 运算符（<strong>作用是「出错就地把这个错误 return 给上层」——省掉每次都手写一遍 <code>if (出错了) return 这个错误;</code></strong>）一路冒泡出 turn 循环，最终变成一个 <code>EventMsg::Error</code> 发给用户，turn 结束（<code>turn.rs:446-456</code>）。对应的中止原因是 <code>TurnAbortReason::BudgetLimited</code>（<code>protocol/src/protocol.rs:4139</code>）。</p>
+
+  <p>还有一层很人性化的「快到预算了」软提醒：剩余 token 跌破阈值 <code>reminder_at_remaining_tokens</code> 时，会往对话里<strong>注入一条提醒</strong>让模型自己知道该收了（<code>rollout_budget.rs:54-78 pending_reminder()</code>，注入动作在 <code>session/rollout_budget.rs:8-23</code>，每轮开头调一次，<code>turn.rs:241</code>）。</p>
+
+  <h3>一个反复出现的教训：主循环可以没有硬顶，<strong>但恢复路径必须有</strong></h3>
+
+  <p>ClaudeCode 有两条「失败了还要再调一次模型」的<strong>恢复循环</strong>，它们都被上了死锁。这个对比特别能说明问题——主循环敢裸奔，恢复路径却一步不让：</p>
+
+  <ul>
+    <li><strong><code>prompt_too_long</code> 恢复链</strong>（<code>src/query.ts:1062-1183</code>）：上下文写满导致的 <code>413</code> 错误（还记得吗——HTTP 的「请求体太大」：这段对话已经超出模型能吃下的长度了）先被「扣留」（withheld）不立刻报，收尾时依次尝试上下文塌缩排空（把历史里能丢的部分丢掉）→ 反应式压缩（把历史摘要掉）；都救不回来才 yield 错误并 <code>return { reason: 'prompt_too_long' }</code>。<strong>源码特别强调这条链绝不能「掉进」stop hook</strong>（<code>:1168-1172</code>），否则会形成「报错 → hook 不让停 → 重试 → 又报错」的死循环。</li>
+    <li><strong><code>max_output_tokens</code> 恢复</strong>（<code>src/query.ts:1185-1256</code>）：模型单次输出被截断时，先把默认 8k 的输出上限升到 <code>ESCALATED_MAX_TOKENS</code>（64k，打上 <code>transition: 'max_output_tokens_escalate'</code> 标记）重试一次；仍不够就走多轮恢复，每次注入一条 <code>"Output token limit hit. Resume directly..."</code> 的 <code>isMeta</code> 消息让模型接着往下写（<code>:1224-1229</code>）——<strong>但最多 <code>MAX_OUTPUT_TOKENS_RECOVERY_LIMIT = 3</code> 次</strong>（常量定义在 <code>src/query.ts:164</code>），超了才把错误抛出去。</li>
+  </ul>
+
+  <p><strong>为什么恢复路径必须有硬顶，主循环反而不用？</strong> 因为主循环每一轮都有模型在「往前走」（它在读文件、在改代码，即使慢也是有进展的）；而恢复路径是在<em>原地打转</em>——同一个错误、同一份上下文、再试一次。<strong>原地打转的循环，是唯一会真正烧钱到失控的东西。</strong> 那几个等于 3 的常量，就是干这个用的。</p>
+
+  <p class="src">第三节一句话小结：防死循环靠的是「把上下文压瘦」，不是「数够 N 轮就踢」；那些硬闸（轮次、token、美元）都只是安全网——但<em>原地打转</em>的恢复路径必须有次数上限。</p>
+
+  <h2>四、Stop hook：用户可以「不让它停」</h2>
+
+  <p>上面那个 <code>needsFollowUp === false</code> 之后的「收尾分支」，其实还有最后一道关卡。</p>
+
+  <p>回忆前面对 hook 的定义：<strong>用户自己写、挂在 harness 上的脚本</strong>。<code>stop hook</code> 就是挂在「循环准备收工那一刻」的那种。它存在的意义很实在——比如你可以挂一个脚本：「每次 agent 说自己干完了，就跑一遍 <code>make test</code>；测试没过就<strong>不许它停</strong>，把报错甩回去让它接着修。」</p>
+
+  <p>ClaudeCode 在收尾时调 <code>handleStopHooks</code>（<code>src/query.ts:1267-1306</code>，实现在 <code>src/query/stopHooks.ts</code>），hook 有<strong>两种拦截方式</strong>，效果截然相反：</p>
+
+  <ul>
+    <li><strong><code>preventContinuation</code>（强制停）</strong>：hook 返回 <code>continue: false</code>（<code>src/utils/hooks.ts:518-523</code>）→ <code>handleStopHooks</code> 产出一个 <code>hook_stopped_continuation</code> 附件并返回 <code>preventContinuation: true</code>（<code>stopHooks.ts:269-280</code>、<code>:325-327</code>）→ 主循环 <code>return { reason: 'stop_hook_prevented' }</code>（<code>query.ts:1278-1280</code>）。<em>注意这个名字有点绕：「prevent continuation」是「阻止（会话）继续」，也就是<strong>让 agent 停下</strong>。</em></li>
+    <li><strong><code>blockingErrors</code>（不许停）</strong>：hook 以非零退出码/阻塞错误的形式给出反馈（<code>stopHooks.ts:257-267</code>、<code>:330-332</code>）→ 主循环把这些错误拼进对话历史，打上 <code>stopHookActive: true</code>，<code>continue</code> 让模型<strong>再想想</strong>（<code>query.ts:1282-1306</code>）。上面那个「测试没过就别停」，走的就是这条路。</li>
+  </ul>
+
+  <p>能把一个已经决定要停的循环<strong>硬拽回去</strong>，是个危险的能力——所以源码里有几道专门防死循环的护栏，都很值得抄作业：</p>
+
+  <ol>
+    <li><strong><code>stopHookActive</code> 标志会随 hook 的输入传给用户脚本</strong>（字段名 <code>stop_hook_active</code>，<code>hooks.ts:3674</code>、<code>:3683</code>），等于告诉脚本：「<em>你现在已经身处一次由 stop hook 触发的续跑里了</em>」，好让脚本自己识相、别无限阻塞下去。</li>
+    <li><strong>stop hook 阻塞后重试时，绝不能重置 <code>hasAttemptedReactiveCompact</code></strong>（<code>query.ts:1292-1297</code> 的注释写得斩钉截铁）。否则会形成「压缩 → 还是太长 → 报错 → stop hook 又不让停 → 再压缩」的无限循环，<strong>能烧掉几千次 API 调用</strong>。</li>
+    <li>此外，<strong>最后一条消息是 API 错误时会直接<em>跳过</em> stop hook</strong>（<code>query.ts:1258-1265</code>，也就是 12 个出口里的 #7），同样是为了防「error → hook → retry → error」的死循环。</li>
+  </ol>
+
+  <p>Codex 的对应物就是前面那段终止分支里的 <code>run_turn_stop_hooks(...)</code>：<code>should_block</code> → 注入 prompt、置 <code>stop_hook_active = true</code>、<code>continue</code>；<code>should_stop</code> → <code>break</code>。结构上和 ClaudeCode 是一对双胞胎。</p>
+
+  <h2>五、人的介入是一等公民</h2>
+
+  <p>这是本页最想立住的观点。回到实习生的第二个担心：他要动危险操作时，会先停下来问你吗？<strong>会。而且问的方式，和他平时「申请一个工具」用的是<em>同一套</em>流程。</strong> 这句话就是「一等公民」的全部技术含义。</p>
+
+  <p>先把「人的介入」分成两种形态，它们的差别只有一个：<strong>循环停没停。</strong></p>
+
+  <div class="vs">
+    <div class="cc">
+      <h4>形态 A：阻塞但不终止</h4>
+      <p><strong>审批（approval）</strong>、<strong>澄清提问（clarification）</strong>。模型想做危险操作、或主动想问你个问题——于是那个工具调用<em>挂起、卡住、等人回复</em>。人一回复，回复就被<strong>打包成一条普通的 <code>tool_result</code> 回填给模型</strong>，循环若无其事地继续。</p>
+      <p><strong>它发生在四出口图里那条 loopback 虚线上。这不是出口。</strong></p>
+    </div>
+    <div class="cx">
+      <h4>形态 B：夺回控制</h4>
+      <p><strong>中断（Ctrl-C）</strong>，或审批被<em>硬拒</em>。这才是出口 ③——循环真的停了，控制权交还给人，模型停手等下一条指令。</p>
+      <p>ClaudeCode 走 <code>aborted_streaming</code> / <code>aborted_tools</code>；Codex 发 <code>TurnAborted{Interrupted}</code>。</p>
+    </div>
+  </div>
+
+  <p>关键洞见全在形态 A：<strong>一个「会阻塞等人」的审批，和一个「会阻塞等磁盘」的文件读取，在 harness 眼里是<em>同一类东西</em></strong>——都是「发一个请求出去、卡住等一个响应回来、把响应变成 <code>tool_result</code>」。人只是一个恰好比较慢、另一端坐着活人的<strong>工具后端</strong>。它<em>不是</em>一个被 <code>try/catch</code> 从正常流程里捞出来的异常分支。</p>
+
+  <figure>
+    <svg viewBox="0 0 760 214" role="img" aria-label="人类介入的请求-响应管道">
+      <defs>
+        <marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <rect class="box" x="20" y="44" width="84" height="46" rx="6"/>
+      <text class="lbl" x="62" y="72" text-anchor="middle">循环</text>
+
+      <rect class="box-hi" x="140" y="44" width="110" height="46" rx="6"/>
+      <text class="lbl-hi" x="195" y="72" text-anchor="middle">ask · 阻塞挂起</text>
+
+      <rect class="box" x="286" y="44" width="150" height="46" rx="6"/>
+      <text class="lbl" x="361" y="66" text-anchor="middle">oneshot / 权限队列</text>
+      <text class="cap" x="361" y="83" text-anchor="middle">发出请求，卡住等回话</text>
+
+      <rect class="box-hi" x="472" y="44" width="84" height="46" rx="6"/>
+      <text class="lbl-hi" x="514" y="72" text-anchor="middle">人的决策</text>
+
+      <rect class="box" x="592" y="44" width="148" height="46" rx="6"/>
+      <text class="lbl mono" x="666" y="72" text-anchor="middle">tool_result</text>
+
+      <g class="arrow">
+        <path d="M104 67 L136 67" marker-end="url(#a3)"/>
+        <path d="M250 67 L282 67" marker-end="url(#a3)"/>
+        <path d="M436 67 L468 67" marker-end="url(#a3)"/>
+        <path d="M556 67 L588 67" marker-end="url(#a3)"/>
+        <path class="dashed" d="M666 90 L666 152 L62 152 L62 90" marker-end="url(#a3)"/>
+      </g>
+      <text class="cap" x="364" y="146" text-anchor="middle">回填：和「读了个文件」走同一条管道，模型继续</text>
+
+      <text class="cap" x="380" y="186" text-anchor="middle">人的答复不是异常，是数据。它和 cat 一个文件的输出，在类型上没有区别。</text>
+    </svg>
+    <figcaption>「审批」和「问人」底层是同一套请求-响应管道。人的答复 = 一条 <code>tool_result</code>，顺着虚线回填进循环。</figcaption>
+  </figure>
+
+  <h3>5.1 谁来裁决？ClaudeCode 的「五路竞速」 vs Codex 的「三级路由」</h3>
+
+  <p><span class="tag tag-cc">ClaudeCode</span> 每个工具在真正执行前，都要过一道 <code>checkPermissions(input, context)</code>，它返回一个<strong>三态决策</strong>：</p>
+
+  <ul>
+    <li><code>allow</code>：直接放行（可以顺手改一下参数 <code>updatedInput</code>）。</li>
+    <li><code>deny</code>：硬拒绝（规则表命中黑名单，或某个 hook / 分类器判定不行）。</li>
+    <li><code>ask</code>：拿不准，<strong>得问活人</strong> → 触发交互式弹窗。</li>
+  </ul>
+
+  <p>绝大多数工具的默认实现就是 <code>allow</code>（<code>Tool.ts:758</code>），只有需要谨慎的才会走到 <code>ask</code>。规则层由 <code>hasPermissionsToUseTool()</code>（<code>src/utils/permissions/permissions.ts</code>）按 allow/deny/ask 三张规则表算出 behavior。整个入口是 <code>useCanUseTool</code>（<code>src/hooks/useCanUseTool.tsx</code>），签名长这样：</p>
+
+  <pre><code>// src/hooks/useCanUseTool.tsx:27
+export type CanUseToolFn&lt;Input&gt; = (
+  tool, input, toolUseContext, assistantMessage, toolUseID,
+  forceDecision?: PermissionDecision&lt;Input&gt;
+) =&gt; Promise&lt;PermissionDecision&lt;Input&gt;&gt;</code></pre>
+
+  <p><strong>这个签名里有三个 TS 语法点，逐个点掉：</strong></p>
+  <ul>
+    <li><code>CanUseToolFn&lt;Input&gt;</code> 那对<strong>尖括号是 TypeScript 的泛型</strong>：<code>Input</code> 是一个<strong>「类型的空位」</strong>，代表「这个工具的参数长什么样」，用的时候才填进去——Bash 工具的 <code>Input</code> 里有 <code>command</code> 字段，Read 工具的 <code>Input</code> 里有 <code>file_path</code> 字段。整个权限检查函数对<em>任何</em>工具都通用，所以它不把参数类型写死，而是留成一个空位。</li>
+    <li><code>Promise&lt;T&gt;</code> 是一张「<strong>现在还没有、将来会有一个 T</strong>」的<strong>取货凭据</strong>：函数立刻把这张凭据返回，真正的值要等事情办完才填进去；想拿到值，就得等。这里返回的是 <code>Promise&lt;PermissionDecision&lt;Input&gt;&gt;</code>，意思就是「这个决策<em>要等</em>——可能是等规则表算完，也可能是<strong>等一个活人点按钮</strong>」。<em>「人的介入」这件事，在类型签名里就已经写明了。</em></li>
+    <li>参数名后面的 <code>?</code>（<code>forceDecision?</code>）表示这个参数<strong>可以不传</strong>，相当于一个带默认值的形参。</li>
+  </ul>
+
+  <p>它的流程（<code>:32-160</code>）：已 abort 就立刻取消 → <code>forceDecision</code> 优先 → 否则查规则层 → <code>allow</code> 就记账放行 → <code>deny</code> 就记日志拒绝 → <strong><code>ask</code> 就交给 <code>handleInteractivePermission(...)</code></strong>。</p>
+
+  <p>而 <code>handleInteractivePermission()</code>（<code>src/hooks/toolPermission/handlers/interactiveHandler.ts:57</code>）做了一件相当硬核的事。它<strong>不返回 Promise</strong>，而是往一个「权限确认队列」里 push 一个 <code>ToolUseConfirm</code> 对象，挂上一堆回调（<code>onAbort / onAllow / onReject / recheckPermission / ...</code>，<code>:92-232</code>），然后——<strong>把好几个「可能给出决策的来源」放在一起<em>赛跑</em>，谁先给出答案就用谁的</strong>。抢占用一个原子的 <code>claim()</code> 保证只有第一个胜出（<code>createResolveOnce</code>，<code>PermissionContext.ts:75-94</code>）。五个赛跑选手是：</p>
+
+  <ul>
+    <li><strong>本地 TUI 对话框</strong>（TUI = 终端里用字符画出来的那种交互界面）：你在终端里按键 allow / reject。最常见的那个。</li>
+    <li><strong>Bridge</strong>：远程审批（<code>interactiveHandler.ts:244-298</code>）——你人不在电脑前，用<strong>手机或网页</strong>点同意。</li>
+    <li><strong>Channel</strong>：把审批请求推到 <strong>Telegram / iMessage / Discord</strong>，你在聊天软件里回一句「yes abc123」，这条回复就会被解析成一次批准（<code>:300-408</code>）。</li>
+    <li><strong>PermissionRequest hook</strong>：用户自己配的脚本异步返回决策（<code>:410-431</code>，实现见 <code>PermissionContext.ts:216-263</code> 的 <code>runHooks</code>）。就是前面定义过的 hook，只不过这次挂的是「权限裁决」这个时机。</li>
+    <li><strong>Bash 分类器</strong>：后台跑一个<strong>专门做安全判断的 LLM</strong>，它判定命令安全就自动放行并打个 ✓（<code>:433-530</code>）。放行后还有个 1–3 秒的 ✓ 展示窗（终端聚焦时 3s、否则 1s，<code>:509</code>），另有个 <strong>200ms 的宽限期</strong>防手滑误取消（<code>:115-118</code>）。</li>
+  </ul>
+
+  <p><span class="tag tag-cx">Codex</span> 的结构完全不同，但味道一致。它先用一个策略枚举定「整体上多爱问」：</p>
+
+  <pre><code>// protocol/src/protocol.rs:914-938
+pub enum AskForApproval {
+    UnlessTrusted,            // 只有 is_safe_command() 认定的只读命令自动放行，其余全问用户
+    #[default] OnRequest,     // 默认：由模型自己决定何时请求审批
+    Granular(GranularApprovalConfig),  // 细粒度：每一类审批单独开关（允许 / 自动拒绝）
+    Never,                    // 从不问用户；命令失败直接回给模型，绝不升级
+}</code></pre>
+
+  <p><strong>Rust 的 <code>enum</code> 比常见的枚举强得多</strong>：它的每个取值<strong>还能自己带着数据</strong>——不只是一个整数标签，而是「<strong>一个标签 + 这一支专属的一坨字段</strong>」。看 <code>Granular</code> 那一支，它就<em>装着一个配置对象</em>。<code>#[default]</code> 标注说明默认是 <code>OnRequest</code>。</p>
+
+  <div class="note">
+    <strong>下一段代码要用到两个词，先钉死，不然会一路懵。</strong>
+    <ul>
+      <li><strong>沙箱（sandbox）</strong>：前面混过眼熟——一个<strong>被削了权的执行环境</strong>。Codex 把模型要跑的命令关进去，限制它能写哪些目录、能不能联网。<code>FileSystemSandboxKind::Restricted</code> 就是「文件系统被限制成<strong>只读</strong>」这一档。<strong>关键的因果关系是：沙箱越严，越不必问人</strong>（反正跑坏了也出不了笼子）；<strong>沙箱越宽，越得问人</strong>。下面那段 <code>match</code> 表达的就是这一条。（沙箱本身怎么实现的，是 <a href="../concepts/04-policy-sandbox.html">04 · 策略与沙箱</a> 的主题。）</li>
+      <li><strong>execpolicy</strong>：Codex 里的「<strong>命令执行策略</strong>」——一张规则表，规定<em>哪些命令（连同它的参数形态）可以直接跑、哪些必须先问人、哪些一律禁止</em>。你可以想成一份比「allow/deny 列表」更结构化的白名单。它能被<strong>持久化</strong>：你批准过一次「<code>cargo test</code> 可以随便跑」，可以把这条固化成一条永久规则写进 execpolicy，以后就再也不问了。下面代码里那个 <code>proposed_execpolicy_amendment</code>（「提议给 execpolicy 打的一个补丁」）就是这么回事。</li>
+    </ul>
+  </div>
+
+  <p>然后对每个具体工具调用，判「这一条要不要问」，也是三态：</p>
+
+  <pre><code>// core/src/tools/sandboxing.rs:157-176
+pub(crate) enum ExecApprovalRequirement {
+    Skip { bypass_sandbox: bool, proposed_execpolicy_amendment: Option&lt;ExecPolicyAmendment&gt; },
+    NeedsApproval { reason: Option&lt;String&gt;, proposed_execpolicy_amendment: Option&lt;ExecPolicyAmendment&gt; },
+    Forbidden { reason: String },
+}
+
+// 默认判定 core/src/tools/sandboxing.rs:199-235
+let needs_approval = match policy {
+    AskForApproval::Never =&gt; false,
+    AskForApproval::OnRequest | AskForApproval::Granular(_) =&gt;
+        matches!(file_system_sandbox_policy.kind, FileSystemSandboxKind::Restricted),
+    AskForApproval::UnlessTrusted =&gt; true,
+};</code></pre>
+
+  <p>上半段那个枚举读作：这次工具调用要么 <code>Skip</code>（不用问，直接跑）、要么 <code>NeedsApproval</code>（得问人）、要么 <code>Forbidden</code>（连问都不用问，直接禁）。三个变体各自还挂着数据（这正是上面说的「Rust enum 是带数据的 variant」）。</p>
+
+  <p>下半段：<strong><code>match</code> 是 Rust 的模式匹配</strong>，可以理解成「加强版 <code>switch</code>」——它不只能按标签分支，还能把枚举<em>随身带的那些字段直接拆出来</em>用；而且编译器强制你<strong>穷尽所有分支</strong>：漏掉任何一个变体，这段代码根本编译不过去（普通的 <code>switch</code> 是不会替你把这个关的）。<code>=&gt;</code> 是分支箭头，<code>|</code> 是「或」（两个变体走同一分支），<code>Granular(_)</code> 里的下划线是「我不关心它装了什么」。<code>matches!(...)</code> 是个<strong>宏</strong>（名字末尾带 <code>!</code> 是 Rust 标识「这是宏、不是普通函数」的惯例），意思是「判断左边这个值是不是右边那个模式」，返回一个 bool。</p>
+
+  <div class="note">
+    <strong>「宏」这个词很容易引起误会，先说清 Rust 的宏到底是什么。</strong>
+    <ul>
+      <li>它<strong>不是</strong>「编译前把这几个字符换成那几个字符」的纯文本替换。文本替换那套东西是出了名地容易翻车——参数不多包一层括号，运算优先级就错乱；里面用的变量名还会跟外面撞车。（<code>#define</code> 就是这一类。）</li>
+      <li>Rust 的宏是<strong>编译器认识的东西</strong>：它吃进去的不是一串字符，而是<em>已经解析好的语法片段</em>；吐出来的也不是一段文本，而是<em>合法的代码结构</em>，展开之后照样要老老实实过一遍类型检查。所以它<strong>不会</strong>发生那种「替换错位」的事故。</li>
+    </ul>
+    <p>所以 <code>matches!(x, Pat)</code> 的真实含义是「<strong>让编译器就地生成一段真正的模式匹配代码</strong>」。<em>那它为什么非得是宏、不能写成一个普通函数？</em> 因为它的第二个参数是一个<strong>模式</strong>（<code>FileSystemSandboxKind::Restricted</code> 这种东西）——模式不是一个值，没法当参数传给函数。只有宏才接得住它。往后本页再见到末尾带 <code>!</code> 的名字（比如后面的 <code>format!</code>），都按这个理解读。</p>
+  </div>
+
+  <p>所以默认逻辑读下来是：<code>Never</code> → 永不问；<code>OnRequest</code> / <code>Granular</code> → <strong>只有当文件系统被限制成只读（<code>Restricted</code>）时才问</strong>——反过来说，<em>如果沙箱本身就是可写的，那默认 <code>Skip</code>（不问）</em>，因为写坏了也只是写坏沙箱里的东西；<code>UnlessTrusted</code> → 一律问。另外 <code>Granular</code> 若关掉了 <code>sandbox_approval</code> 开关，直接返回 <code>Forbidden</code>（自动拒绝，<code>:221-223</code>）。</p>
+
+  <p>会走审批的动作有三类（<code>ApprovalAction</code>，<code>approvals.rs:29-56</code>）：<code>Shell</code>（shell 命令）、<code>ExecCommand</code>（被 execve 拦截的子命令）、<code>ApplyPatch</code>（改文件）。<strong>模型还可以主动请求「升级权限」</strong>——shell 工具的参数里有 <code>sandbox_permissions: "require_escalated"</code> 加一段 <code>justification</code>（理由，<code>shell_spec.rs:302-320</code>）。提示词里明明白白教模型怎么做：「To request approval... Provide the <code>sandbox_permissions</code> parameter with <code>require_escalated</code>, include a short question in <code>justification</code>...」（<code>prompts/templates/permissions/approval_policy/on_request.md:24-42</code>）；而在 <code>Never</code> 策略下则改口告诉模型「<strong>Do not provide the <code>sandbox_permissions</code> for any reason, commands will be rejected</strong>」（<code>.../never.md:1</code>）。<em>连「模型该不该开口求人」这件事，都是靠提示词灌进去的。</em></p>
+
+  <p>最后是「<strong>谁来裁决</strong>」。Codex 给了三级路由，函数名在源码里就拼错了（<code>resolve_tool_apporval</code>，<code>approvals.rs:180-263</code>，多一个 p 少一个 v）：</p>
+
+  <figure>
+    <svg viewBox="0 0 760 272" role="img" aria-label="审批裁决来源：ClaudeCode 五路竞速 vs Codex 三级路由">
+      <defs>
+        <marker id="a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <text class="lbl-cc" x="20" y="18">ClaudeCode：五路竞速，谁先应答谁赢</text>
+      <rect class="box-cc" x="20" y="96" width="96" height="40" rx="6"/>
+      <text class="lbl-cc" x="68" y="121" text-anchor="middle">ask 决策</text>
+
+      <rect class="box" x="164" y="34" width="176" height="26" rx="4"/>
+      <text class="cap" x="252" y="51" text-anchor="middle">本地 TUI 对话框</text>
+      <rect class="box" x="164" y="70" width="176" height="26" rx="4"/>
+      <text class="cap" x="252" y="87" text-anchor="middle">Bridge（手机 / 网页）</text>
+      <rect class="box" x="164" y="106" width="176" height="26" rx="4"/>
+      <text class="cap" x="252" y="123" text-anchor="middle">Channel（Telegram 等）</text>
+      <rect class="box" x="164" y="142" width="176" height="26" rx="4"/>
+      <text class="cap" x="252" y="159" text-anchor="middle">PermissionRequest hook</text>
+      <rect class="box" x="164" y="178" width="176" height="26" rx="4"/>
+      <text class="cap" x="252" y="195" text-anchor="middle">Bash 安全分类器（LLM）</text>
+
+      <g class="arrow">
+        <path d="M116 110 C 140 110 140 47 160 47" marker-end="url(#a4)"/>
+        <path d="M116 112 C 140 112 140 83 160 83" marker-end="url(#a4)"/>
+        <path d="M116 116 L160 119" marker-end="url(#a4)"/>
+        <path d="M116 122 C 140 122 140 155 160 155" marker-end="url(#a4)"/>
+        <path d="M116 126 C 140 126 140 191 160 191" marker-end="url(#a4)"/>
+      </g>
+      <text class="cap" x="180" y="232" text-anchor="start">claim() 原子抢占：首个应答者胜出，其余作废</text>
+
+      <text class="lbl-cx" x="420" y="18">Codex：三级串联路由</text>
+      <rect class="box-cx" x="470" y="40" width="230" height="38" rx="6"/>
+      <text class="lbl-cx" x="585" y="64" text-anchor="middle">① Hook（用户脚本）</text>
+      <rect class="box-cx" x="470" y="110" width="230" height="38" rx="6"/>
+      <text class="lbl-cx" x="585" y="134" text-anchor="middle">② Guardian（LLM 审批官）</text>
+      <rect class="box-hi" x="470" y="180" width="230" height="38" rx="6"/>
+      <text class="lbl-hi" x="585" y="204" text-anchor="middle">③ User（真人弹窗）</text>
+
+      <g class="arrow">
+        <path d="M585 78 L585 106" marker-end="url(#a4)"/>
+        <path d="M585 148 L585 176" marker-end="url(#a4)"/>
+      </g>
+      <text class="cap" x="600" y="97" text-anchor="start">没接管 ↓</text>
+      <text class="cap" x="600" y="167" text-anchor="start">没接管 ↓</text>
+      <text class="cap" x="420" y="240" text-anchor="start">任一级给出裁决即短路，不再往下走</text>
+    </svg>
+    <figcaption>两种截然不同的裁决架构：ClaudeCode 把所有来源<strong>并联</strong>起来抢跑（因为它们是不同的「设备」——终端、手机、聊天软件）；Codex 把它们<strong>串联</strong>起来分级（因为它们是不同的「权威」——脚本 &lt; AI &lt; 人）。</figcaption>
+  </figure>
+
+  <p>三级的细节：<strong>① Hook</strong>（<code>approvals.rs:192-221</code>）先跑 <code>run_permission_request_hooks</code>，脚本可以直接 <code>Allow</code> / <code>Deny{message}</code>，短路整个流程。<strong>② Guardian</strong>（<code>:224-253</code>）是本页最有意思的东西——<strong>用另一个 LLM 当审批官</strong>：把危险动作打包成一个 <code>GuardianApprovalRequest</code>，交给一个 LLM reviewer 裁决（<code>review_approval_request</code>）；路由条件是策略为 <code>OnRequest|Granular</code> 且 <code>approvals_reviewer == AutoReview</code>（<code>guardian/review.rs:173-181</code>），它的裁决准则写在一份 markdown 里（<code>core/src/guardian/policy.md</code>）。<strong>③ User</strong>（<code>:254-258</code>）：都没接管，才 <code>tool.start_approval_async(req, ctx)</code> 向 UI 发请求并<strong>阻塞等真人点选</strong>。</p>
+
+  <p>另外，Codex 在审批这块还有两样 ClaudeCode 没有的重活：</p>
+  <ul>
+    <li><strong>沙箱失败后的「二次审批升级重试」</strong>。<code>ToolOrchestrator::run()</code>（<code>core/src/tools/orchestrator.rs:137</code>）是个三阶段流水线：<strong>阶段1 审批</strong>（<code>:152-217</code>，<code>Forbidden</code> 直接 <code>Err(ToolError::Rejected)</code>）→ <strong>阶段2 在沙箱里首次执行</strong>（<code>:219-284</code>）→ <strong>阶段3：如果命令在沙箱里被拒（<code>SandboxErr::Denied</code>）且这个工具允许升级（<code>escalate_on_failure()</code>），就构造一句 <code>"command failed; retry without sandbox?"</code>（<code>:517-521</code>）<em>再问你一次</em></strong>（<code>:389-413</code>，这次审批的 id 是 <code>"{call_id}:retry"</code>），你批了它就在<em>无沙箱</em>下重跑（<code>:458-490</code>）——<em>也就是把命令从笼子里放出来，直接在你的机器上跑，所以必须再问一次人。</em> 若策略不允许，就把一句简洁的沙箱拒绝直接返回给模型，不重试（<code>:333-360</code>）。</li>
+    <li><strong>审批缓存</strong>：用户选「本会话一直允许」（<code>ApprovedForSession</code>）后，同类命令免问。实现是一个 <code>HashMap&lt;String, ReviewDecision&gt;</code>（<code>ApprovalStore</code>，<code>sandboxing.rs:42-64</code>）+ <code>with_cached_approval()</code>（<code>:72-118</code>）：若所有 key 都已批过就直接返回、不再弹窗（<code>:89-97</code>）。<code>apply_patch</code> 一次可能改多个文件，所以 key 是一个 <code>Vec</code>。更狠的还有 <code>ApprovedExecpolicyAmendment</code>——把这次审批<strong>固化成一条持久化的 execpolicy 规则</strong>（就是刚才定义的那张「命令执行策略表」：这次点了「以后 <code>cargo test</code> 都别再问我了」，就往表里永久加一条，<code>handlers.rs:382-408</code>）。</li>
+  </ul>
+
+  <h3>5.2 请求-响应管道：人到底「阻塞」在什么东西上？</h3>
+
+  <p>说了半天「阻塞等人回话」，这个「等」在代码里是什么？Codex 的答案干净利落：<strong>一个 oneshot channel</strong>。</p>
+
+  <p><strong>什么是 oneshot channel？</strong> 一根<strong>一次性的、只用来传一个值</strong>的管道——可以想成一个「容量为 1、只收一次货」的队列。它有两端——发送端 <code>tx</code> 和接收端 <code>rx</code>。等待方拿着 <code>rx</code> 卡在 <code>.await</code> 上睡着；另一边有人拿着 <code>tx</code> 塞个值进去，睡着的那位就被唤醒了。<strong>整个「人类介入」就架在这一根管子上。</strong></p>
+
+  <pre><code>// core/src/session/mod.rs:2190-2200, 2226-2243（节选）—— request_command_approval()
+let (tx_approve, rx_approve) = oneshot::channel();
+// 把发送端 tx_approve 存进当前 turn 的 pending_approvals 表，key = 审批 id
+{ let mut ts = at.turn_state.lock().await;
+  ts.insert_pending_approval(effective_approval_id.clone(), tx_approve) };
+...
+let event = EventMsg::ExecApprovalRequest(ExecApprovalRequestEvent {
+    call_id, ..., available_decisions, parsed_cmd });
+self.send_event(turn_context, event).await;      // 把「请审批」这件事广播给 UI
+rx_approve.await.unwrap_or(ReviewDecision::Abort)   // ★ 阻塞等待；channel 被 drop 则默认 Abort</code></pre>
+
+  <p><strong>逐样点一下这段里的 Rust 特色：</strong></p>
+  <ul>
+    <li><code>let (tx, rx) = oneshot::channel();</code> —— 这个函数<strong>一次返回两样东西</strong>（管子的两头），左边用一对括号<strong>一次性接住、分别起好名字</strong>（Python 里的 <code>a, b = f()</code> 就是这个写法）。</li>
+    <li><code>at.turn_state.lock().await</code> —— 加一把锁，和平时加锁保护共享数据是一回事；差别在那个 <code>.await</code>：<strong>拿不到锁时它把当前任务挂起去干别的，而不是把线程卡在那儿空转</strong>。<code>let mut</code> 里的 <code>mut</code> 是「这个变量可以改」——<strong>Rust 里的变量默认是只读的，想改就必须显式写上 <code>mut</code></strong>（多数语言的默认恰好反过来：默认可改，要只读才额外声明）。</li>
+    <li><code>effective_approval_id.clone()</code> —— 这是<strong>最容易让人愣一下的一处</strong>：好端端的，为什么要复制一份？因为 Rust 的<strong>所有权模型</strong>规定：每个值默认<em>只有一个主人</em>，一旦把它当参数传进函数（这里是传给 <code>insert_pending_approval</code>），主人身份就<strong>转移</strong>过去了，原来那个名字随之作废、不能再用。可 <code>effective_approval_id</code> 后面还要用，于是 <code>.clone()</code> 复印一份交进去、原件自己留着。换句话说：<strong>Rust 里传参默认是「把东西交出去」，而不是「复印一份给对方」；想两边都留着，就得自己显式复印。</strong>往后读到 <code>.clone()</code>，翻译成「复制一份，免得原件被移走」就对了。</li>
+  </ul>
+
+  <p><strong>最后一行是整段最该记住的地方</strong>：<code>rx_approve.await.unwrap_or(ReviewDecision::Abort)</code>。<code>.unwrap_or(x)</code> 的意思是「<strong>有值就用那个值，没值就退回到括号里写的这个默认值</strong>」——一句话版的「取不到就用兜底值」。<strong>所以：如果等待期间这一轮被中断了（发送端 <code>tx</code> 被销毁 / drop 掉），<code>.await</code> 会拿到「没值」，兜底成 <code>Abort</code>。</strong> 这行代码在回答一个所有 harness 都躲不掉的问题——<strong>「如果那个人永远不回来，怎么办？」</strong> 绝不能让循环永久卡死在一个不会来的人身上。</p>
+
+  <p>用户点了按钮之后呢？回复走 <code>Op::ExecApproval</code>（<code>handlers.rs:782-789</code>）→ <code>exec_approval()</code>（<code>:376-415</code>）→ <code>sess.notify_approval(&amp;approval_id, decision)</code>（<code>mod.rs:2746-2765</code>），从那张表里<strong>取出 <code>tx_approve</code> 并 <code>send(decision)</code>，把睡着的工具唤醒</strong>。一个完整的问答闭环，全靠一根管子。（<code>request_patch_approval</code> 走同样的路，<code>mod.rs:2250</code>。）</p>
+
+  <h3>5.3 拒绝有两档：软拒绝续跑 vs 硬中止交权</h3>
+
+  <p>现在回到实习生：你拒绝了他「删库」的请求，接下来会怎样？<strong>这里两个项目又一次不约而同</strong>——拒绝不是简单地「报错停机」，而是<strong>分两档</strong>，语义精确对应：</p>
+
+  <ul>
+    <li><strong>软拒绝</strong>：把「被拒了」这件事当成一条普通的工具结果<strong>回填给模型</strong>，<strong>循环不停，模型换个思路继续</strong>。适合「这条不行，但你还能试别的」。</li>
+    <li><strong>硬中止</strong>：直接打断整轮，<strong>把控制权还给人</strong>（出口 ③），叫模型停下来等指示。适合「别自作主张了，等我」。</li>
+  </ul>
+
+  <p>Codex 把这两档<strong>直接写进了枚举</strong>。用户的裁决类型叫 <code>ReviewDecision</code>（<code>protocol/src/protocol.rs:4036-4068</code>），一共七个变体。<strong>七个听着吓人，其实只有前两类需要真正记住</strong>——下表按「它最终导致什么」分组，扫一眼就行：</p>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>变体</th><th>人做了什么</th><th>后果</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>Approved</code></td><td>批准这一次</td><td>工具照跑；循环继续</td></tr>
+        <tr><td><code>ApprovedForSession</code></td><td>批准，且「本次会话别再问我了」</td><td>照跑；写进审批缓存（<code>ApprovalStore</code>）</td></tr>
+        <tr><td><code>ApprovedExecpolicyAmendment</code></td><td>批准，且把这条规则<strong>永久</strong>写进 execpolicy</td><td>照跑；持久化一条命令执行策略</td></tr>
+        <tr><td><code>NetworkPolicyAmendment</code></td><td>同上，但改的是<strong>网络</strong>策略（比如「允许访问这个域名」）</td><td>照跑；持久化一条网络规则。<em>本页不再展开，知道它和上一条是同一类「顺手改策略」的批准就够了。</em></td></tr>
+        <tr><td><code>Denied</code></td><td><strong>拒绝这一次</strong></td><td><strong>软拒绝</strong>：把「被拒了」当成工具结果回填，模型换个思路继续</td></tr>
+        <tr><td><code>TimedOut</code></td><td>没人回答，超时了</td><td>同 <code>Denied</code>，走软拒绝（后面有代码）</td></tr>
+        <tr><td><code>Abort</code></td><td><strong>拒绝，并且叫它停手</strong></td><td><strong>硬中止</strong>：终止整个 turn，控制权还给人（出口 ③）</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>分流就一个 <code>match</code>，四行：</p>
+
+  <pre><code>// core/src/session/handlers.rs:409-414  —— 两档分流，就这四行
+match decision {
+    ReviewDecision::Abort =&gt; { sess.interrupt_task().await; }   // 硬中止：终止整个 turn
+    other =&gt; sess.notify_approval(&amp;approval_id, other).await,   // 其它一律回灌给工具
+}</code></pre>
+
+  <p>（<code>other</code> 是个「抓住剩下所有情况」的绑定，相当于 <code>switch</code> 的 <code>default:</code>，同时把那个值绑到名字 <code>other</code> 上。）</p>
+
+  <p>选 <code>Abort</code> → <code>interrupt_task()</code> → 整个 turn 以 <code>TurnAbortReason::Interrupted</code> 中止（出口 ③）。枚举注释把语义写得清清楚楚：「denied this command and <strong>the agent should not do anything until the user's next command</strong>.（拒绝这条命令，而且 agent 在用户下一条指令之前什么都不许做。）」（<code>protocol.rs:4065-4067</code>）</p>
+
+  <p>选 <code>Denied</code>（普通拒绝）→ 经 <code>normalize_user_rejection</code>（<code>approvals.rs:291-307</code>）变成 <code>rejection = Some("rejected by user")</code> → <code>into_tool_result()</code> 返回 <code>Err(ToolError::Rejected("rejected by user"))</code>（<code>:170-178</code>）。然后这个错误被<strong>翻译成一句模型看得懂的人话</strong>：</p>
+
+  <pre><code>// core/src/tools/events.rs:415-429
+let normalized = if msg == "rejected by user" {
+    match self {
+        Self::Shell { .. } | Self::UnifiedExec { .. } =&gt; "exec command rejected by user".to_string(),
+        Self::ApplyPatch { .. } =&gt; "patch rejected by user".to_string(),
+    }
+} else { msg };
+...
+let result = Err(FunctionCallError::RespondToModel(normalized));</code></pre>
+
+  <p>（<code>Self::Shell { .. }</code> 里的<strong>花括号加两个点 <code>{ .. }</code></strong> 意思是「<code>Shell</code> 这个变体里还带着一堆字段，但我这条分支<em>一个都不关心</em>，全忽略」。<code>|</code> 还是「或」。）</p>
+
+  <p>重点在最后那个 <code>FunctionCallError::RespondToModel</code>——名字已经说明一切：<strong>「把这个错误<em>作为一条消息回给模型</em>」</strong>。它会作为一条 <code>FunctionCallOutput</code> 写回对话历史，同时把 <code>output.needs_follow_up</code> 设成 <code>true</code>（<code>stream_events_utils.rs:392-413</code>）。<strong>于是 turn 不结束，模型看到「被用户拒绝」这条工具输出，可以换个思路继续。</strong> 这正是 <code>Denied</code> 的枚举注释所说：「agent should not execute it, but it <strong>should continue the session and try something else</strong>.」（<code>protocol.rs:4057-4060</code>）</p>
+
+  <p>（顺带一提：<code>TimedOut</code>——Guardian 或自动审批超时——也归入拒绝，<code>rejection = Some("approval request timed out")</code>，<code>approvals.rs:303</code>。「错误即输入」这套哲学是 <a href="../concepts/06-error-recovery.html">06 · 错误与恢复</a> 的主题，「被用户拒绝」只是它的一个特例。）</p>
+
+  <p><span class="tag tag-cc">ClaudeCode</span> 的两档，藏在同一个函数 <code>cancelAndAbort()</code> 里，判定条件更微妙：</p>
+
+  <pre><code>// src/hooks/toolPermission/PermissionContext.ts:154-173
+cancelAndAbort(feedback?, isAbort?, contentBlocks?): PermissionDecision {
+  const sub = !!toolUseContext.agentId          // 我是不是一个子 agent？
+  const baseMessage = feedback
+    ? `${sub ? SUBAGENT_REJECT_MESSAGE_WITH_REASON_PREFIX : REJECT_MESSAGE_WITH_REASON_PREFIX}${feedback}`
+    : sub ? SUBAGENT_REJECT_MESSAGE : REJECT_MESSAGE
+  const message = sub ? baseMessage : withMemoryCorrectionHint(baseMessage)
+  if (isAbort || (!feedback &amp;&amp; !contentBlocks?.length &amp;&amp; !sub)) {
+    ...
+    toolUseContext.abortController.abort()   // ← 主 agent + 无反馈的纯拒绝 → abort 整轮
+  }
+  return { behavior: 'ask', message, contentBlocks }
+}</code></pre>
+
+  <p><strong>拆那行关键判断：</strong> <code>?.</code> 叫<strong>可选链</strong>（optional chaining）——<code>contentBlocks?.length</code> 读作「先看 <code>contentBlocks</code> 是不是空的（<code>null</code>/<code>undefined</code>）；是空的话整个表达式当场算 <code>undefined</code>、<em>不再往下取</em> <code>.length</code>；不空才去读」。它等价于手写一句「先判空，非空了才敢往里取值」的防护，只是省掉了那个 <code>if</code>。<code>!!x</code> 是把任意值<strong>强转成 bool</strong> 的常用小把戏（连取两次反）。所以 <code>!feedback &amp;&amp; !contentBlocks?.length &amp;&amp; !sub</code> 读作「<strong>没有反馈、没有附加内容、也不是子 agent</strong>」——三者都为真，才认定这是「用户啥也没说的纯拒绝」而去 <code>abort()</code> 整轮。</p>
+
+  <p>换句话说：<strong>你点了拒绝但<em>写了理由</em> → 软拒绝</strong>（理由拼进 <code>tool_result</code>，模型带着你的意见继续）；<strong>你点了拒绝<em>啥也没说</em> → 硬中止</strong>（abort 整轮，模型停手等你）。这个设计相当体贴——沉默本身就是一种表态。</p>
+
+  <p>还有个耐人寻味的细节：上面返回的 <code>behavior</code> 是 <code>'ask'</code> 而<em>不是</em> <code>'deny'</code>，但携带的却是拒绝文案。为什么能这么干？因为下游<strong>只看「是不是 <code>allow</code>」</strong>——凡不是 allow 就一律当拒绝处理（<code>src/services/tools/toolExecution.ts:995</code>），最终变成一条 <code>is_error: true</code> 的 <code>tool_result</code> 喂回模型：</p>
+
+  <pre><code>// src/services/tools/toolExecution.ts:1030-1071
+const messageContent: ContentBlockParam[] = [
+  { type: 'tool_result', content: errorMessage, is_error: true, tool_use_id: toolUseID },
+]
+// 拒绝时用户附带的图片 / 内容块也会拼上去
+...
+resultingMessages.push({
+  message: createUserMessage({ content: messageContent, toolUseResult: `Error: ${errorMessage}`, ... }),
+})</code></pre>
+
+  <p>而那两段拒绝文案本身是<strong>精心维护的常量</strong>（不是随手一个 <code>e.message</code>），而且<strong>主 agent 和子 agent 分化</strong>——这体现了一个很深的判断：<em>谁背后有活人？</em></p>
+
+  <pre><code>// src/utils/messages.ts:212-219
+export const REJECT_MESSAGE =
+  "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed."
+
+export const SUBAGENT_REJECT_MESSAGE =
+  'Permission for this tool use was denied. ... Try a different approach or report the limitation to complete your task.'</code></pre>
+
+  <p><strong>差异非常有意思：</strong> 主 agent 被拒 → 「<strong>停下来等用户</strong>」；子 agent 被拒 → 「<strong>换个思路，或如实报告局限，把任务做完</strong>」。为什么？<strong>因为子 agent 背后<em>没有</em>实时的人在盯着</strong>——它是主 agent 派出去干活的分身，它「停下来等人」是等不到任何人的，只会白白挂死。这一条设计，是整页「人类介入」思想最精准的一次落地。（此外还有一段 <code>DENIAL_WORKAROUND_GUIDANCE</code>，<code>messages.ts:226-232</code>，用于自动模式：允许模型用合理的替代手段，但不许恶意绕过。）</p>
+
+  <p>最后，每一次非 allow 的决策都会被记进一个 <code>permissionDenials</code> 数组（<code>src/QueryEngine.ts:244-271</code>），最终随 SDK 的 <code>result</code> 消息以 <code>permission_denials</code> 字段上报出去（<code>QueryEngine.ts:1095</code>、<code>:1148</code> 等 6 处）——<strong>「人拒绝了什么」是一份要被审计的一等数据，不是被吞掉的日志。</strong></p>
+
+  <div class="note">
+    <strong>「没人可问的时候怎么办」是「人类介入」能不能落地的分水岭。</strong> 四个场景对照，把两个项目的取舍全暴露出来了：
+    <ul>
+      <li><span class="tag tag-cx">Codex</span> oneshot 被 drop → <code>unwrap_or(Abort)</code>，默认中止。</li>
+      <li><span class="tag tag-cx">Codex</span> 提问工具有个自动放行窗口 <code>autoResolutionMs</code>，被 clamp（夹紧）到 <code>[60_000, 240_000]</code> 毫秒即 <strong>60–240 秒</strong>（<code>request_user_input_spec.rs:9-10</code>）；<strong>省略这个字段 = 无限等待</strong>。</li>
+      <li><span class="tag tag-cc">ClaudeCode</span> 的澄清工具在 <code>--channels</code>（聊天平台）模式下干脆 <code>isEnabled() === false</code>（<code>AskUserQuestionTool.tsx:135-145</code>）——因为聊天平台上没人盯着终端界面，多选框会挂死，<strong>索性把这个工具从清单里摘掉</strong>。</li>
+      <li><strong>最狠的是 <span class="tag tag-cc">ClaudeCode</span> 的 headless（无界面）模式</strong>：如果没配 <code>--permission-prompt-tool</code>，print 模式的 <code>canUseTool</code> 直接返回规则层的原始结果（<code>src/cli/print.ts:4277-4292</code>），而下游「非 allow 即 deny」（<code>toolExecution.ts:995</code>）——于是<strong>任何 <code>ask</code> 都被一律降级为拒绝</strong>。<em>没人可问 = 视同拒绝。</em> 所谓「把控制权交给人」，在无人值守下落地成了「自动否决」。
+        <br><br>
+        <strong>那个 <code>--permission-prompt-tool &lt;mcpTool&gt;</code> 选项是干嘛的？</strong> 它让你指定一个 <strong>MCP 工具</strong>来替真人做审批。回忆前面钉过的词：<strong>MCP（Model Context Protocol）是「给 agent 装插件」的标准</strong>——你写一个外挂进程，把「审批」这个能力挂出来（它内部爱怎么裁决就怎么裁决：查个规则库、发个 Slack 消息、问个内部服务……）。配上之后，所有 <code>ask</code> 就<strong>转发给那个外挂工具</strong>去裁决（<code>print.ts:4149-4262</code>），而不是一律拒绝。而且这个转发还会<strong>和 abort 信号赛跑</strong>，防止外挂工具也没人应答时永久阻塞（<code>:4178-4235</code>）。<em>——注意这个结构：连「替人做审批的那个东西」，本身也是一个工具。</em>
+      </li>
+    </ul>
+  </div>
+
+  <p class="src">第五节一句话小结：审批就是「一次会阻塞等人的工具调用」，人的答复回来变成一条普通 <code>tool_result</code>；拒绝分软硬两档（带理由 → 换招继续，纯拒绝 → 停手交权）；而「没人可问」时必须有一个说得出口的默认结局。</p>
+
+  <h2>六、模型主动问人：三个「必须有人」的工具</h2>
+
+  <p>上一节讲的审批，是 harness <strong>逼</strong>模型停下来问（危险操作时强制弹窗）。还有一种：模型<strong>主动</strong>想问——「你想要方案 A 还是 B？」这就是<strong>澄清提问</strong>。两个项目都实现了，而且都做成了<strong>结构化的多选题 + 阻塞等待</strong>——不是让模型自由发挥问一句开放式问题，而是逼它给出<em>有限的、可点击的选项</em>。</p>
+
+  <h3>6.1 <span class="tag tag-cc">ClaudeCode</span> 的 <code>AskUserQuestionTool</code>：把权限系统「借」来问问题</h3>
+
+  <p>它是一个正儿八经的工具。输入 <strong>schema</strong>（schema = 一份描述「这个工具接受哪些参数、每个参数什么类型、有什么约束」的结构定义，约等于给函数写的参数签名 + 校验规则；见 <a href="../foundations/f2-how-llm-is-called.html">前置2</a>）规定得极细（<code>AskUserQuestionTool.tsx:14-67</code>）：</p>
+
+  <ul>
+    <li><code>questions</code> 数组：<strong>1–4 题</strong>。</li>
+    <li>每题一个 <code>header</code>（显示成一个小标签，<strong>≤ 12 字符</strong>，常量 <code>ASK_USER_QUESTION_TOOL_CHIP_WIDTH = 12</code>）。</li>
+    <li>每题 <strong>2–4 个 <code>options</code></strong>，每个选项的 <code>label</code> 限 1–5 个词，加一段 <code>description</code>，可选一个 <code>preview</code>。</li>
+    <li><code>multiSelect</code>（默认 false，即单选）。</li>
+    <li>有<strong>唯一性校验</strong>：题干不能重复、同一题的选项 label 不能重复（<code>UNIQUENESS_REFINE</code>，<code>:32-54</code>）。</li>
+  </ul>
+
+  <p>但真正妙的是它<strong>怎么实现「阻塞等人」</strong>——它<strong>什么都没实现，直接把上一节那整套审批弹窗设施白嫖了</strong>。办法就一行：让它的 <code>checkPermissions</code> <em>永远</em>返回 <code>ask</code>。</p>
+
+  <pre><code>// src/tools/AskUserQuestionTool/AskUserQuestionTool.tsx  (checkPermissions)
+async checkPermissions(input) {
+  return { behavior: 'ask' as const, message: 'Answer questions?', updatedInput: input };
+},</code></pre>
+
+  <p>于是「问用户」就<strong>免费复用</strong>了「审批弹窗 + 五路竞速 + 确认队列」这一整套基础设施：你在弹窗里选的答案被权限组件写进 <code>input.answers</code>（schema 里 <code>answers</code> 字段的注释就写着 "collected by the permission component"），然后工具的 <code>call()</code> 原样返回，打包成一条 <code>tool_result</code>（「<em>User has answered your questions: ... You can now continue with the user's answers in mind.</em>」）回给模型。拒绝回答时则渲染成 <code>User declined to answer questions</code>。</p>
+
+  <p>它的几个标志位也很说明问题：<code>isReadOnly() === true</code>（只读、不改任何东西）、<code>isConcurrencySafe() === true</code>（可并发）、<code>requiresUserInteraction() === true</code>（<strong>必须有人交互</strong>）、<code>shouldDefer: true</code>（延迟工具）。</p>
+
+  <p>什么时候<em>该</em>用它？靠提示词教（<code>src/tools/AskUserQuestionTool/prompt.ts:32-44</code>）：收集偏好、澄清歧义、在几个实现方案里做选择、给方向性选项。特别地——<strong>在 plan（计划）模式下</strong>可以用它澄清需求，但<strong>禁止</strong>用它问「计划好了吗 / 要不要继续」，那是下面 <code>ExitPlanMode</code> 的活；而且<strong>问题里不能提「the plan」</strong>，因为用户在你调 <code>ExitPlanMode</code> 之前<em>根本还看不到计划</em>（<code>prompt.ts:43</code>）。<em>这种「模型别问用户看不见的东西」的细节，只有真踩过坑才写得出来。</em></p>
+
+  <h3>6.2 <span class="tag tag-cc">ClaudeCode</span> 的 <code>ExitPlanModeV2Tool</code>：计划审批</h3>
+
+  <p><strong>plan（计划）模式</strong>是一个「先想清楚再动手」的档位：agent 先只读地调研、写出一份方案，<em>不许改任何东西</em>；等你点头，才切回正常模式开工。<strong>而「点头」这个动作，也是一个工具。</strong></p>
+
+  <ul>
+    <li>普通场景下（也就是「你在跟这个 agent 单独对话」），它的 <code>checkPermissions</code> 永远返回 <code>ask</code>（<code>message: 'Exit plan mode?'</code>，<code>ExitPlanModeV2Tool.ts:234-238</code>），<code>requiresUserInteraction() === true</code>（<code>:185-194</code>）——和上面那个提问工具一模一样的套路。</li>
+    <li><code>validateInput</code> 会在<strong>当前根本不在 plan 模式</strong>时直接拒绝（<code>:204-218</code>）——免得弹一个毫无意义的审批框骚扰你。</li>
+    <li>你批准之后，<code>call()</code> 负责把权限模式从 <code>plan</code> 切回 <code>prePlanMode</code>（也就是「进 plan 模式<em>之前</em>你原本待在哪一档」，默认是 <code>default</code>），并处理<strong>自动模式的熔断回退</strong>（<code>:357-403</code>）。<em>这两个词拆开就好懂了：<strong>「自动模式」</strong>指那些「少问人、自动放行」的权限档（比如自动接受编辑的 <code>acceptEdits</code>）；<strong>「熔断回退」</strong>就是「保险丝烧断、自动退回安全档」——一旦触发了保护条件，就<strong>不再继续自动放行，而是把权限降回更保守的那一档</strong>，重新开始问你。</em>喂回模型的 <code>tool_result</code> 说得明明白白：「<em>User has approved your plan. You can now start coding...</em>」，并把计划全文回显一遍（<code>:481-491</code>）。</li>
+  </ul>
+
+  <div class="note">
+    <strong>接下来这条要用到「团队」这套概念，先花三十秒铺垫一下。</strong>
+    <p>ClaudeCode 除了「一个 agent 单干」，还有一种<strong>多 agent 组队</strong>的玩法（这是 <a href="../concepts/08-orchestration.html">08 · 编排</a> 的主题，这里只取用得上的那一点点）：一个 <strong>team-lead</strong>（队长 / 主 agent）带着若干 <strong>teammate</strong>（队友 / 子 agent），队友各自干一摊活。它们之间不共享内存，靠往对方的<strong>「邮箱」（mailbox）</strong>里投递消息来通信——就是个消息队列。</p>
+    <p>关键在于：<strong>队友背后坐的不是人，是队长。</strong> 所以一个队友要「请求批准」时，它该问的不是你，而是<strong>它的队长</strong>。下面这条就是这件事在代码里的样子——同一个 <code>ExitPlanMode</code> 工具，<strong>在队友身上走的是完全另一条路</strong>。</p>
+  </div>
+
+  <ul>
+    <li><strong>teammate（队友）场景是另一条路</strong>：<code>isTeammate()</code> 为真时，<code>checkPermissions</code> 直接返回 <code>allow</code>（<em>不弹窗问人了——反正这个 agent 背后没有人</em>），然后 <code>call()</code> 把一个 <code>plan_approval_request</code> 消息<strong>写进 team-lead 的邮箱</strong>，等队长审批（<code>:264-312</code>）。回给模型的 tool_result 变成「已提交给 team lead，等待批准，<strong>不要继续</strong>」。<em>——注意，这是 <strong>agent 之间</strong>的交接，不是人类交接。<strong>同一套 ask/审批机制，接的可以是人，也可以是另一个 agent。</strong> 这恰好从反面印证了本页的中心论点：既然「人」只是审批管道另一端的一个后端，那把这一端换成「另一个 agent」，整套机制根本不用改。</em></li>
+  </ul>
+
+  <p>另外补一句：整个 <code>ask</code> 的行为会被<strong>权限模式</strong>（<code>PermissionMode.ts</code>）整体改写——<code>bypassPermissions</code>（即那个著名的 <code>--dangerously-skip-permissions</code>）全放行、<code>acceptEdits</code> 自动接受编辑、<code>plan</code> 模式限制一切写操作。</p>
+
+  <h3>6.3 <span class="tag tag-cx">Codex</span> 的 <code>request_user_input</code>：干脆做成一个普通工具</h3>
+
+  <p>Codex 没有「借用权限系统」这种巧劲，它<strong>直接把「向用户提问」做成了一个普通工具</strong>，模型自己决定何时调用。工具名就叫 <code>request_user_input</code>（<code>core/src/tools/handlers/request_user_input_spec.rs:8</code>），schema 在 <code>:12-92</code>：</p>
+
+  <ul>
+    <li><code>questions</code>：<strong>1–3 个</strong>，每个有 <code>id</code> / <code>header</code>（<strong>≤ 12 字符</strong>）/ <code>question</code>（一句话）/ <code>options</code>（<strong>2–3 个互斥选项</strong>，<strong>推荐项必须排第一并加 "(Recommended)" 后缀</strong>）。</li>
+    <li>每个问题<strong>必须有非空 options</strong>，否则直接报错（<code>:108-117</code>）。<code>is_other = true</code> 时，客户端会<strong>自动补一个自由文本的 "Other" 选项</strong>（<code>:119-121</code>）。</li>
+    <li>可选的 <code>autoResolutionMs</code>：<strong><code>MIN_AUTO_RESOLUTION_MS = 60_000</code>、<code>MAX_AUTO_RESOLUTION_MS = 240_000</code></strong>（<code>:9-10</code>），也就是 60–240 秒，超出会被 <code>clamp</code> 夹回区间（<code>:123-133</code>）。它的语义写在描述里（<code>:71-73</code>）：<strong>只在「这问题问了有用、但不问也能凭最佳判断继续」时才设</strong>；<em>必须要用户回答才能往下走的，就省略这个字段——省略 = 无限等待。</em></li>
+    <li><strong>只有 root thread 能用</strong>（<code>request_user_input.rs:59-63</code>）。<strong>root thread</strong>（根线程 / 主 agent）就是「你直接在对话的那个顶层 agent」；它派生出去干子活的那些叫<strong>子 agent</strong>——一个任务里可能长出一棵 agent 树，<strong>只有树根那个能问人</strong>，枝叶不行（子 agent 是怎么回事见 <a href="../concepts/08-orchestration.html">08 · 编排</a>）。<em>道理和前面「子 agent 被拒时该换招而不是等人」是同一个：子 agent 背后没有人。</em></li>
+    <li><strong>只在特定协作模式（如 plan 模式）下可用</strong>，否则返回 <code>request_user_input is unavailable in {mode} mode</code>（<code>:94-106</code>）。</li>
+  </ul>
+
+  <p>执行体就是「阻塞等一个人」，四行：</p>
+
+  <pre><code>// core/src/tools/handlers/request_user_input.rs:73-80
+let response = session.request_user_input(turn.as_ref(), call_id, args).await
+    .ok_or_else(|| FunctionCallError::RespondToModel(
+        format!("{REQUEST_USER_INPUT_TOOL_NAME} was cancelled before receiving a response")))?;</code></pre>
+
+  <p><strong>这段一口气用了四个 Rust 写法，逐个点掉：</strong> <code>.await</code>（还是那个「挂起、等这件慢事办完」——这次等的是一个活人）；返回的是 <code>Option</code>（可能有值、可能没有），<code>.ok_or_else(|| ...)</code> 意思是「<strong>如果没值（<code>None</code>），就用后面这个闭包造一个错误返回</strong>」，也就是把 <code>Option</code>（有/无）转成 <code>Result</code>（成功/失败）；<code>|| ...</code> 还是那种「没名字的小函数」，只不过<em>这个不带参数</em>，所以竖线中间是空的；<code>format!("...{VAR}...")</code> 是格式化宏，花括号里<strong>直接写变量名</strong>就能把值插进去——<em>和刚才 JS 的模板字符串、Python 的 f-string 是同一件事</em>；末尾的 <code>?</code> 又是那个「出错就地上抛」。<strong>合起来：等到用户答复就继续；等不到（被取消了），就把「was cancelled」这句话报给模型。</strong></p>
+
+  <p>因为它是个<strong>普通工具调用</strong>，所以 <code>needs_follow_up = true</code>——<strong>turn 压根不会结束</strong>，这个工具的执行体就一直卡在下面这个 oneshot 上等着：</p>
+
+  <pre><code>// core/src/session/mod.rs:2499-2534  request_user_input()
+let (tx_response, rx_response) = oneshot::channel();
+{ let mut ts = at.turn_state.lock().await;
+  ts.insert_pending_user_input(sub_id, tx_response) };
+let event = EventMsg::RequestUserInput(RequestUserInputEvent {
+    call_id, turn_id, questions, auto_resolution_ms });
+turn_context.turn_metadata_state.mark_user_input_requested_during_turn();
+self.send_event(turn_context, event).await;
+rx_response.await.ok()      // 阻塞等待；被 drop 则返回 None → 工具报 "was cancelled"</code></pre>
+
+  <p><strong>把这段和上一节的 <code>request_command_approval</code> 摆在一起看——它们是同构的。</strong> 同样是 <code>oneshot::channel()</code>、同样存进一张 pending 表、同样发一个事件给 UI、同样卡在 <code>.await</code> 上。<strong>唯一的区别只是存在了不同的 map 里</strong>（<code>pending_approvals</code> vs <code>pending_user_input</code>）。用户答复走 <code>Op::UserInputAnswer</code>（<code>handlers.rs:794-797</code>）→ <code>notify_user_input_response()</code>（<code>mod.rs:2540-2563</code>）取出 <code>tx</code> 唤醒；答复被<strong>序列化成 JSON</strong>（变成一段文本）当作工具输出回给模型（<code>request_user_input.rs:82-91</code>）。</p>
+
+  <p><strong>「审批」和「提问」的差别，只在<em>谁发起</em>：</strong> 审批是 harness 在危险操作前<strong>强制</strong>弹出的（你只能从预设的 <code>ReviewDecision</code> 里选）；<code>request_user_input</code> 是模型<strong>主动</strong>发起的开放式选择题（你从它给的选项里选，或走 Other 自由输入）。<strong>但底下用的是同一根管子。</strong> 这就是「一等公民」最实的证据——如果人是异常处理，这两件事根本不可能共用一套机制。</p>
+
+  <h2>七、另一条夺权的路：中断（Ctrl-C）</h2>
+
+  <p>回到实习生的第三个担心：你冲回工位喊「停！」，他停得下来吗？这是出口 ③ 里<strong>不经过审批</strong>的那条路——人不是在回答某个问题，而是<strong>无条件地</strong>打断当前这一轮。</p>
+
+  <p>两个项目都靠同一个套路：<strong>一个可被触发的「取消信号」对象，循环里所有会阻塞等待的地方都挂在它上面，一旦触发就地退出。</strong></p>
+
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode</span>：<code>abortController</code></h4>
+      <p><code>QueryEngine.interrupt()</code> 就是一句 <code>this.abortController.abort()</code>（<code>QueryEngine.ts:1158-1159</code>）。主循环在<strong>三处</strong>检查它：流式阶段之后（<code>query.ts:1015-1051</code> → <code>aborted_streaming</code>）、工具执行之后（<code>:1485-1516</code> → <code>aborted_tools</code>）、stop hook 执行中（<code>stopHooks.ts:283-294</code>）。</p>
+      <p>终端里那个 <code>user-cancel</code> + 空输入 + 空队列，才是「真正的空闲取消」信号（<code>screens/REPL.tsx:3042</code>）。<em>路径里的 <strong>REPL</strong> 就是你平时对话的那个交互式命令行界面——读一条输入、跑一跑、把结果打出来，再读下一条，循环往复（Read-Eval-Print-Loop）。</em></p>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex</span>：<code>CancellationToken</code></h4>
+      <p>是一棵<strong>取消令牌树</strong>（<code>run_turn</code> 的参数，<code>turn.rs:149</code>；每次采样用一个 <code>child_token()</code>，<code>:293</code>）——取消父节点，所有子节点跟着取消。流消费处写成 <code>.or_cancel(&amp;cancellation_token)</code>（<code>:2018-2026</code>），一取消就 <code>break Err(CodexErr::TurnAborted)</code>。</p>
+      <p><code>TurnAborted</code> 在多处被<strong>特判为「直接往上返回、不当普通错误处理」</strong>（<code>:158-160</code>、<code>:361-363</code>、<code>:420-422</code>）——被人叫停不是 bug。</p>
+    </div>
+  </div>
+
+  <p>Codex 的中断触发链：用户发 <code>Op::Interrupt</code>（<code>handlers.rs:726-729</code>）→ <code>interrupt_task()</code>：</p>
+
+  <pre><code>// core/src/session/mod.rs:3950-3957
+pub async fn interrupt_task(self: &amp;Arc&lt;Self&gt;) {
+    info!("interrupt received: abort current task, if any");
+    let had_active_turn = self.active_turn.lock().await.is_some();
+    self.abort_all_tasks(TurnAbortReason::Interrupted).await;
+    if !had_active_turn { self.cancel_mcp_startup().await; }
+}</code></pre>
+
+  <p>（<code>Arc&lt;Self&gt;</code> 是一个<strong>带引用计数的共享指针</strong>：多个异步任务可以同时持有同一个 Session，每多一个持有者计数加一，最后一个用完了才真正释放。计数的增减是原子的，所以多线程下也安全。<code>&amp;Arc&lt;Self&gt;</code> 就是对它的一个引用。）</p>
+
+  <p><code>abort_all_tasks</code>（<code>tasks/mod.rs:492</code>）取出活跃的 task 叫停它、发出中止生命周期事件、<strong>清空排队中的用户输入</strong>（<code>:515</code>）。</p>
+
+  <p>最后那行 <code>cancel_mcp_startup()</code> 值得解释一句：<strong>MCP</strong> 就是前面钉过的那个「<strong>给 agent 装插件</strong>」的标准——Codex 启动时要去<em>拉起一堆 MCP 外挂进程</em>、跟它们握手、把它们提供的工具收进工具清单。这个过程可能要花几秒。所以这行的意思是：<strong>如果你按 Ctrl-C 时压根没有任务在跑（<code>!had_active_turn</code>），说明你想取消的其实是「还在启动中的那些外挂」</strong>，那就把这个启动过程也一并掐掉。<em>一个很实在的细节：中断不只是停掉 agent，还要停掉它正在拉起的那些附属进程。</em></p>
+
+  <p><strong>这里有个容易被忽略、但对「保持对话结构完整」至关重要的细节。</strong> 中断发生时，有些 <code>tool_use</code> 可能<strong>已经发出去了、但还没拿到结果</strong>。如果就这么退出，对话历史里就会留下「有 <code>tool_use</code> 却没有配对的 <code>tool_result</code>」的残缺结构——<strong>下次把这段历史发给 API，会直接被打回一个 <code>400</code></strong>（还记得吗——HTTP 的「请求本身不合法」：协议硬性要求<em>每一个 <code>tool_use</code> 都必须跟着一个对应的 <code>tool_result</code></em>，少一个，服务端根本不收，见 <a href="../foundations/f2-how-llm-is-called.html">前置2</a>）。</p>
+
+  <p>所以两边都会为这些悬空的调用<strong>补齐一条合成的 <code>tool_result</code></strong>（ClaudeCode 的 <code>yieldMissingToolResultBlocks</code>，<code>query.ts:123-149</code>；或流式执行器的 <code>getRemainingResults()</code>）——<em>内容是假的，但结构必须是全的。</em> 然后按中断的<em>类型</em>决定要不要再插一条中断消息：如果 <code>signal.reason === 'interrupt'</code>（提交式中断，即用户是<em>带着新指令</em>打断的），就<strong>跳过</strong>中断消息（因为后面排队的用户消息已经把上下文说清楚了）；否则 yield 一条 <code>createUserInterruptionMessage</code>（<code>:1046-1050</code>、<code>:1501-1505</code>）。那条消息的内容是个常量：<code>INTERRUPT_MESSAGE = '[Request interrupted by user]'</code>（<code>messages.ts:207</code>）。</p>
+
+  <p>Codex 把所有中止原因收进一个枚举，翻一眼就看全了（对照一下 ClaudeCode 那 12 个散落在函数各处、只能靠扫字面量反推的 <code>reason</code>）：</p>
+
+  <pre><code>// protocol/src/protocol.rs:4133-4140
+pub enum TurnAbortReason {
+    Interrupted,     // 用户 Ctrl-C / Op::Interrupt / 审批时选 Abort
+    Replaced,        // 新任务替换了旧任务
+    ReviewEnded,     // review 模式结束
+    BudgetLimited,   // 会话 token 硬预算耗尽
+}</code></pre>
+
+  <p>四个变体里，<code>Interrupted</code>（本节的主角）和 <code>BudgetLimited</code>（第三节那个会话级硬预算）前面都讲透了。剩下两个顺手补齐，免得它们像天上掉下来的：</p>
+
+  <ul>
+    <li><strong><code>Replaced</code></strong>：旧任务还在跑，你又丢了个新任务进来，<strong>新的把旧的顶掉了</strong>——旧那一轮于是以「被替换」为由中止。</li>
+    <li><strong><code>ReviewEnded</code>：这里的「review 模式」是 Codex 的另一个档位</strong>，本页只在这一处路过它，所以就地说清：<strong>它是让 agent 专门去<em>审阅</em>一段代码改动的模式</strong>——像做一次 code review：只读、只挑毛病、指出风险，<em>不动手改</em>。这次审阅是当成一个独立的任务跑的，任务一结束（或被你中途叫停），它里头那个 turn 就以 <code>ReviewEnded</code> 收场。<strong>它和前面讲的 plan 模式不是一回事</strong>：plan 是「先写方案、你点头了再动手」，review 是「只看不改、专门挑刺」。<em>本页不展开它，只要知道这一支既不是「出错」、也不是「用户 Ctrl-C」，而是「那个模式自己走完了」就够了。</em></li>
+  </ul>
+
+  <p>一个 task 跑完，统一在 <code>on_task_finished()</code> 里二选一发事件：</p>
+
+  <pre><code>// core/src/tasks/mod.rs:568-575
+let (last_agent_message, abort_reason) = match task_result {
+    Ok(last_agent_message) =&gt; (last_agent_message, None),
+    Err(CodexErr::TurnAborted) =&gt; (None, Some(TurnAbortReason::Interrupted)),
+    Err(err) =&gt; { warn!(%err, "session task returned an unexpected error"); (None, None) }
+};</code></pre>
+
+  <p>这个 <code>match</code> 就是在拆一个 <code>Result</code>（还记得吗——「要么 <code>Ok(值)</code>、要么 <code>Err(错误)</code>」）：<code>Ok</code> → 正常收工，没有中止原因（<code>None</code>）；<code>Err(TurnAborted)</code> → 是被人叫停的，中止原因是 <code>Interrupted</code>；其它 <code>Err</code> → 打条警告日志。有 <code>abort_reason</code> → 发 <code>EventMsg::TurnAborted</code>（<code>tasks/mod.rs:757-763</code>）；没有 → 发 <code>EventMsg::TurnComplete</code>，带上模型最后说的那句话（<code>:772-780</code>）。<strong>「正常收工」和「被夺权」在对外信号上的分野，就在这个 <code>match</code> 里。</strong></p>
+
+  <h2>确切常量对照</h2>
+
+  <p>把散落各处的常量和取舍拢到一张表——这些数字是理解两个项目「性格」的最快方式。</p>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>项</th><th><span class="tag tag-cc">ClaudeCode</span></th><th><span class="tag tag-cx">Codex</span></th></tr>
+      </thead>
+      <tbody>
+        <tr><td>默认轮次上限</td><td><strong>无</strong>（<code>--max-turns</code> 仅 <code>-p</code> 生效且无默认；交互式是裸 <code>while(true)</code>）</td><td><strong>无</strong>（<code>loop{}</code>；grep 全仓找不到任何步数计数器）</td></tr>
+        <tr><td>token 续跑阈值</td><td><code>COMPLETION_THRESHOLD = 0.9</code></td><td>—（无对应机制）</td></tr>
+        <tr><td>收益递减探测</td><td><code>DIMINISHING_THRESHOLD = 500</code> token 且 <code>continuationCount ≥ 3</code></td><td>—</td></tr>
+        <tr><td>输出 token 恢复上限</td><td><code>MAX_OUTPUT_TOKENS_RECOVERY_LIMIT = 3</code>（8k → 64k <code>ESCALATED</code>）</td><td>—</td></tr>
+        <tr><td>上下文边界</td><td>触发 compact；关掉 compact 时报 <code>blocking_limit</code></td><td><code>context_window = 372000</code>（<code>auto_compact_token_limit</code> 多为 <code>null</code>，靠 window 兜底）</td></tr>
+        <tr><td>会话级硬预算</td><td><code>maxBudgetUsd</code>（美元，在 QueryEngine 层直接 <code>return</code>）</td><td><code>SessionBudgetExceeded</code>（加权 token：sampling + prefill）</td></tr>
+        <tr><td>提问结构</td><td><strong>1–4 题</strong>，每题 <strong>2–4 选项</strong>，header ≤ <strong>12</strong> 字符</td><td><strong>1–3 题</strong>，每题 <strong>2–3 选项</strong>，header ≤ <strong>12</strong> 字符，推荐项排首 +「(Recommended)」</td></tr>
+        <tr><td>提问 / 审批超时</td><td>无（弹窗常驻）；分类器 ✓ 展示 <strong>3s</strong>（聚焦）/ <strong>1s</strong>，<strong>200ms</strong> 宽限期防误触</td><td><code>autoResolutionMs</code> ∈ <strong>[60_000, 240_000]</strong> ms（clamp；<em>省略即无限等待</em>）</td></tr>
+        <tr><td>无人应答时</td><td>headless 无 <code>--permission-prompt-tool</code> → <code>ask</code> <strong>一律降级为拒绝</strong></td><td>oneshot channel 被 drop → <code>unwrap_or(Abort)</code></td></tr>
+        <tr><td>中止原因</td><td>散落的 12 个 <code>reason</code> 字面量（类型定义已在反编译中丢失）</td><td><code>TurnAbortReason</code>：<code>Interrupted / Replaced / ReviewEnded / BudgetLimited</code></td></tr>
+        <tr><td>官方停止信号</td><td><code>stop_reason</code>——注释明说不可靠，只用于 SDK 上报兜底</td><td><code>end_turn: Option&lt;bool&gt;</code>——三态；只有 <code>Some(false)</code> 被信任</td></tr>
+        <tr><td>审批裁决来源</td><td>本地 TUI / bridge / channel / hook / bash 分类器 —— <strong>并联竞速</strong></td><td>Hook → Guardian(LLM 审批官) → User —— <strong>串联三级</strong></td></tr>
+        <tr><td>拒绝语义</td><td>主 agent 无理由拒绝 → abort 整轮；带理由 → 回填续跑；子 agent → 永远「换个方法」</td><td><code>Abort</code> → 终止 turn；<code>Denied</code> / <code>TimedOut</code> → 回填续跑</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2>各自做得轻 / 没做的地方（负面发现）</h2>
+
+  <p>「没做什么」往往比「做了什么」更有信息量——它告诉你哪些是这两个成熟项目<em>刻意</em>不去碰的地方。</p>
+
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode</span></h4>
+      <ul>
+        <li><strong>headless 下没有真正的「人类介入」</strong>：无 <code>--permission-prompt-tool</code> 时任何 <code>ask</code> 自动否决——所谓 handoff（把控制权交给人）在无人值守下变成「自动拒绝」。</li>
+        <li><strong>审批基础设施被「借用」</strong>：澄清提问、计划审批本质上都<em>不是</em>「权限」，却都靠 <code>checkPermissions → ask</code> 复用同一套弹窗 / 竞速 / 队列。精巧，但略反直觉——<strong>整个「人类介入」表面上是一套 UI，底下全是权限系统。</strong></li>
+        <li>反编译还原丢了 <code>Terminal</code> / <code>Continue</code> 类型，退出理由只能靠扫字面量反推。</li>
+      </ul>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex</span></h4>
+      <ul>
+        <li><code>request_user_input</code> <strong>只对 root thread、且只在特定协作模式（如 plan 模式）下开放</strong>——<em>问人不是一个随时可用的通用能力</em>，子 agent 根本不能问人（<code>request_user_input.rs:59-63</code>）。</li>
+        <li><code>ToolError::Rejected</code> 目前<strong>混用</strong>了「用户拒绝」和「运行时 / setup 失败」两种语义，代码里留了 TODO 说要拆出专门的 user-declined 变体（<code>tools/events.rs:409-414</code>）。</li>
+        <li>防死循环<strong>完全押注在「压缩能把 token 压到限值以下」这一个假设上</strong>（<code>turn.rs:346</code> 的注释亲口承认），且多数模型 <code>auto_compact_token_limit: null</code> 靠 <code>context_window</code> 兜底——<strong>没有独立的迭代闸</strong>。</li>
+      </ul>
+    </div>
+  </div>
+
+  <p><strong>两边共有的「轻」：</strong> 都没有默认轮次上限，都不信任 provider 的官方停止信号，都没有「任务完成」的显式 token——收工完全靠隐式推断。<strong>这不是疏漏，是刻意选择：真正的刹车是「上下文压缩 + token/美元预算 + 人来中断」，而不是一个 <code>maxIterations</code> 计数器。</strong> 这套做法其实是在赌一件事：模型不会在一个压得下去的上下文里永远原地打转。</p>
+
+  <h2>如果我自己写 harness，从这一页学到什么</h2>
+
+  <ul>
+    <li><strong>别用迭代计数器当主终止信号。</strong> 用「模型这一轮还要不要工具」这个布尔量做去留判定；计数和预算只当安全网和硬闸，别当主逻辑。<em>两个独立实现都这么选，这是很强的信号。</em></li>
+    <li><strong>别信 provider 的官方停止信号。</strong> 把 <code>stop_reason</code> / <code>finish_reason</code> 当兜底。真相是「这一轮有没有 <code>tool_use</code>」。若 provider 给了 <code>end_turn: false</code> 这类「明确要续」的信号，也<em>只在它为 false 时听</em>——宁可多转一圈，不可少转一圈。</li>
+    <li><strong>把「问人」和「审批」做成工具 / 权限检查，走和普通工具一模一样的请求-响应管道。</strong> 人的答复 = 一条 <code>tool_result</code>，用同一套 oneshot channel 或权限队列传回来。人是一个「会让循环阻塞的特殊工具后端」，<em>不是</em>一个异常分支——这是「一等公民」最实的落地方式，也是本页的中心论点。（附赠好处：这条管道另一端换成「另一个 agent」也照样跑，teammate 的计划审批就是这么来的。）</li>
+    <li><strong>拒绝要分两档。</strong> 软拒绝（回一条 <code>tool_result</code>，模型换招继续）vs 硬中止（abort 整轮，交还控制权）。并且<strong>主 agent / 子 agent 语义必须分化</strong>：子 agent 背后没有实时的人，被拒时应该「换方法或报告局限」，而不是「停下等人」——它等不到任何人。</li>
+    <li><strong>「无人应答」必须有一个兜底结局。</strong> oneshot 被 drop 默认 <code>Abort</code>、超时 clamp 到区间、或「没配审批工具就当拒绝」——总之<strong>永远别让循环无限卡在一个不会来的人身上</strong>。headless 场景要<em>显式</em>决定「没人可问时怎么办」，而不是让它悄悄挂死。</li>
+    <li><strong>中断时要保住对话的结构完整性。</strong> 每一个已经发出去的 <code>tool_use</code>，都得补上一条配对的 <code>tool_result</code>（哪怕内容是合成的「已取消」），否则下次把这段历史发回 API 会直接吃一个 <code>400</code>。<em>被中断是常态，不是意外——它必须留下一份合法的历史。</em></li>
+    <li><strong>防死循环靠压缩 + hook 守卫，而非纯计数——但「恢复循环」本身必须有次数上限。</strong> 主循环的轮次可以没有硬顶（因为每轮都在往前走），但每一条「失败后还要再调一次模型」的恢复路径（stop hook 续跑、反应式压缩、输出截断续写）都在<em>原地打转</em>，必须有硬上限（那一堆等于 3 的常量就是干这个的），否则会形成「报错 → 注入 token → 重试 → 又报错」的烧钱死循环。</li>
+  </ul>
+
+  <div class="rel">
+    <h4>相关</h4>
+    <ul>
+    <li><a href="../concepts/02-agent-loop.html">02 · Agent Loop</a></li>
+    <li><a href="../concepts/04-policy-sandbox.html">04 · Policy & Sandbox</a></li>
+    <li><a href="../concepts/08-orchestration.html">08 · Orchestration</a></li>
+    <li><a href="../deep-dives/q5-loop-termination.html">Q5 · 循环如何判断结束</a></li>
+    </ul>
+  </div>
+
+  <div class="foot">
+    源码分析基于 <a href="https://github.com/Rito-w/ClaudeCode">Rito-w/ClaudeCode</a> 与 <a href="https://github.com/openai/codex">openai/codex</a>。行号基于各自当前 checkout。
+  </div>
+
+</div>
+</body>
+</html>

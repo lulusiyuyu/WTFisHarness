@@ -1,0 +1,624 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Error &amp; Recovery —— 错误与恢复 · WTFisHarness</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<div class="wrap">
+
+  <nav class="nav">
+    <a href="../index.html" class="home">WTFisHarness</a>
+    <a href="../index.html#foundations">前置知识</a>
+    <a href="../index.html#concepts">九大组件</a>
+    <a href="../index.html#deep">专项深挖</a>
+    <a href="../graph.html">关系图</a>
+    <span class="spacer"></span>
+    <a href="https://github.com/Rito-w/ClaudeCode">ClaudeCode</a>
+    <a href="https://github.com/openai/codex">Codex</a>
+  </nav>
+
+  <div class="crumb"><a href="../index.html#concepts">九大组件</a> / 06 · error-recovery</div>
+
+  <h1>Error &amp; Recovery —— 错误与恢复</h1>
+  <p class="lede">在一个 agent 里，失败不是意外，而是<strong>常态</strong>：命令会挂、网络会抽风、模型的回答会被截断、你会中途按 Ctrl-C。这一页要回答一个很朴素的问题——当这些事发生时，<strong>harness</strong> 到底做了什么，才让整个循环没有原地崩掉、也没有变成一台烧钱的死循环机器？（harness 是什么？下面第一条注释马上讲。）</p>
+
+  <div class="note"><strong>先认识几个贯穿全文的名字，免得后面它们冒出来时发愣。</strong><br><br>
+  · <strong>harness</strong>：就是本站标题 WTFisHarness 里那个词。大语言模型（<strong>LLM</strong>）本身只会「想」和「说」，真要它能跑命令、读写文件、还能在出错时不崩，靠的是外面包着的一层程序——这层程序就叫 harness（可以想成给「只有一颗大脑」的模型装上手脚和一整套安全护栏）。纯比喻建立心智，见 <a href="../foundations/f1-what-is-agent-harness.html">前置1 · 什么是 agent、什么是 harness</a>。<br><br>
+  · <strong>ClaudeCode</strong> 和 <strong>Codex</strong>：本站从头到尾在对照分析的<em>两个真实存在的开源 coding agent 项目</em>（就是那种能在你电脑上读写代码、跑命令的编程助手），本页所有源码发现都出自它们、行号也是它们真实源码里的行号。<span class="tag tag-cc">ClaudeCode</span> 用 TypeScript 写、<span class="tag tag-cx">Codex</span> 是 OpenAI 官方用 Rust 写的；两者架构长什么样见 <a href="../foundations/f4-two-architectures.html">前置4 · 两个项目的架构地图</a>。顶部导航栏最右边那两个链接就是它们的 GitHub 仓库。<br><br>
+  · <strong>CC / CX</strong>：为了省地方，全文（尤其是图和对照框）用 <span class="tag tag-cc">CC</span> 缩写 <strong>ClaudeCode</strong>、用 <span class="tag tag-cx">CX</span> 缩写 <strong>Codex</strong>（图里也用紫色代表 CC、绿色代表 CX）。所以后面看到「CC-1212」这类编号，读法就是「ClaudeCode 内部第 1212 号线上事故」。<br><br>
+  · <strong>流式（streaming）</strong>：这个词后面很早就会用到，先讲清楚。模型<em>不是</em>憋完整段话再一次性返回，而是算出一小片、就顺着一条一直开着的连接把这一小片推过来，再算再推——你在 ChatGPT 里看到的「逐字往外冒」就是它。所以 harness 拿到的不是一个完整答案，而是<strong>一串陆续到达的碎片</strong>，它得一边收一边处理。本页说的「流」「流式阶段」「断流」「流层」，指的都是这件事（这套协议的正式名字叫 SSE，第 ⑤ 节会展开；更多背景见 <a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 怎么被调用</a> 的 streaming 一节）。</div>
+
+  <div class="note"><strong>先说这一页在全站的位置</strong>，免得「运行时层」这种词后面凭空冒出来。本站把 harness 的九大组件按「一件事是<em>什么时候</em>被决定的」分成三层：<strong>契约层</strong>——跑起来<em>之前</em>就定死的东西（任务目标、工具清单、权限策略）；<strong>运行时层</strong>——跑的<em>过程中</em>才发生的事（主循环怎么转、上下文怎么管、<strong>出错了怎么救</strong>）；<strong>反馈层</strong>——跑<em>完之后</em>的回放与评测。本页讲的「错误与恢复」就落在<strong>运行时层</strong>：它管的正是「循环跑到一半、出岔子了怎么办」。<a href="../index.html#concepts">← 回首页看这三层的全景</a>。</div>
+
+  <h2>先讲清楚：这个组件到底在解决什么问题</h2>
+
+  <p>假设你让一个编程 agent 干一件小事：「把这个项目的测试跑通」。（<strong>agent</strong> = 一个「想一步、做一步、看结果、再想下一步」的循环，背后是一个大语言模型 <strong>LLM</strong> 在出主意；不熟悉这些词，先看 <a href="../foundations/f1-what-is-agent-harness.html">前置1 · 什么是 agent、什么是 harness</a> 和 <a href="../concepts/02-agent-loop.html">02 · agent-loop</a>。）</p>
+
+  <p>它会怎么干？大致是这样一个来回：模型说「我要运行 <code>npm test</code>」——注意，模型<em>并不能真的执行命令</em>，它只是<strong>输出一个意图</strong>（在 API 里这叫一次 <code>tool_use</code>，「我想调用某个工具、参数是这些」）；真正去执行命令的是 harness 这层外壳程序；执行完，harness 再把结果（一段 <code>tool_result</code>，「工具跑完了，输出是这些」）塞回给模型，让它接着想下一步。这个「模型只出意图、harness 才产生真实效果」的分工，是理解本页一切的地基（不熟悉 <code>tool_use</code> / <code>tool_result</code>？先看 <a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 怎么被调用</a>）。</p>
+
+  <p>现在，把「一切顺利」换成「现实」。这一轮来回里，随便哪一步都可能出岔子：</p>
+
+  <ul>
+    <li>测试<strong>真的挂了</strong>，<code>npm test</code> 吐出 200 行报错和一个非零退出码。</li>
+    <li>命令<strong>卡住了</strong>（比如它在等一个永远不来的输入），一直不返回。</li>
+    <li>harness 去调模型的那次网络请求<strong>超时</strong>，或者服务端返回「我现在太忙，稍后再试」。</li>
+    <li>模型这一轮话<strong>太长，被中途截断</strong>了——它有一个「一次最多能说多少字」的上限。</li>
+    <li>对话滚太久，模型的<strong>记忆窗口塞满了</strong>（这个窗口叫 <strong>context window</strong>，就是模型一次能「看到」的全部文字量的上限；<strong>token</strong> 是它的计量单位，可粗暴理解为「词的碎片」。见 <a href="../foundations/f2-how-llm-is-called.html">前置2</a>）。</li>
+    <li>你看它跑偏了，直接按 <strong>Ctrl-C</strong> 想让它停。</li>
+  </ul>
+
+  <p>如果按写普通程序的直觉来处理这些——工具一报错就 <code>throw</code> 异常、让它往上冒——会发生什么？循环会<strong>当场断在半路</strong>。更糟的是，就算你把异常吞掉、把那 200 行裸 <code>stderr</code> 原样甩回给模型，模型也未必读得懂「这是一个失败信号，我该改方案」，它可能只当是普通输出、继续往错误的方向走。再糟一点：模型可能开始<strong>原地打转</strong>——一遍遍调用同一个注定失败的命令，每一轮都往对话里塞更多字、再调一次模型、再失败……API 账单就这么被烧穿了。</p>
+
+  <p>所以「错误与恢复」这个组件，本质上在做三件事：</p>
+
+  <ol>
+    <li><strong>把失败翻译成模型读得懂的一段文字</strong>，让它自己纠正，而不是让循环崩掉。</li>
+    <li><strong>在值得重试的地方重试</strong>（网络抖动这种），在不值得的地方老实放弃。</li>
+    <li><strong>不让它无限打转</strong>——迟早得有个东西把「烧钱的死循环」拦下来。</li>
+  </ol>
+
+  <div class="key">
+    <span class="l">这一页要立的观点</span>
+    <strong>失败时喂回给模型的那段文字，是 harness 手写得最用力的 prompt 之一。</strong>（<strong>prompt</strong> = 喂给模型的输入文字。）这个观点在源码里<strong>被证实了一半、也被修正了一半</strong>。<br><br>
+    <strong>被证实的：</strong>两个项目不约而同地选择「把错误打包成模型的下一条输入、让它自我纠正」，而不是抛异常打断循环——连措辞都在精心打磨，当作 prompt 工程来做（ClaudeCode 的续写提示写着 <code>no apology, no recap</code>「别道歉、别复述」，Codex 给中断标记专门写了一段 <code>&lt;turn_aborted&gt;</code> 指导语）。<br><br>
+    <strong>被修正的：</strong>至于「防它原地打转」，两边其实都做得很<em>轻</em>。这句话里有几件事，一件一件说：<br><br>
+    <em>先认一个词。</em><strong>前进保证</strong>（progress guarantee）＝「保证这个循环总在往前走、不会永远原地转」。下面讲的都是围绕它。<br><br>
+    <em>ClaudeCode 怎么保证？</em>靠一堆<strong>硬上限计数器</strong>：某类恢复试满 N 次就不许再试。有意思的是这些 N 恰好都等于 <strong>3</strong>。它<em>没有</em>任何「检测模型是不是在重复自己」的机制。<br><br>
+    <em>Codex 怎么保证？</em>更极端——连「最多转多少轮」这种上限都没有。源码注释里直白地说：「只要压缩管用，就不担心死循环。」<br><br>
+    <em>那「压缩」又是什么？</em>先记一句话就够：<strong>对话滚太久、快把模型的「记忆窗口」塞满时，harness 把老历史总结成一段摘要、腾出地方。</strong>（第 ⑤ 节会把它讲透，这里不用深究。）<br><br>
+    <em>结论。</em>真正拦住空转的，全是超时、计数、<strong>熔断</strong>这类<strong>间接</strong>的闸门——没有任何一处在正面问「模型是不是在原地打转」。<br><br>
+    （<strong>熔断</strong>这个词本页反复出现，这里先定死：<em>同一件事连续失败到某个次数，就不再让它继续试，直接掐断</em>。名字借自电路里的保险丝——电流一大就烧断自己，保住后面的电器。）
+  </div>
+
+  <h2>核心心智：错误不是异常，是模型的下一条输入</h2>
+
+  <p>这是两个 harness 最一致的一条设计哲学，值得先钉死在脑子里：<strong>工具异常从不冒泡打断主循环。</strong>它被 <code>catch</code> 住 → 格式化成一段文字 → 追加进对话历史 → 成为模型「看到的下一件事」。模型据此自我纠正，循环继续。只有当错误在对话里<em>消化不掉</em>时，才升级到重试；再不行，才升级到「优雅退出」。</p>
+
+  <figure>
+    <svg viewBox="0 0 720 172" role="img" aria-label="错误变成模型输入的反馈环">
+      <defs>
+        <marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+      <g class="arrow">
+        <path d="M116 48 L150 48" marker-end="url(#a1)"/>
+        <path d="M254 48 L290 48" marker-end="url(#a1)"/>
+        <path d="M468 48 L502 48" marker-end="url(#a1)"/>
+        <path class="dashed" d="M577 68 L577 116 Q577 130 563 130 L82 130 Q68 130 68 116 L68 68" marker-end="url(#a1)"/>
+      </g>
+      <rect class="box-hi" x="20" y="28" width="96" height="40" rx="6"/>
+      <text class="lbl-hi" x="68" y="52" text-anchor="middle">失败发生</text>
+
+      <rect class="box" x="150" y="28" width="104" height="40" rx="6"/>
+      <text class="lbl mono" x="202" y="52" text-anchor="middle">catch 拦截</text>
+
+      <rect class="box-hi" x="290" y="28" width="178" height="40" rx="6"/>
+      <text class="lbl-hi" x="379" y="52" text-anchor="middle">变成一条模型可读消息</text>
+
+      <rect class="box" x="502" y="28" width="150" height="40" rx="6"/>
+      <text class="lbl" x="577" y="52" text-anchor="middle">喂回模型，自我纠正</text>
+
+      <text class="cap" x="322" y="152" text-anchor="middle">这条反馈边，就是 harness 最重要的 prompt 之一</text>
+    </svg>
+    <figcaption>错误不打断循环——它变成模型的下一条输入。ClaudeCode 用带 <code>is_error</code> 标志的 tool_result，Codex 用一个叫 <code>RespondToModel</code> 的错误变体。下面会逐个拆开看。</figcaption>
+  </figure>
+
+  <h2>四层错误处理：按「离模型多远」分层</h2>
+
+  <p>两个项目都把错误处理按<strong>「离模型循环有多远」</strong>分成几层：越靠近模型，越倾向「转成一条消息喂回去、接着跑」；越靠近操作系统进程的边界（信号、崩溃、退出），越倾向「记个日志、优雅地退出」。</p>
+
+  <p>ClaudeCode 的源码注释里反复出现一个词——<strong>death spiral（死亡螺旋）</strong>：作者极度警惕「错误 → 往对话里注入更多 token → 再触发错误 → 再注入」这种自己喂自己、越滚越大的正反馈（有条注释直接写着 <code>burning thousands of API calls</code>「烧掉了成千上万次 API 调用」）。Codex 的分层是同一套思路，只是换成用 Rust 的错误类型来表达。</p>
+
+  <figure>
+    <svg viewBox="0 0 720 250" role="img" aria-label="四层错误处理，从近模型到近进程">
+      <defs>
+        <marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+      <text class="cap" x="44" y="16" text-anchor="middle">近模型</text>
+      <path class="arrow" d="M44 26 L44 222" marker-end="url(#a2)"/>
+      <text class="cap" x="44" y="238" text-anchor="middle">近进程</text>
+
+      <rect class="box" x="96" y="20" width="560" height="44" rx="6"/>
+      <text class="lbl" x="112" y="40">① 工具层</text>
+      <text class="cap" x="112" y="55">错误变成一条消息喂回，这一轮继续</text>
+      <text class="lbl-cc" x="396" y="39">CC · is_error 的 tool_result</text>
+      <text class="lbl-cx" x="396" y="55">CX · RespondToModel</text>
+
+      <rect class="box" x="96" y="74" width="560" height="44" rx="6"/>
+      <text class="lbl" x="112" y="94">② 单轮 / 流层</text>
+      <text class="cap" x="112" y="109">整轮重发，或断流后重连</text>
+      <text class="lbl-cc" x="396" y="93">CC · withhold + 多级恢复</text>
+      <text class="lbl-cx" x="396" y="109">CX · 流重连，WS→HTTPS 兜底</text>
+
+      <rect class="box" x="96" y="128" width="560" height="44" rx="6"/>
+      <text class="lbl" x="112" y="148">③ 传输 / API 层</text>
+      <text class="cap" x="112" y="163">指数退避 + 抖动，重试</text>
+      <text class="lbl-cc" x="396" y="147">CC · 500ms·2ⁿ，最多 11 次</text>
+      <text class="lbl-cx" x="396" y="163">CX · 200ms·2ⁿ，流 5 / 传输 4 次</text>
+
+      <rect class="box" x="96" y="182" width="560" height="44" rx="6"/>
+      <text class="lbl" x="112" y="202">④ 进程边界</text>
+      <text class="cap" x="112" y="217">中断 · 优雅退出 · 崩溃后 resume</text>
+      <text class="lbl-cc" x="396" y="201">CC · gracefulShutdown</text>
+      <text class="lbl-cx" x="396" y="217">CX · abort_all_tasks</text>
+    </svg>
+    <figcaption>越靠上（近模型）越想把错误喂回继续，越靠下（近进程）越想记录并退出。「单轮」= 模型的一次完整发言（Codex 里叫一个 turn）；「流层」= 上面名字表里说的流式那一层（回答一片片推过来的那条连接）。下面从①往下逐层展开。</figcaption>
+  </figure>
+
+  <h2>① 工具失败：把错误打包成一条消息</h2>
+
+  <p>这是两边最像的地方，也是整套容错哲学的地基：<strong>工具出错，绝大多数情况下程序不崩，而是把错误文本原样打包、交回给模型，让它自己纠正。</strong></p>
+
+  <p>先看 Codex，因为它把这件事写成了一个非常干净的类型。</p>
+
+  <div class="vs">
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex · 只有两档的错误枚举</span></h4>
+      <p>Codex 用一个只有两个取值的错误类型 <code>FunctionCallError</code>：<code>RespondToModel</code>（把错误文本回给模型，这一轮继续）和 <code>Fatal</code>（升级成致命错误、杀掉整个 turn）。整个 core 里 <code>RespondToModel</code> 用了 <strong>211</strong> 处，<code>Fatal</code> 只在「内部真的自相矛盾」时才用（比如「工具没产出任何输出」）。</p>
+      <span class="src">codex-rs/tools/src/function_call_error.rs:4 · codex-rs/core/src/tools/parallel.rs:83</span>
+    </div>
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode · 直接在 catch 里构造消息</span></h4>
+      <p>ClaudeCode 没有专门的错误枚举，而是在工具执行的 <code>catch</code> 块里直接构造回给模型的消息：转成一条 <code>is_error:true</code> 的 <code>tool_result</code>，正文用 <code>&lt;tool_use_error&gt;…&lt;/tool_use_error&gt;</code> 这对标签包起来塞回。它还做两级输入校验（下面讲），并对超长输出做头尾截断。</p>
+      <span class="src">src/services/tools/toolExecution.ts:1589-1737 · src/utils/toolErrors.ts:5-132</span>
+    </div>
+  </div>
+
+  <p>下面这段 Rust 是 Codex 的错误类型。<strong>先铺垫三个语法点，不然读不动：</strong>Rust 的 <code>enum</code> 不是「一串整数常量」那么简单——它的<em>每个取值还能自己捎带一份数据</em>（这里 <code>RespondToModel(String)</code> 就捎带了一个字符串）。可以把它想成一个「带标签的联合体」：标签说明现在是哪一档，标签底下再挂一份属于这一档的数据。<code>#[error("...")]</code> 是一个「属性宏」，作用是让编译器替这个类型自动生成一份「怎么转成人类可读字符串」的实现，省得手写。括号里的 <code>{0}</code> 是个占位符，指「这个取值自己携带的第 0 个字段」——<code>RespondToModel(String)</code> 只带一个 <code>String</code>，那这个 <code>String</code> 的内容就会被填进 <code>{0}</code> 的位置（于是转出来的字符串<em>就是那段错误文本本身</em>）；而 <code>Fatal(String)</code> 那档写的是 <code>"Fatal error: {0}"</code>，就是在同一个字段值前面再加个 <code>Fatal error:</code> 前缀——跟格式化字符串里用占位符、再把变量填进去是同一回事。<code>String</code> 就是 Rust 的字符串类型。（想系统看 Rust / TS 语法，见 <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · 读这两个项目要认的 TS / Rust 语法</a>。）</p>
+
+  <pre><code>// codex-rs/tools/src/function_call_error.rs:4 —— 只有两档
+pub enum FunctionCallError {
+    #[error("{0}")]
+    RespondToModel(String),   // 绝大多数：错误文本回给模型，这一轮继续
+    #[error("Fatal error: {0}")]
+    Fatal(String),            // 极少数：升级成 CodexErr::Fatal，整轮挂掉
+}</code></pre>
+
+  <p>那么这两档在哪里分流？就在下面这个 <code>match</code>。<strong>再铺垫几个记号：</strong><code>match</code> 是加强版的 <code>switch</code>——它不只比对一个整数值，还能顺手「拆开」一个 <code>Result</code>、看里面装的到底是成功还是失败。<code>Result&lt;T, E&gt;</code> 则是一个「<strong>要么装成功结果、要么装错误</strong>」的返回值：要么是 <code>Ok(值)</code>，要么是 <code>Err(错误)</code>，二选一；调用方拿到它<em>必须先检查是哪一种</em>，不能直接当结果用——等于把「到底有没有处理错误」这件事写进了类型里，漏了编译器当场报错。（跟「函数返回一个错误码、调用方必须先看错误码再用结果」是同一个思路，只不过这里把「结果」和「错误」装进了同一个返回值，不先拆开看是哪一种就用不了。）<code>=&gt;</code> 后面是这个分支要返回的东西。<code>future.await</code> 里的 <code>await</code> 意思是「等这个异步操作跑完、拿到结果」（工具是在后台任务里跑的）。</p>
+
+  <pre><code>// codex-rs/core/src/tools/parallel.rs:83 —— 唯一的致命出口
+match future.await {
+    Ok(response) =&gt; Ok(response.into_response()),
+    Err(FunctionCallError::Fatal(message)) =&gt; Err(CodexErr::Fatal(message)),  // ← 只有这一条杀 turn
+    Err(other) =&gt; Ok(Self::failure_response(error_call, other)),             // 其余都变成 output 喂回
+}</code></pre>
+
+  <p>看第三行：不管是什么 <code>other</code>（其余所有非致命错误），都走 <code>failure_response</code>，被塞进一条 <code>function_call_output</code>（模型看到的「工具结果」）里。<strong>整段代码的意思就一句话：致命错误只有一个出口，其它全被「降级」成给模型的普通反馈。</strong></p>
+
+  <p>这条喂回去的 output 上还挂着一个标志：<code>success: Some(false)</code>（<code>parallel.rs:210</code>）。<code>Some(false)</code> 这个写法值得停一下——它不是一个普通的 <code>bool</code>，分三步看：</p>
+
+  <ul>
+    <li>Rust 里表示「这个值<em>可能有、也可能没有</em>」的类型叫 <code>Option&lt;T&gt;</code>：要么是 <code>Some(值)</code>——有值，值就是括号里这个；要么是 <code>None</code>——压根没填。二选一，用之前必须先说清你走哪一种。（Python 里拿 <code>None</code> 表示「没值」，是同一个意思。）</li>
+    <li>别和上一段的 <code>Result&lt;T, E&gt;</code> 混在一起：<code>Result</code> 回答的是「<em>成功还是失败</em>」，<code>Option</code> 回答的是「<em>这个值填了没有</em>」。这里的 <code>success</code> 字段用的是后者。</li>
+    <li>所以 <code>success</code> 的类型 <code>Option&lt;bool&gt;</code> 一共能表达三种状态：<code>Some(true)</code> = 成了、<code>Some(false)</code> = 失败了、<code>None</code> = 没给结论。比起一个裸 <code>bool</code>，它多出来的正是「<strong>到底表没表态</strong>」这一层。</li>
+  </ul>
+
+  <p>代码这里写死 <code>Some(false)</code>，就是明确落进「失败」那一档，白纸黑字告诉模型：这一步失败了。（想系统看 <code>Option</code> / <code>Some</code> / <code>None</code>，见 <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3</a>。）</p>
+
+  <p>ClaudeCode 这边等价的逻辑写在工具执行的 <code>catch</code> 里。<strong>这是本页第一段 TS 代码</strong>，所以像刚才对 Rust 那样，先把里面几个不那么直观的写法逐条点破（想系统看，见 <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3</a>）：</p>
+
+  <ul>
+    <li><code>const content = formatError(error)</code> —— <code>const</code> 声明一个<strong>之后不再重新赋值</strong>的局部变量；类型不用手写，编译器照着右边表达式的结果自动推出来。（C++ 里的 <code>const auto content = ...</code> 是同一个意思。）</li>
+    <li><code>error instanceof AbortError</code> —— <code>instanceof</code> 在运行时问一句「这个对象到底是不是某个类型」，是就返回真。（Python 的 <code>isinstance(error, AbortError)</code> 就是它。）</li>
+    <li><code>{ type: 'tool_result', ... }</code> —— 花括号包一串 <code>键: 值</code>，就是一个即席构造的对象，可以当成临时 struct；外层的 <code>[ ... ]</code> 是数组（就是直接列出一串按顺序排的值）。</li>
+    <li><code>content, is_error: true, ...</code> —— 注意那个<strong>光秃秃、后面不跟冒号的 <code>content</code></strong>：<em>它不是写漏了值</em>，而是 TS 的<strong>「属性简写」</strong>语法糖。当「字段名」正好和「要填进去的变量名」同名时，<code>{ content }</code> 就是 <code>{ content: content }</code> 的缩写——意思是「拿同名变量 <code>content</code> 的值，去填 <code>content</code> 这个字段」。它纯粹是「少写一遍同名的字段名」，展开之后和 <code>{ content: content }</code> 一模一样，没有别的含义。</li>
+    <li><code>`Error: ${content}`</code> —— 用<strong>反引号</strong> <code>`…`</code> 包起来的是<strong>模板字符串</strong>，里头的 <code>${表达式}</code> 会被<em>就地求值再拼进字符串</em>。所以这句的结果就是 <code>"Error: "</code> 后面接上<em>第一行那个 <code>content</code> 变量的实际内容</em>——对，和 <code>const content = formatError(error)</code> 是同一个变量。写成最土的形式，它就等于 <code>"Error: " + content</code>；Python 的 f-string <code>f"Error: {content}"</code> 也是同一回事。</li>
+  </ul>
+
+  <p>把这几点合起来读，下面这段就通了——它在错误发生时构造了一条「看起来像用户发来的」消息塞回对话：<code>content</code> 字段装的是给模型看的结构化结果，<code>toolUseResult</code> 字段装的是一份人类可读的 <code>Error: …</code> 摘要。</p>
+
+  <pre><code>// src/services/tools/toolExecution.ts:1691-1726 —— 工具错误统一转 is_error 塞回
+const content = formatError(error)
+const isInterrupt = error instanceof AbortError
+// … 这里会跑 runPostToolUseFailureHooks（失败后钩子）…
+return [{ message: createUserMessage({
+  content: [{ type: 'tool_result', content, is_error: true, tool_use_id: toolUseID }],
+  toolUseResult: `Error: ${content}`, … }) }]</code></pre>
+
+  <div class="note">
+    <strong>先声明一个贯穿全文的排版约定，别被它坑到。</strong>本页所有代码块里出现的单字符省略号<strong>「…」</strong>（比如上面那句结尾的 <code>… }) }]</code>），都只是「这里省略了一段和当前话题无关的代码」的记号，<em>不是任何编程语言的语法</em>。这里有个视觉陷阱要提防：TS/JS 里<em>确实</em>存在一个长得很像的东西——<em>三个英文句点</em> <code>...</code>（叫「展开 / 剩余」运算符，作用是把一个数组或对象里的元素就地摊开、铺进去，跟 Python 里 <code>*args</code> / <code>**kwargs</code> 的解包是一个意思），但那是<strong>三个点、且是真代码</strong>；本页贴的代码里出现的省略，用的都是<strong>一个字符</strong>的「…」，纯属「此处从略」，读的时候直接当它不存在、跳过去就行。
+  </div>
+
+  <div class="note">
+    <strong>顺手把 <code>hook</code>（钩子）这个词定死</strong>——上面代码注释里那句 <code>runPostToolUseFailureHooks（失败后钩子）</code> 是它在本页的第一次露面，后面第 ⑦、⑧ 节还会冒出「hook 预算 / <code>hookBudget</code>」，先讲清楚就不用猜。<br><br>
+    <strong>hook = 人事先在配置文件里登记的一段自己的命令 / 脚本，harness 跑到某个固定时机时，会自动替你调用它一次。</strong>拆成三个问题回答：<br>
+    · <em>谁注册的？</em>——你（或你的项目配置），<strong>不是模型</strong>。模型既不知道有 hook 这回事，也没法自己去调它。<br>
+    · <em>什么时候触发？</em>——只在 harness 预先定好的那几个生命周期节点上，比如「一个工具刚执行完」「一个工具执行<em>失败</em>之后」（就是上面那行注释）「会话即将结束」。<br>
+    · <em>和主循环什么关系？</em>——它是插在主循环某个节点上的一小段外部代码；主循环<strong>要等它跑完才继续往下走</strong>。正因为要等，而它又是个外部命令、可能很慢甚至卡住，harness 会给它一个时间上限——这就是所谓的 <strong>hook budget（hook 预算）</strong>：到点还没跑完，就不等了。第 ⑧ 节那个 <code>max(5s, hookBudget+3.5s)</code> 的「失败保险」定时器，说的正是「先留够 hook 跑完的时间，再多给一点余量」。
+  </div>
+
+  <p>注意那个 <code>tool_use_id</code>：模型发起 <code>tool_use</code> 时会带一个 id，结果 <code>tool_result</code> 必须用同一个 id「认领」回去，一一配对——这个配对关系后面第 ⑥ 节还会专门讲，因为它一旦坏掉，会直接把整个请求打成非法。</p>
+
+  <div class="note">
+    <strong>两级输入校验（ClaudeCode）。</strong>在工具真正执行<em>之前</em>，ClaudeCode 先卡两道：第一道是 <strong>schema 校验</strong>——<strong>schema</strong> 就是「这个工具的参数应该长什么样」的规范（哪些字段、什么类型），像一份 struct 的字段定义；它用一个叫 <code>zod</code> 的库在运行时对照检查，不合规就抛 <code>InputValidationError</code>。第二道是业务级的 <code>validateInput</code>（比如「这个文件路径存在吗」）。两道都失败也不崩，同样格式化成错误消息喂回。<code>formatError</code> 对超过 <strong>10000</strong> 字符的输出做「头尾各留 5000、中间截断」，免得一条报错就把上下文窗口撑爆。<span class="src">src/services/tools/toolExecution.ts:615-732 · src/utils/toolErrors.ts:5-132</span>
+  </div>
+
+  <div class="note">
+    <strong>一个细微但关键的差别。</strong>Codex 靠 <code>success: Some(false)</code> 加退出码，<em>结构化地</em>告诉模型「这步失败了」；ClaudeCode 靠 <code>is_error:true</code> 标志位加 <code>&lt;tool_use_error&gt;</code> 文本包裹。两者的共同点是：都给了模型一个<strong>明确的「失败信号」</strong>，而不是把一坨 <code>stderr</code> 裸甩回去让它自己猜。这就是「把错误当 prompt 写」的第一层含义。
+  </div>
+
+  <h2>② 失败时模型看见的那段文字（这才是本页的重点）</h2>
+
+  <p>如果全页只挑一处来证明「错误文本就是 prompt」，就看这里。两个项目都把关键错误措辞<strong>当作常量精心维护</strong>，而不是随手一个 <code>e.message</code> 甩出去。最能说明问题的，是<strong>「可恢复错误」的引导语</strong>——它们不是在描述错误，而是在<em>教模型接下来怎么做</em>。</p>
+
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode · 输出被截断后的续写提示</span></h4>
+      <p>模型一次能说的话有个 token 上限，叫 <code>max_output_tokens</code>。一旦这轮回答被这个上限截断，ClaudeCode 分两步救：先把上限临时抬高到 <code>ESCALATED_MAX_TOKENS=64_000</code>、用同样的请求重发一次；还不够，就注入一条「续写指令」让模型接着写，最多 <strong>3</strong> 次。这条续写指令是纯粹的 prompt 工程——明令<strong>禁止道歉、禁止复述</strong>。</p>
+      <span class="src">src/query.ts:1223-1229</span>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex · 被中断后的历史标记</span></h4>
+      <p>用户按 Ctrl-C 打断后，Codex 往对话历史里注入一条用 <code>&lt;turn_aborted&gt;</code> 标签包起来的指导语，让<em>下一轮</em>的模型知道「上一轮是被人为打断的、后台进程可能还在跑、命令可能只执行了一半」。（这里 <code>&lt;turn_aborted&gt;</code> 是一对 XML 风格的标签，纯粹用来给模型划重点，不是真的 HTML。）</p>
+      <span class="src">codex-rs/core/src/context/turn_aborted.rs:9</span>
+    </div>
+  </div>
+
+  <p>下面把两段「引导语」的原文并排放。<strong>TS 侧：</strong><code>createUserMessage({...})</code> 造一条「看起来像用户发的」消息；<code>isMeta: true</code> 表示它其实是 harness 自己塞进去的<em>元消息</em>（UI 一般会把它藏起来，但模型看得到）。<strong>Rust 侧：</strong><code>&amp;str</code> 是「字符串切片」：一段<strong>只读、而且不归自己所有</strong>的字符串——它本身不存字符，只是指向别处那块字符数据（说白了就是一个指针加一个长度）。（C 里的 <code>const char*</code> 最接近它。）行尾的 <code>\</code> 是「把下一行接上来」的续行符，不是内容的一部分。</p>
+
+  <pre><code>// src/query.ts:1223-1229 —— 输出超限后的续写提示（原文）
+const recoveryMessage = createUserMessage({
+  content:
+    `Output token limit hit. Resume directly — no apology, no recap of what you were doing. ` +
+    `Pick up mid-thought if that is where the cut happened. Break remaining work into smaller pieces.`,
+  isMeta: true,
+})
+
+// codex-rs/core/src/context/turn_aborted.rs:9 —— 中断后喂给模型的指导语（原文）
+const INTERRUPTED_GUIDANCE: &amp;str = "The user interrupted the previous turn on purpose. \
+Any running unified exec processes may still be running in the background. \
+If any tools/commands were aborted, they may have partially executed.";</code></pre>
+
+  <p>细品这两段话你会发现：它们都在<strong>替模型规划下一步</strong>。ClaudeCode 那句「别道歉、别复述、断在哪就从哪接着写、把剩下的活拆小块」，几乎是在手把手教模型如何优雅地续写——因为作者知道，模型天然爱在被打断后来一段「抱歉刚才没写完，我先总结一下……」，那既浪费 token 又容易走样。Codex 那段则在提醒模型「你打断的命令可能有副作用」，免得它天真地以为「刚才那步没发生」。这就是本页观点的正身：<strong>这段文字，就是 harness 最重要的 prompt 之一。</strong></p>
+
+  <div class="note">
+    <strong>一个精妙的配套机制：withhold（暂扣）。</strong>先把这里要用到的两个词讲清楚，不然读不通。<br><br>
+    第一个是动词 <code>yield</code>。在 JS/TS 里，一个「生成器函数」（就是<a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3</a>提过的 <code>async function*</code>，那种能<em>暂停、吐出一个值、之后再从原地继续</em>的函数）靠 <code>yield 某个值</code> 把这个值<em>递给外层正在读它的人</em>、然后把自己就地暂停住，等外层来要下一个才继续往下跑——<strong>和 Python 里的 <code>yield</code> 生成器是同一个东西</strong>。所以下面说的「先不把这个错误 <code>yield</code> 给外层」，直白讲就是：<em>这条错误暂时先攥着、不往外递出去</em>。<br><br>
+    第二个是「<strong>流式阶段</strong>」——就是开头名字表里说的那件事：模型的回答是一小片一小片推过来的，harness 一边收一边往外转发。「外层消费者」就是<em>接在 harness 后面、一片片读走这些输出、再把它们显示给人看的那个上层程序</em>。要建立的画面是：harness 是<strong>内核</strong>，外面可以套不同的<strong>界面外壳</strong>——你在终端里敲命令、看它一行行往外打字的那个界面是一种外壳；一个独立的桌面客户端是另一种；多人一起用的协作前端又是一种。它们背后是同一个内核，只是把内容摆给人看的方式不同（ClaudeCode 源码里正是按 <code>cowork</code>、<code>desktop</code> 这样的名字来区分这几种外壳的，本页不需要记住它们分别长什么样，只要知道「有个别的程序在外面读 harness 吐出来的流」就够了）。<br><br>
+    有了这两个词，机制就一句话说得清了：ClaudeCode 面对「可恢复」的错误（提示词太长 PTL、图片过大、输出超限）时，在流式阶段<strong>先把这条错误攥在手里、不往外递</strong>。因为那些外壳程序一旦在消息里看到 <code>error</code> 字段，就会不问缘由直接把整个会话终止掉。可这条错误消息本身仍然会被 push 进内部的 <code>assistantMessages</code> 列表，留给恢复逻辑去检查。<strong>说穿了就是：把「错误对外可见」和「错误对内可用」解耦了</strong>——外面的界面看不到（所以不会被吓得关掉会话），里面的恢复逻辑却还能拿它来判断这错误能不能救。<span class="src">src/query.ts:788-825</span>
+  </div>
+
+  <p>除了引导语，其它「模型或用户会直接看到的字符串」也都是精心维护的常量。下面这张表把两个项目在几个典型场景下的原文措辞并排放——注意它们的语气都在刻意「稳定、可预测」，Codex 甚至在注释里说要让措辞「terse and stable」（简短且稳定），因为测试要拿它做断言。</p>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>场景</th><th>ClaudeCode</th><th>Codex</th></tr></thead>
+      <tbody>
+        <tr>
+          <td>用户中断</td>
+          <td><code>'[Request interrupted by user]'</code><br><span class="src">src/utils/messages.ts:207</span></td>
+          <td><code>"interrupted (Ctrl-C). … Hit `/feedback` …"</code><br><span class="src">protocol/src/error.rs:68</span></td>
+        </tr>
+        <tr>
+          <td>拒绝执行动作</td>
+          <td><code>"The user doesn't want to take this action right now. STOP what you are doing and wait…"</code><br><span class="src">src/utils/messages.ts:207-240</span></td>
+          <td>审批被拒：<code>"exec command rejected by user"</code> / <code>"patch rejected by user"</code></td>
+        </tr>
+        <tr>
+          <td>缺失的工具结果</td>
+          <td><code>'[Tool result missing due to internal error]'</code><br><span class="src">src/utils/messages.ts:246</span></td>
+          <td>合成一条 <code>output = "aborted"</code><br><span class="src">core/src/context_manager/normalize.rs:53</span></td>
+        </tr>
+        <tr>
+          <td>上下文写满</td>
+          <td><code>'Prompt is too long'</code> → <code>'Conversation too long. Press esc twice…'</code></td>
+          <td><code>"Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying."</code></td>
+        </tr>
+        <tr>
+          <td>命令超时</td>
+          <td><code>Command timed out after X</code></td>
+          <td><code>"command timed out after {ms} milliseconds"</code><br><span class="src">core/src/tools/mod.rs:120</span></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>Codex 还给「面向用户的错误字符串」设了个 2KB 的硬上限 <code>ERROR_MESSAGE_UI_MAX_BYTES = 2*1024</code>（<code>protocol/src/error.rs:30</code>），超了就截断——免得一条巨长的服务端报错糊满屏幕。它对<strong>限流</strong>（rate limit，服务端说「你用得太快了，歇会儿」）还会按不同套餐生成不同的引导话术（比如「You've hit your usage limit. Upgrade to Pro …」，<code>error.rs:489-524</code>）。ClaudeCode 这边，在交互模式下会给错误加一句「Double press esc to go back」；工具配对出问题的 400 错误会建议你用 <code>/rewind</code>；模型拒答（refusal）时会附上 AUP（使用政策）链接并建议换个模型。<span class="src">src/services/api/errors.ts:425-934, 1184-1207</span></p>
+
+  <h2>③ 重试与退避：两套「指数退避」</h2>
+
+  <p>当失败发生在<strong>网络这一层</strong>（请求超时、服务端 5xx、断流），对话层已经救不了了，得靠「重试」。但重试不能一失败就立刻猛敲——那只会把已经过载的服务端敲得更狠。标准做法叫<strong>指数退避（exponential backoff）</strong>：第 n 次重试前，先睡 <code>基数 · 2ⁿ</code> 那么久，等待时间随失败次数指数增长。再叠一个<strong>抖动（jitter）</strong>：给这个等待时间加一点随机扰动，免得成千上万个客户端「踩着同一个节拍」同时重试、把服务端二次打垮。</p>
+
+  <p>两边都是「指数退避 + 抖动」，但常量不同，而且对 <strong>429（HTTP 状态码，Too Many Requests，即限流）</strong>的处理哲学正好相反。</p>
+
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode</span></h4>
+      <p>基数 <code>BASE_DELAY_MS=500</code>，公式 <code>min(500·2ⁿ⁻¹, 32000) + 0~25% 抖动</code>——单次等待封顶 32 秒。它尊重服务端返回的 <code>Retry-After</code> 头（服务端明说「X 秒后再来」，就用它，绕过封顶）。默认最多重试 <code>DEFAULT_MAX_RETRIES=10</code> 次（可用环境变量覆盖），加上首次尝试即 <code>for</code> 循环最多跑 11 趟。它甚至把官方 <strong>SDK</strong>（模型厂商提供的那个客户端库，负责替你把 HTTP 请求发出去）<em>自带的</em>重试关掉（<code>maxRetries:0</code>）、改成自己手写一套，好完全掌控这套逻辑。</p>
+      <p><strong>429 只对非订阅用户重试</strong>；<strong>529</strong>（Anthropic 特有，「服务端容量过载」）只有前台白名单来源才重试，连续撞 <code>MAX_529_RETRIES=3</code> 次就触发<strong>模型降级</strong>（Opus→Sonnet）或直接报错。（这里的 <strong>Opus</strong> 和 <strong>Sonnet</strong> 是 Anthropic 家 Claude 模型的两个档位：Opus 是最强、同时也最贵最慢的那档，Sonnet 低一档、更快更便宜——就像同一款车的高配和标配。「降级 Opus→Sonnet」的意思就是：容量过载撞了太多次，与其干等，不如退而求其次换成更轻的模型把活先接着干下去。）</p>
+      <span class="src">src/services/api/withRetry.ts:52-98, 318-365, 530-548</span>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex</span></h4>
+      <p>两套 backoff 同构：一套给「传输层」（单个 HTTP 请求）基数 200ms，一套给「单轮流重连」基数 <code>INITIAL_DELAY_MS=200</code>、<code>BACKOFF_FACTOR=2.0</code>，都是 <code>200ms·2ⁿ⁻¹ + ±10% 抖动</code>。默认传输层重试 <strong>4</strong> 次、流层重连 <strong>5</strong> 次，用户可配但被硬顶到 <strong>100</strong>。</p>
+      <p><strong>429 在传输层压根不重试</strong>（<code>retry_429 = false</code>），而是被 <code>map_api_error</code> 翻译成语义化的错误（<code>UsageLimitReached</code> / <code>RetryLimit</code>）交给上层判断。服务端还能通过错误里带的建议延迟覆盖默认退避。</p>
+      <span class="src">codex-rs/core/src/util.rs:8-85 · codex-client/src/retry.rs:38 · codex-api/src/api_bridge.rs:18</span>
+    </div>
+  </div>
+
+  <p>先看 ClaudeCode 的退避公式。<strong>TS 语法点：</strong>函数签名里 <code>retryAfterHeader?</code> 的问号表示「这个参数可有可无」（可选参数）；<code>maxDelayMs = 32000</code> 是默认值。<code>Math.min / Math.pow / Math.random</code> 就是标准库数学函数。</p>
+
+  <pre><code>// src/services/api/withRetry.ts:530-548 —— 指数退避 + 25% 抖动 + Retry-After 优先
+export function getRetryDelay(attempt, retryAfterHeader?, maxDelayMs = 32000): number {
+  if (retryAfterHeader) {                       // 服务端明说了等多久？听它的
+    const seconds = parseInt(retryAfterHeader, 10)
+    if (!isNaN(seconds)) return seconds * 1000
+  }
+  const baseDelay = Math.min(BASE_DELAY_MS * Math.pow(2, attempt - 1), maxDelayMs)  // 500·2ⁿ⁻¹，封顶 32s
+  const jitter = Math.random() * 0.25 * baseDelay                                   // 0~25% 抖动，只加不减
+  return baseDelay + jitter
+}</code></pre>
+
+  <p>再看 Codex 的等价物。<strong>Rust 语法点：</strong>函数写法是 <code>fn 名字(参数) -&gt; 返回类型</code>；<code>Duration</code> 就是标准库里表示「一段时长」的类型（比如「200 毫秒」这么长）。<code>saturating_sub</code>（饱和减法）是防溢出技巧——<code>0 - 1</code> 在无符号整数上会绕回成一个巨大的数，饱和减法则把它钳在 0，相当于手写 <code>a &gt; b ? a-b : 0</code>。<code>powi</code> 是整数次幂。<code>rand::rng().random_range(0.9..1.1)</code> 里的 <code>0.9..1.1</code> 是一个「区间」字面量，取这个范围里的随机数。最后是 <code>as</code>——它是 Rust 的<strong>类型强制转换</strong>写法，<code>x as u64</code> 就读作「把 x 转成 u64 这个类型」（<code>u64</code> = 64 位无符号整数，<code>f64</code> = 64 位浮点数，也就是 <code>double</code>，<code>i32</code> = 32 位有符号整数）。所以 <code>(INITIAL_DELAY_MS as f64 * exp) as u64</code> 是「先把整数毫秒数转成浮点数，好和浮点的倍数相乘；乘完再转回整数」，浮点转整数时小数部分直接砍掉。（C++ 里写作 <code>static_cast&lt;uint64_t&gt;(x)</code>，做的是同一件事，只是这边的写法短得多。）</p>
+
+  <pre><code>// codex-rs/core/src/util.rs:85 —— 单轮级 backoff（±10% 抖动）
+pub fn backoff(attempt: u64) -&gt; Duration {
+    let exp = BACKOFF_FACTOR.powi(attempt.saturating_sub(1) as i32);
+    let base = (INITIAL_DELAY_MS as f64 * exp) as u64;   // 200ms · 2^(attempt-1)
+    let jitter = rand::rng().random_range(0.9..1.1);      // ±10%
+    Duration::from_millis((base as f64 * jitter) as u64)
+}</code></pre>
+
+  <div class="note">
+    <strong>两个对照点，都很能体现「设计取向」。</strong><br>
+    <strong>抖动方向：</strong>ClaudeCode 用<em>单向</em> <code>0~25%</code> 抖动（只往上加、绝不减），因为它<em>只</em>想拉开彼此、不想让谁比基准还早撞回去；Codex 用<em>双向</em> <code>±10%</code>（<code>0.9..1.1</code>），可能更早也可能更晚。<br>
+    <strong>429 哲学相反：</strong>ClaudeCode 把「429 要不要重试」交给用户身份（订阅用户不重试、非订阅重试）；Codex 直接在传输层拒绝盲目重试，把它上升为语义化错误。原因在 Codex 的「是否可重试」白名单里写得很清楚——<code>UsageLimitReached</code> / <code>RetryLimit</code> / <code>ServerOverloaded</code> 都被标成<strong>不可重试的终态</strong>：它们已经是「重试到头 / 服务端明确拒绝」的状态，本地再打转没有任何意义、只是白白烧钱。这份白名单就是 <code>CodexErr::is_retryable()</code> 一张表。<span class="src">codex-rs/protocol/src/error.rs:176</span>
+  </div>
+
+  <p><strong>顺带一提 ClaudeCode 的一些「专项修复」</strong>：<code>400 max_tokens exceed context limit</code> 这种错误会被正则解析、重算 <code>max_tokens</code> 后 continue，<em>不算一次失败</em>；认证类错误（401/403）会强制刷新客户端或清掉凭证缓存再试；<strong>陈旧连接</strong>（报 <code>ECONNRESET</code> / <code>EPIPE</code>）会关掉 keep-alive、重新建一条新连接。这些都属于「知道具体病因、对症下药」而不是盲目退避。<span class="src">src/services/api/withRetry.ts:696-787</span></p>
+
+  <p>最后那条里的三个词值得拆开讲一下，不然只知道「大概是网络出问题了」。<strong>keep-alive</strong> 是 HTTP 的一个常规优化：一个请求发完之后，<em>先不关掉</em>底下那条 TCP 连接，留着给下一个请求接着用，省掉每次都要重新握手（还要重做 TLS）的开销。代价是：这条留着的连接闲置一阵之后，可能早已被对端服务器或中间的网关悄悄关掉了，而本地这边还以为它活着——这就是所谓的<strong>陈旧连接</strong>（源码里叫 stale socket）。往一条其实已经死了的连接上发数据，操作系统就会甩回两个经典错误：<code>ECONNRESET</code> = 连接被对方重置（对面回了一句「这条连接我早不认了」），<code>EPIPE</code> = 你在往一根已经断掉的管子里写（broken pipe）。关键在于，这两个错误<em>都不代表服务端在拒绝你</em>，只说明「手里这条连接过期了」。所以对症的做法不是老实退避、拿同一条烂连接再试一次，而是把它丢掉、重新建一条新的再发。</p>
+
+  <h2>④ 超时：两边默认值差了一个数量级</h2>
+
+  <p>「命令卡住不返回」是最常见的一种失败。两个项目都给命令设了超时，但默认值差得离谱——这背后是两种不同的产品定位。</p>
+
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode · 2 分钟起步</span></h4>
+      <p>Bash 命令默认超时 <code>DEFAULT_TIMEOUT_MS=120_000</code>（2 分钟），上限 <code>MAX_TIMEOUT_MS=600_000</code>（10 分钟），环境变量可调。超时后先发 <code>SIGTERM</code>（软性「请退出」，被它打死的进程退出码是 <strong>143</strong>）给命令收尾的机会，再用 <code>treeKill</code> 发 <code>SIGKILL</code>（强杀，退出码 <strong>137</strong>）把<em>整棵进程树</em>连根拔起——因为你 kill 的那个 shell 可能又 fork 了一堆子进程。（143 和 137 这两个数字怎么来的，紧接着下面一条注释算给你看。）后台化的文件模式还有一个 <code>sizeWatchdog</code> 防止命令把磁盘写爆（注释里提到一次「768GB incident」，血泪教训）。</p>
+      <span class="src">src/utils/timeouts.ts:1-3 · src/utils/ShellCommand.ts:135-141, 323-327</span>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex · 10 秒起步</span></h4>
+      <p>exec 默认超时 <code>DEFAULT_EXEC_COMMAND_TIMEOUT_MS=10_000</code>——只有 10 秒！取消命令时，先发 <code>TERM</code>、给 <code>CANCELLATION_TERMINATION_GRACE_PERIOD=50ms</code> 的宽限，再 <code>KILL</code>。它还有一个很讲究的<strong>防管道卡死</strong>看门狗 <code>IO_DRAIN_TIMEOUT_MS=2_000</code>：kill 掉直接子进程后，如果「孙进程」还占着 stdout/stderr 管道，负责读取的 <code>read_capped</code> 会<em>永久阻塞</em>、把整个 agent 挂死；所以对读取任务单独加了 2 秒硬超时，到点就强行 <code>abort()</code>。</p>
+      <span class="src">codex-rs/core/src/exec.rs:58-89</span>
+    </div>
+  </div>
+
+  <div class="note">
+    <strong>别把 143 / 137 / 124 当成三个孤立的魔法数字——前两个是一条加法算出来的。</strong><br><br>
+    · <strong>信号（signal）</strong>是操作系统递给一个进程的一张小纸条，每张纸条有个<em>编号</em>和固定含义。这里只用到两张：<code>SIGTERM</code>（编号 <strong>15</strong>，意思是「请你自己退出」——进程可以拦下它，先存盘、关文件，再体面地走）；<code>SIGKILL</code>（编号 <strong>9</strong>，意思是「就地处决」——进程拦不住、也没机会收尾，内核直接把它抹掉）。所以「先 TERM、再 KILL」就是「先好好说，不听再动手」。<br><br>
+    · <strong>退出码</strong>是一个命令跑完留下的整数：<code>0</code> = 成功，非 <code>0</code> = 失败。但如果它不是自己退出的、而是<em>被信号打死</em>的，shell 有个通行约定：用 <code>128 + 信号编号</code> 来表示。于是被 <code>SIGTERM</code> 打死 → <code>128 + 15</code> = <strong>143</strong>；被 <code>SIGKILL</code> 打死 → <code>128 + 9</code> = <strong>137</strong>。两个数字之间的关系就是这条加法（差 6，正好是 15 和 9 的差）。<br><br>
+    · 下面马上会出现的 Codex 超时退出码 <strong>124</strong> 则<em>不</em>走这条加法：它不是「被信号打死」的编码，而是沿用 GNU coreutils 里 <code>timeout</code> 命令的老约定——「这个命令是因为超时被我掐掉的」就报 124。所以 124 是<em>约定</em>，143 / 137 是<em>算出来的</em>。
+  </div>
+
+  <p>为什么差 12 倍？因为定位不同：ClaudeCode 面向的是「跑构建、跑完整测试套件」这类天生就慢的长命令，2 分钟只是起步；Codex 的默认姿态是「快进快出——超了就让模型换个招」，10 秒逼着模型别在一条命令上耗着。但共同点没变：<strong>两边都把「超时」这件事喂回给模型，而不是让它崩。</strong>Codex 甚至给超时合成一个约定的退出码 <code>EXEC_TIMEOUT_EXIT_CODE=124</code>，正文带上 <code>"command timed out after {ms} milliseconds"</code> 加上已经捕获到的那部分输出，一起交回模型。这样模型看到的就是一条清清楚楚的「你这命令超时了、这是它超时前吐的东西」，它能据此决定换个更快的做法。</p>
+
+  <p>Codex 这段超时判定用了 Rust 的 <code>tokio::select!</code>（<code>exec.rs:1004</code>）。<strong>先解释 <code>tokio</code>：</strong>它是 Rust 生态里最常用的<strong>异步运行时库</strong>——可以理解成「负责调度、驱动那些 async 任务往前跑的引擎」，Codex 的后台工作基本都跑在它上面（见 <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3</a>）。至于 <code>tokio::select!</code>，可以理解成「同时盯着好几个事件、谁先发生就走谁」——这里盯着的四件事是：子进程正常退出 / 超时到点 / 被取消 / 进程内收到 <code>Ctrl-C</code>。这四件事谁先发生，就按谁的结果往下走，其余几个直接放弃不等了——「超时」这个行为，本质上就是让「计时器到点」这一路先跑赢「子进程退出」那一路。</p>
+
+  <h2>⑤ 前进保证：谁在防它原地打转？</h2>
+
+  <p>这是本页最重要的<strong>发现</strong>，也是对开头那个观点的<strong>修正</strong>。按直觉推测，一个成熟的 agent harness 里总该有个「循环检测器（loop detector）」——盯着模型，一旦发现它在反复调用同一个失败的工具、原地打转，就出手干预。</p>
+
+  <p><strong>结果是：两个项目都没有这种东西。</strong>真正拦住空转的，全是超时、计数、熔断这类<em>间接</em>闸门。没有任何一处在正面检测「模型是不是在重复自己」。（两个词再确认一遍，下面那张图上直接就写着它们：「<strong>闸门</strong>」= 一个到点 / 到数就强制拦停的机制；「<strong>熔断</strong>」= 其中一种闸门，<em>同一件事连续失败到某个次数就不再让它试、直接掐断</em>，像保险丝烧断一样。图里那个「熔断 (3 连 / 10 窗)」，说的就是本节后面要讲的 Codex Guardian：连续被拒 3 次、或最近 50 次里被拒 10 次，就掐断这一轮。）</p>
+
+  <div class="note"><strong>往下拆之前，先把一个贯穿本节的词讲透——<code>压缩（compaction）</code>，因为 Codex 敢不设循环上限，全指着它。</strong>还记得开头那张失败清单里有一条「对话滚太久、模型的记忆窗口（<strong>context window</strong>，模型一次能「看到」的全部文字量上限）塞满了」吗？<strong>压缩就是对付它的手段：</strong>当历史快把窗口撑满时，harness 把前面一大段老对话<em>总结成一小段摘要</em>、扔掉原始细节，给窗口腾出空地，让对话还能接着往下走——就像你把一抽屉读完的旧邮件归档成一句「和 X 谈妥了 Y」。这套机制本身是另一个组件的主题（详见 <a href="../concepts/05-context-state.html">05 · state-context</a>）；在本页你只要记住一句话——<strong>压缩 = 把老历史总结掉、给记忆窗口腾地方</strong>——下面所有出现「压缩 / autocompact」的地方就都读得通了。</div>
+
+  <figure>
+    <svg viewBox="0 0 720 216" role="img" aria-label="防止空转的都是间接闸门">
+      <defs>
+        <marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+      <g class="arrow dashed">
+        <path d="M204 52 L282 92" marker-end="url(#a3)"/>
+        <path d="M516 52 L438 92" marker-end="url(#a3)"/>
+        <path d="M204 156 L282 118" marker-end="url(#a3)"/>
+        <path d="M516 156 L438 118" marker-end="url(#a3)"/>
+      </g>
+
+      <rect class="box-cc" x="24" y="20" width="180" height="38" rx="6"/>
+      <text class="lbl-cc" x="114" y="43" text-anchor="middle">CC · maxTurns + 一堆上限=3</text>
+
+      <rect class="box-cx" x="516" y="20" width="180" height="38" rx="6"/>
+      <text class="lbl-cx" x="606" y="43" text-anchor="middle">CX · 无上限，靠压缩</text>
+
+      <rect class="box" x="24" y="150" width="180" height="38" rx="6"/>
+      <text class="lbl" x="114" y="173" text-anchor="middle">流空闲超时</text>
+
+      <rect class="box" x="516" y="150" width="180" height="38" rx="6"/>
+      <text class="lbl" x="606" y="173" text-anchor="middle">熔断 (3 连 / 10 窗)</text>
+
+      <rect class="box-hi" x="282" y="84" width="156" height="42" rx="6"/>
+      <text class="lbl-hi" x="360" y="102" text-anchor="middle">空转风险</text>
+      <text class="lbl-hi" x="360" y="118" text-anchor="middle">反复无效工具调用</text>
+
+      <text class="cap" x="360" y="150" text-anchor="middle">能打断打转的都是「间接」闸门（虚线 = 迟早触发）</text>
+      <text class="cap" x="360" y="208" text-anchor="middle">没有任何一处在检测「模型是不是在重复自己」</text>
+    </svg>
+    <figcaption>两个 harness 都没有语义级循环检测。真正拦住空转的，全是超时、计数、熔断这类间接闸门——它们迟早会触发，但都不是冲着「打转」这件事本身去的。</figcaption>
+  </figure>
+
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode · 一堆恰好等于 3 的硬上限</span></h4>
+      <p>前进保证是靠计数器堆出来的：<code>maxTurns</code>（最多转多少轮）、token 预算（配了「收益递减就早停」）、外加一组恰好都是 <strong>3</strong> 的恢复上限——<code>MAX_529_RETRIES=3</code>、<code>MAX_PTL_RETRIES=3</code>（提示词太长的重试）、<code>MAX_OUTPUT_TOKENS_RECOVERY_LIMIT=3</code>（续写恢复）、<code>MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES=3</code>（自动压缩连续失败熔断），再加 <code>MAX_STRUCTURED_OUTPUT_RETRIES=5</code> 和各种「只放一次」的单发闸（如 <code>hasAttemptedReactiveCompact</code>）。</p>
+      <span class="src">src/query.ts:1258-1297 · src/services/compact/autoCompact.ts:257-265</span>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex · 连 max_turns 都没有</span></h4>
+      <p>在整个仓库里 <code>grep</code> 找 <code>max_turns|max_iterations|MAX_STEPS</code>，<strong>一处命中都没有</strong>。主循环就是个 <code>loop {}</code>，只要模型还想继续（<code>needs_follow_up</code>）就一直转。唯一的「防无限循环」是自动压缩——而且设计者在注释里直白地承认了这一点（见下面代码）。唯一一处正面针对「重复失败」的护栏，是自动审批模式下的 Guardian 熔断器。</p>
+      <span class="src">codex-rs/core/src/session/turn.rs:226, 346 · core/src/guardian/mod.rs:78</span>
+    </div>
+  </div>
+
+  <p>下面这段 Rust 是本页最有「人味」的一处——设计者亲口说「我们没有循环计数器，赌的是压缩管用」。<strong>语法点：</strong><code>&amp;&amp;</code> 就是逻辑「与」，和 C / Python 里的 <code>and</code> 一个意思；<code>.await</code> 表示等这个异步操作完成；整段 <code>if</code> 的意思是「如果模型还想继续，而且（要么有人请求了新窗口、要么 token 快到顶），就触发一次自动压缩，压完接着转」。<strong>另外，代码末尾那行注释里蹦出来一个词——「活锁」，顺手定死：</strong><em>程序并没有卡死，双方都还在忙、都在动，但彼此互相顶着，谁也推不到下一步</em>。它和「死锁」的区别是：死锁是所有人都停住不动了；活锁是所有人都在动，却始终原地打转、毫无进展。这里具体指的是「模型请求做某个危险动作 → 自动审查拒绝 → 模型换个说法再请求 → 又被拒绝 → ……」这种没完没了的空转，紧接着下一段展开讲。</p>
+
+  <pre><code>// codex-rs/core/src/session/turn.rs:346 —— 设计者亲口说「没有循环计数器」
+// as long as compaction works well in getting us way below the token limit,
+// we shouldn't worry about being in an infinite loop.
+//（只要压缩能把我们压到远低于 token 上限，就不用担心陷入死循环。）
+if needs_follow_up &amp;&amp; (sess.take_new_context_window_request().await || token_limit_reached) {
+    run_auto_compact(...).await   // 触发压缩，压完继续
+}
+
+// codex-rs/core/src/guardian/mod.rs:49-51 —— 唯一正面针对「重复失败」的熔断
+MAX_CONSECUTIVE_GUARDIAN_DENIALS_PER_TURN = 3    // 同一轮内自动审批连续拒绝 3 次
+MAX_RECENT_AUTO_REVIEW_DENIALS_PER_TURN  = 10    // 最近 50 次窗口内累计拒绝 10 次
+AUTO_REVIEW_DENIAL_WINDOW_SIZE           = 50     // → 触发 InterruptTurn，防「审批活锁」</code></pre>
+
+  <p>把这段注释和上面那句「压缩 = 给记忆窗口腾地方」接起来，Codex 的<strong>赌注</strong>就说穿了：<em>就算模型在原地打转，每转一圈也在往记忆窗口里塞字，迟早撑满 → 触发压缩 → token 掉下来 → 于是永远不会真的「无限」循环。</em>换句话说，它不去正面拦「打转」，而是靠「打转迟早会把窗口撑满、从而触发压缩」这个<em>副作用</em>来兜底。万一压缩本身反复失败（比如连摘要都生成不出来），代码会走错误分支 <code>break</code> 掉，而不是傻转下去。这是一种很聪明、但也很「间接」的前进保证。</p>
+
+  <p>那个 Guardian 熔断器是唯一的例外：在「自动审批」模式下（模型请求做某个危险动作、由一个自动审查者批或拒），如果同一轮里被<em>连续拒绝 3 次</em>、或最近 50 次里累计拒绝 10 次，就中断这一轮——防的正是上面说的那种活锁：模型反复请求、审查反复拒绝，两边都在忙，进度是零。但请注意，它拦的是「审批被反复拒」，不是「工具被反复无效调用」。</p>
+
+  <p>ClaudeCode 那边有一个<strong>流空闲看门狗</strong>，但<strong>默认关闭</strong>（要设 <code>CLAUDE_ENABLE_STREAM_WATCHDOG</code> 才开）：开了之后，90 秒收不到新数据块就中止流、退回非流式模式；默认只有一个「被动的停顿检测」（30 秒，仅打点上报，不干预）。<span class="src">src/services/api/claude.ts:1877-1879</span> Codex 的对应物则是<strong>始终开着</strong>的 <strong>SSE 空闲超时</strong>。这里补一句 <strong>SSE</strong> 是什么：开头讲过的「流式」——模型的回答一小片一小片往外推、就是你在 ChatGPT 里看到的「逐字往外冒」——落到具体协议上就叫 <strong>SSE（Server-Sent Events，服务端顺着一条长连接一段段往客户端推）</strong>。所以「SSE 空闲超时」的意思就是：<em>这条流多久没有新片段推过来</em>，就判它卡死了。Codex 把这个阈值设成 <code>DEFAULT_STREAM_IDLE_TIMEOUT_MS=300_000</code>（5 分钟）——这是 Codex 唯一的「流层卡死」看门狗。</p>
+
+  <div class="note">
+    <strong>结论：</strong>「防它原地打转」在两边都是<em>间接</em>实现。ClaudeCode 用一摞计数器把「打转」限制在有限次数内自然耗尽；Codex 赌「上下文迟早写满 → 触发压缩 → token 掉下来 → 不会真死循环」。谁都没在正面问「你是不是在重复自己」。「模型陷入反复无效工具调用」这件事，两边都<strong>不检测</strong>。要自己写 harness 的话，这是一块公认的空白地——但也别急着填，硬上限式的「一堆 3」虽然粗糙，却简单、可预测、不会误杀正在认真干活的模型。
+  </div>
+
+  <h2>⑥ 对话结构自愈：发出去之前先「修好」历史</h2>
+
+  <p>前面第 ① 节埋了个伏笔：每个 <code>tool_use</code> 必须有一个 id 相同的 <code>tool_result</code> 配对。这个规矩很硬——发给 API 的消息数组里，只要有一个 <code>tool_use</code> 没配上结果（或者反过来，有个结果找不到对应的调用），服务端就会返回 <code>400</code> 拒收，整个会话<strong>卡死在这一步、动弹不得</strong>。</p>
+
+  <p>问题是，现实里这种「配对损坏」经常发生：上一次请求崩在半路、某个工具执行到一半被中断、两处代码同时往对话历史里写消息、撞在了一起（<strong>竞态</strong>：两条并发的执行路径抢同一份数据，谁先谁后不确定，结果就可能写坏）……于是两个项目都加了一层「<strong>发送前自愈</strong>」——每次真正发 API 之前，先扫一遍历史，把损坏的配对修好。这一层处理了一大堆真实线上事故（源码里能看到 incident 编号）。</p>
+
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode · ensureToolResultPairing</span></h4>
+      <p>每次发 API 前修复：缺 <code>tool_result</code> 的，注入一条 <code>[Tool result missing due to internal error]</code> 占位；重复的 <code>tool_use</code> id（事故编号 CC-1212，即 ClaudeCode 内部给这个线上事故编的号）跨消息去重；孤儿 <code>tool_result</code> / <code>server_tool_use</code> 剥掉、补 <code>[Tool use interrupted]</code>。但有一个反直觉的选择：严格模式下它<strong>宁可抛错也不注入合成占位</strong>——因为它更担心这些假消息<em>污染训练数据</em>（事故编号 inc-4977）。</p>
+      <span class="src">src/utils/messages.ts:5133-5460</span>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex · normalize.rs</span></h4>
+      <p><code>ensure_call_outputs_present()</code> 扫历史，凡是有 <code>FunctionCall</code> 但缺配对 output 的，就合成一条 <code>output = "aborted"</code> 插进去；<code>remove_orphan_outputs()</code> 反向清理找不到调用的孤儿 output。妙处在于：合成 output 的 id 用一个固定命名空间的 <strong>UUID v5</strong> 派生（同样输入永远得到同样 id），<strong>保证跨重试 / 跨恢复稳定、不破坏 prompt 缓存</strong>（<strong>prompt 缓存</strong> = 服务端把你每次发过去的对话「历史前缀」缓存起来，重复的部分下次不再重算，能省时又省钱；正因如此，只要 id 一变、前缀就对不上，缓存就白费——下一段专门讲这件事）。</p>
+      <span class="src">codex-rs/core/src/context_manager/normalize.rs:18, 53, 145</span>
+    </div>
+  </div>
+
+  <p>两个细节值得单独记一下。第一，Codex 里清理孤儿 output 的函数叫 <code>error_or_panic</code>（<code>util.rs:92</code>）：<strong>debug 构建下直接 <code>panic!</code>——当场终止、把现场打印出来（就是 <code>assert</code> 失败时的那种「崩给你看」），release 构建下则只写一条 <code>error!</code> 日志、继续跑。</strong>这个写法在说：「孤儿 output 本不该出现，开发时我要它当场炸出来让我发现 bug；上线后我只能防御性地兜住、不能真崩」。第二，它用 UUID v5 稳定派生合成 id，是个很聪明的「prompt 缓存友好」设计——因为服务端会拿历史前缀做缓存，id 只要一变，缓存就失效、要重算，很贵。</p>
+
+  <p>而 ClaudeCode 在同一个问题上做了<em>相反</em>的价值取舍：它在严格模式下<em>宁可报错、也不注入合成占位</em>，因为它把「别用假数据污染将来的训练语料」看得比「这次请求能不能顺利发出」更重。<strong>同一个「配对损坏怎么办」的问题，两套价值观：一个求稳（补上假的、让请求能走），一个求净（宁可断、也不脏）。</strong></p>
+
+  <h2>⑦ 中断（Ctrl-C / ESC）：让人能随时喊停</h2>
+
+  <p>用户按键喊停，本质上也是一种「错误」——只不过是<em>人为</em>制造的。两边处理它的骨架都是「取消令牌 + 优雅收尾窗口 + 硬砍」，但键位分工和时限常量差别很大。</p>
+
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode</span></h4>
+      <p>底层是 <code>abortController.abort(reason)</code>（Web 标准的取消机制，可粗看成一个大家都在轮询的「取消旗标」）。<code>reason</code> 区分语义：<code>user-cancel</code> / <code>interrupt</code> / <code>background</code>。ESC = <code>chat:cancel</code>，先取消在途任务、再把还排在队列里等着发出的输入撤掉；Ctrl+C = <code>app:interrupt</code>，先中断，再<strong>双击（800ms 内）</strong>才退出；Ctrl+X Ctrl+K 是两段式（3s）杀子 agent。中断落地时会消费 <code>streamingToolExecutor.getRemainingResults()</code> 给已经发出的工具调用补上合成结果。关键是 <code>sleep</code> 本身是「响应中断」的——退避正在睡时你按 Ctrl-C，它立刻醒，不会被退避拖住。</p>
+      <span class="src">src/hooks/useCancelRequest.ts:87-266 · src/hooks/useExitOnCtrlCD.ts:45-95</span>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex</span></h4>
+      <p>入口是 <code>Op::Interrupt</code> → <code>abort_all_tasks</code>：先发 <code>cancellation_token.cancel()</code>（协作式取消——任务自己找机会收尾），给 <code>GRACEFULL_INTERRUPTION_TIMEOUT_MS=100</code>（只有 100ms！）的优雅窗口，超时就硬 <code>abort()</code> 掉那个 tokio 任务（tokio = 第 ④ 节说过的 Rust 异步运行时，「任务」就是它调度的一段后台异步工作）。发出 <code>TurnAborted</code> 事件之前会先 <code>flush_rollout()</code> 把中断标记<em>落盘</em>——<strong>rollout</strong> 是 Codex 给「这场会话的执行流水账」起的名字：每发生一件事（模型说了什么、调了哪个工具、结果如何、这一轮是不是被打断了）就往一个文件里追加一行，从头到尾按顺序记下来；<code>flush</code> 则是「把还攒在内存缓冲里、尚未写进文件的那几行，现在立刻写下去」。所以这句话的意思是：<em>先把「这一轮被人打断了」这件事写进流水账，再对外宣布中断</em>——顺序反了的话，一旦此刻进程挂掉，账上就会缺这一笔。这份流水账正是第 ⑧ 节「崩溃后还能接着来」的全部底气。<strong>TUI</strong>（Text User Interface，「文本用户界面」——纯用字符画在终端窗口里的那种交互界面：能上下滚、能高亮、能按键操作，但一个像素的图形都没有；你敲完 <code>codex</code> 之后看到的那一整块东西就是它）里的键位分工是：<strong>Esc = 中断当前这一轮</strong>，<strong>Ctrl-C = 分级中断 / 退出</strong>（双击退出目前是关的，<code>DOUBLE_PRESS_QUIT_SHORTCUT_ENABLED=false</code>，提示窗 1s）。</p>
+      <span class="src">codex-rs/core/src/tasks/mod.rs:67, 492, 834 · tui/src/chatwidget/interaction.rs:373</span>
+    </div>
+  </div>
+
+  <p>值得记的量级差：ClaudeCode 的双击退出窗口是 <strong>800ms</strong>、优雅收尾没有硬时限（它等的是 hook 预算——第 ① 节那条注释里说过，就是留给用户注册的钩子脚本跑完的时限）；Codex 的优雅窗口只有 <strong>100ms</strong>，之后立刻硬砍。两边的共同动作是：中断之后，都往历史里补一条合成结果 + 一段提示语（就是第 ② 节那条 <code>&lt;turn_aborted&gt;</code>），让<em>下一轮</em>的模型清楚「上次被打断了、命令可能只跑了一半」——又回到本页的主线：<strong>连「中断」这件事，最后落地的也是一段写给模型看的 prompt。</strong></p>
+
+  <h2>⑧ 崩溃恢复：恢复的是历史，不是内存</h2>
+
+  <p>最后一层，进程边界。如果 harness 自己崩了、或者被 kill 了，怎么办？两边有一条重要共识：<strong>恢复的是「持久化下来的对话历史」，不是「崩溃瞬间的内存执行状态」。</strong>正在跑的子进程、还没落盘的中间态，都会丢——靠合成占位 + 一段提示语让模型知情，然后从历史继续。</p>
+
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode · 偏「进程韧性」</span></h4>
+      <p><code>gracefulShutdown</code> 处理 SIGINT / SIGTERM / SIGHUP，还探测「孤儿 TTY」（终端没了）。关键：Node 里有两种「没人接住的错误」——<code>uncaughtException</code>（同步代码抛出的异常一路往上冒，没有任何 <code>try/catch</code> 接住）和 <code>unhandledRejection</code>（一个 <strong>Promise</strong> 失败了，却没人接住它带出来的错误；Promise 是什么，紧接在这个对照框下面讲）——ClaudeCode 对这两种都<strong>只记日志、不让进程崩</strong>。还有个「失败保险」定时器 <code>max(5s, hookBudget+3.5s)</code>（<code>hookBudget</code> 就是第 ① 节说的 hook 预算——留给钩子脚本跑完的那个时限；这里的意思是「先给足钩子的时间，再多留 3.5 秒余量」）——万一优雅退出自己卡住了，到点强制 <code>forceExit</code>，退出前贴心打印一行 <code>claude --resume &lt;id&gt;</code> 告诉你怎么接着来。恢复走 JSONL 抄本清洗（<strong>JSONL</strong> = 每行存一个 JSON 对象的纯文本文件，好处是能一行一行往后追加、不用回头改前面已经写下的内容；这里的「抄本」就是把整场对话逐条记下来的那份流水账），检测到中断会自动追加一句 <code>'Continue from where you left off.'</code>「从你上次停下的地方接着来」。</p>
+      <span class="src">src/utils/gracefulShutdown.ts:256-333, 414-426 · src/utils/conversationRecovery.ts:164-333</span>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex · 偏「持久化韧性」</span></h4>
+      <p><strong>没有</strong>进程内的 <code>catch_unwind</code> 去兜住 agent 主循环的 <code>panic</code>（<code>panic</code> 就是上一段说的「当场崩给你看」；<code>catch_unwind</code> 是 Rust 里把它拦下来、不让它掀翻整条线程的机制，位置相当于在主循环外面套一层 <code>try/catch</code>）——循环一死就是 <code>InternalAgentDied</code>，线程无法自动复活，它<em>不假装</em>能救。它的底气来自「每一步都落盘」：<code>RolloutRecorder</code> 把每一条记录持续追加进 <code>~/.codex/sessions/rollout-*.jsonl</code>（JSONL 就是上面 ClaudeCode 那栏解释过的「每行一个 JSON 对象、能一直往后追加」的文件），另有 SQLite 做索引。<code>codex resume/fork</code> 时逐条回放、重建历史，重建过程同样跑第 ⑥ 节那套规范化补 <code>aborted</code>。</p>
+      <span class="src">codex-rs/rollout/src/recorder.rs:84 · core/src/session/rollout_reconstruction.rs</span>
+    </div>
+  </div>
+
+  <p>下面这段是 ClaudeCode 的「失败保险」定时器。<strong>TS 语法点：</strong><code>setTimeout(回调, 毫秒, 额外参数…)</code> 是「过 N 毫秒之后，执行这个回调函数」；开头那个 <code>code =&gt; { … }</code> 就是这个回调——它是<strong>箭头函数</strong>：就地写出来的一个没有名字的小函数，箭头左边的 <code>code</code> 是它的参数、右边花括号里是函数体。（这种「就地写出来的匿名小函数」在很多语言里叫 lambda，是同一个东西。）它被当成参数交给 <code>setTimeout</code> 存着，时间一到才由运行时反过来调用它，而末尾那个 <code>exitCode</code> 就是到时候传给参数 <code>code</code> 的值。<code>.unref()</code> 是 Node 特有的：告诉运行时「别为了等这个定时器而不肯退出」。</p>
+
+  <pre><code>// src/utils/gracefulShutdown.ts:417-426 —— 优雅退出万一卡住，这个定时器兜底强退
+failsafeTimer = setTimeout(code =&gt; {
+  cleanupTerminalModes();   // 把终端模式恢复正常，别让用户的终端瞎掉
+  printResumeHint();        // 打印 `claude --resume &lt;id&gt;`
+  forceExit(code)           // 强制退出
+}, Math.max(5000, sessionEndTimeoutMs + 3500), exitCode)
+failsafeTimer.unref()</code></pre>
+
+  <p>两条路的差别，说到底是气质不同：ClaudeCode 更「进程韧性」——顶层异常我先兜住不崩、退出还有保险定时器、临走告诉你怎么 resume；Codex 更「持久化韧性」——我不假装能兜住 panic，但我保证每一步都落了盘，崩了下次 <code>resume</code> 就能重放。但殊途同归：恢复出来的历史里，那些半途而废的工具调用都被补成了 <code>aborted</code> / 占位符，配对合法，模型能接着往下想。</p>
+
+  <p>还有一件事是<strong>两边都不做</strong>的，单独点出来：<strong>自动重启进程、接着往下跑</strong>——也就是「agent 进程一崩，立刻有个东西把它重新拉起来、从断点继续干活」。它们都没有这个能力：崩了就是崩了，得由人（或者外面的部署环境）来发起下一次 <code>resume</code>。</p>
+
+  <div class="note">
+    <strong>那「外面有个东西守着、崩了替它重启」这条路存在吗？存在，但不属于本页。</strong>顺手交代一下它长什么样，免得你以为是漏讲了。把 agent 重新拉起来这件事，通常由<em>比 agent 更外面一层的部署形态</em>来做，常见两种：<br><br>
+    · <strong>SDK 形态</strong>：不把 ClaudeCode 当命令行工具用，而是把它当成一个<strong>库</strong>、嵌进你自己写的程序里去调用。这样一来，「agent 挂了要不要重来一次」就由你自己那个程序的循环说了算——重启逻辑在<em>你</em>手里，不在 harness 里。<br><br>
+    · <strong>bridge / gateway 形态</strong>：把 agent 架在一个<strong>常驻的网关服务</strong>后面，由网关来管 agent 进程的生死——进程一挂，网关负责重新拉起一个新的，并把之前的会话 <code>resume</code> 回来。<br><br>
+    两种都是在 agent <strong>外面</strong>再套一层看门的东西。而本页从头到尾讲的，是 agent <strong>自己这一层</strong>怎么容错，所以这条岔路点到为止。
+  </div>
+
+  <h2>确切常量对照</h2>
+
+  <p>把两个项目在本页涉及的关键常量放在一张表里，方便对照记忆。</p>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>维度</th><th>ClaudeCode</th><th>Codex</th></tr></thead>
+      <tbody>
+        <tr><td>退避基数</td><td>500ms</td><td>200ms（传输层与单轮层同）</td></tr>
+        <tr><td>退避公式</td><td><code>min(500·2ⁿ⁻¹, 32000)</code> + 0~25% 抖动</td><td><code>200·2ⁿ⁻¹</code> + ±10% 抖动，无单次封顶</td></tr>
+        <tr><td>重试次数</td><td>默认 10（env 可改），最多 11 次尝试</td><td>传输 4 / 流 5，用户可配硬顶 100</td></tr>
+        <tr><td>429 处理</td><td>仅非订阅用户重试</td><td>传输层不重试（<code>retry_429=false</code>），升为语义错误</td></tr>
+        <tr><td>容量 / 过载连续上限</td><td><code>MAX_529_RETRIES = 3</code></td><td><code>ServerOverloaded</code> 直接不可重试</td></tr>
+        <tr><td>流空闲超时</td><td>90_000ms（<strong>默认关</strong>，需 env 开）；被动停顿检测 30s 仅打点</td><td>300_000ms（5min，<strong>始终开</strong>）</td></tr>
+        <tr><td>shell 默认超时</td><td><code>120_000</code>（2min），上限 <code>600_000</code>（10min）</td><td><code>10_000</code>（10s）</td></tr>
+        <tr><td>取消宽限</td><td>SIGTERM → treeKill(SIGKILL)</td><td><code>CANCELLATION_TERMINATION_GRACE_PERIOD = 50ms</code></td></tr>
+        <tr><td>IO 防卡死看门狗</td><td>file 模式 sizeWatchdog（防写爆盘）</td><td><code>IO_DRAIN_TIMEOUT_MS = 2_000</code>（防管道阻塞）</td></tr>
+        <tr><td>中断优雅窗口</td><td>hook 预算（无固定值）；双击退出 800ms</td><td><code>GRACEFULL_INTERRUPTION_TIMEOUT_MS = 100</code>；退出提示 1s</td></tr>
+        <tr><td>双击退出</td><td>启用（800ms 内二次）</td><td><code>DOUBLE_PRESS_QUIT_SHORTCUT_ENABLED = false</code></td></tr>
+        <tr><td>输出升配上限</td><td><code>ESCALATED_MAX_TOKENS = 64_000</code></td><td>—</td></tr>
+        <tr><td>恢复 / 续写上限</td><td>PTL / max-tokens / autocompact 均 = <strong>3</strong>；结构化输出 = 5</td><td>无单轮上限</td></tr>
+        <tr><td>「重复失败」熔断</td><td>autocompact 连续失败 3 次熔断</td><td>Guardian：连续 3 / 窗口 50 内 10 次 → 中断这一轮</td></tr>
+        <tr><td>语义级循环检测</td><td><strong>无</strong></td><td><strong>无</strong></td></tr>
+        <tr><td>UI 错误文案上限</td><td>—</td><td><code>ERROR_MESSAGE_UI_MAX_BYTES = 2048</code></td></tr>
+        <tr><td>崩溃兜底</td><td>顶层异常不崩 + 失败保险 forceExit</td><td>无 <code>catch_unwind</code>，靠 JSONL rollout + resume</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2>如果我自己写 harness，从这一页能内化什么</h2>
+
+  <ol>
+    <li><strong>把错误当 prompt 写，别当日志甩。</strong>失败文本是模型的下一条输入——语气、结构、给不给「怎么继续」的指令，都会实打实改变模型的下一步行为。ClaudeCode 的「no apology, no recap」和 Codex 的 <code>&lt;turn_aborted&gt;</code> 指导语，都是在用错误措辞做 prompt 工程。最低限度：把工具错误包成一个带明确「失败信号」的结构（<code>is_error</code> / <code>success:false</code>），别把裸 <code>stderr</code> 一甩了事。</li>
+    <li><strong>按「离模型多远」分层容错。</strong>近模型 → 喂回继续；近进程 → 记录退出；中间是重试。这个心智模型让每一类错误都有明确归属，不会所有错误挤在同一个 <code>try/catch</code> 里乱成一锅。</li>
+    <li><strong>发送前修复对话结构。</strong>缺失 / 重复 / 孤儿的 <code>tool_use</code> ↔ <code>tool_result</code> 配对会直接 400 死锁，把会话卡死。做一层「发前自愈」（补占位、去重、剥孤儿）——这是最容易被忽略、又最致命的一层。Codex 用稳定 UUID v5 派生合成 id 来保 prompt 缓存，是值得抄的小聪明。</li>
+    <li><strong>指数退避 + 抖动是底线，但要想清楚 429。</strong>限流该不该本地重试，取决于它是「瞬时抖动」还是「服务端明确拒绝的终态」。Codex 直接把 <code>UsageLimitReached</code> 标成不可重试，比盲目退避更省钱、也更诚实。</li>
+    <li><strong>警惕死亡螺旋。</strong>「错误 → hook 注入 token → 重试 → 再错误」能烧掉成千上万次 API 调用（ClaudeCode 的注释就是血泪）。凡是「失败后还要再调一次模型」的路径（会话结束前的 stop hook、临时触发的 reactive compact），都要配单发闸和连续失败熔断器。</li>
+    <li><strong>前进保证是这两个成熟 harness 都留白的地方。</strong>它们都没有语义级循环检测，只有间接闸门（计数、超时、压缩、熔断）。想做得更好，「检测模型是否在重复同一个无效动作、并主动干预」是一块真实的空白——但也别高估它：硬上限式的「一堆 3」虽然粗，却简单、可预测、不会误杀正在认真干活的模型。</li>
+    <li><strong>恢复 = 重放历史，不是恢复内存态。</strong>把每一步落盘（JSONL / 抄本），崩溃后重放 + 规范化补齐半途状态，比试图在进程内 <code>catch_unwind</code> 续跑现实得多。正在跑的子进程注定会丢，用一条提示语让模型知情就够了。</li>
+  </ol>
+
+  <div class="rel">
+    <h4>相关</h4>
+    <ul>
+      <li><a href="../concepts/02-agent-loop.html">02 · Agent Loop</a></li>
+      <li><a href="../concepts/07-termination-human.html">07 · Termination & Human</a></li>
+      <li><a href="../deep-dives/q7-process-control.html">Q7 · 过程管控</a></li>
+    </ul>
+  </div>
+
+  <div class="foot">
+    源码分析基于 <a href="https://github.com/Rito-w/ClaudeCode">Rito-w/ClaudeCode</a> 与 <a href="https://github.com/openai/codex">openai/codex</a>。
+  </div>
+
+</div>
+</body>
+</html>

@@ -1,0 +1,997 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>上下文压缩的 prompt 长什么样？ · WTFisHarness</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<div class="wrap">
+
+  <nav class="nav">
+    <a href="../index.html" class="home">WTFisHarness</a>
+    <a href="../index.html#foundations">前置知识</a>
+    <a href="../index.html#concepts">九大组件</a>
+    <a href="../index.html#deep">专项深挖</a>
+    <a href="../graph.html">关系图</a>
+    <span class="spacer"></span>
+    <a href="https://github.com/Rito-w/ClaudeCode">ClaudeCode</a>
+    <a href="https://github.com/openai/codex">Codex</a>
+  </nav>
+
+  <div class="crumb"><a href="../index.html#deep">专项深挖</a> / q4 · compaction-prompt</div>
+
+  <h1>上下文压缩的 prompt 长什么样？</h1>
+  <p class="lede">先讲个场景。你跟一个助手结对写代码，聊了三个小时——它读了十几个文件、跑了几十条命令、改错又改回来。可这个助手有个要命的毛病：<strong>它自己没有记忆</strong>。每次你说一句话，程序都得把"到目前为止发生过的整段对话"重新完整地念给它听一遍，它才知道自己是谁、在干嘛。它是个纯函数：输入是整段历史，输出是下一句话（<a href="../foundations/f2-how-llm-is-called.html">前置2 讲过</a>）。<br><br>问题来了：这段"念给它听"的历史有<em>硬上限</em>。念到一定长度，API 直接把请求打回来——不是变慢、不是变笨，是<strong>报错、这一轮彻底跑不动</strong>。三个小时的会话，撞上限太容易了。于是两个 <a href="../foundations/f1-what-is-agent-harness.html">harness</a>（让模型真能干活的那层"身体 + 环境"）都得在快撑爆之前动手：<strong>把前半段对话压成一段摘要，用摘要替换掉原文，再接着往下跑。</strong>真正驱动这一步的，是一段专门发给模型的 prompt——ClaudeCode 那段近 4KB，写成一份九段式说明书；Codex 那段只有 7 行，像张便条。这一页把两段真实原文都贴出来，说清它们丢什么、留什么、压完怎么拼回去，以及为什么两家差这么多。</p>
+
+  <div class="key">
+    <span class="l">直接回答</span>
+    <strong>ClaudeCode 的压缩 prompt 是一篇近 4KB 的九段式结构化摘要说明书</strong>，把"不能丢的东西"写死成 9 个固定小节（外加一个 <code>&lt;analysis&gt;</code> 草稿块、逐字引用的硬要求、首尾双重"禁止调工具"）；<strong>Codex 的压缩 prompt 是一段 7 行的极简交接便条</strong>，只列 4 个 bullet、要求"简洁"。两者哲学正好相反：ClaudeCode 把复杂度全压进 <em>prompt</em>，让模型产出一份连人都读得懂的详尽日志；Codex 把"绝不能丢的东西"交给 <em>Rust 代码</em>兜底，prompt 只负责把中间那堆推理压成一张便条。
+  </div>
+
+  <div class="note">
+    <strong>读这一页需要的底子，下面那节会当场补齐，不用先去别处补课。</strong>想要更系统的铺垫：<a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 怎么被调用</a> 讲透了"模型没记忆、每次都要把整段对话重发"和 token / context window / system prompt / tool_use 这套词汇；<a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · TS / Rust 语法速览</a> 把这两门语言里的常见写法列成了一张对照表。不过就算这两页都没看：<strong>本页贴的每一段 TS / Rust 代码后面，都紧跟一段逐句的白话翻译</strong>，语法不熟也能跟着读懂每段代码在干什么；每一个术语第一次出现，也都会当场解释一句，不会让人悬着往下读。
+  </div>
+
+  <p>先给个方向感。下面这张图想说的是：两条压缩流水线的骨架其实一模一样，分歧只在中间"生成摘要"那一步用什么 prompt，以及最后"拼回历史"时代码替我们守住了什么。</p>
+
+  <figure>
+    <svg viewBox="0 0 800 165" role="img" aria-label="压缩流水线的共同骨架">
+      <defs>
+        <marker id="q4a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+      <g class="arrow">
+        <path d="M172 66 L206 66" marker-end="url(#q4a1)"/>
+        <path d="M382 66 L416 66" marker-end="url(#q4a1)"/>
+        <path d="M572 66 L606 66" marker-end="url(#q4a1)"/>
+        <path class="dashed" d="M685 90 L685 128 Q685 140 665 140 L115 140 Q95 140 95 128 L95 90" marker-end="url(#q4a1)"/>
+      </g>
+      <g>
+        <rect class="box" x="22" y="44" width="150" height="44" rx="6"/>
+        <text class="lbl" x="97" y="70" text-anchor="middle">① 触发阈值</text>
+
+        <rect class="box-hi" x="206" y="44" width="176" height="44" rx="6"/>
+        <text class="lbl-hi" x="294" y="66" text-anchor="middle">② 生成摘要</text>
+        <text class="cap" x="294" y="81" text-anchor="middle">一次 LLM turn · 这里放 prompt</text>
+
+        <rect class="box" x="416" y="44" width="156" height="44" rx="6"/>
+        <text class="lbl" x="494" y="70" text-anchor="middle">③ 拼回新历史</text>
+
+        <rect class="box" x="606" y="44" width="158" height="44" rx="6"/>
+        <text class="lbl" x="685" y="70" text-anchor="middle">④ 续跑</text>
+
+        <text class="cap" x="390" y="158" text-anchor="middle">上下文再次逼近阈值，就再压一次</text>
+      </g>
+    </svg>
+    <figcaption>共同骨架：分歧集中在第 ② 步的 prompt、和第 ③ 步代码保留了什么。（"turn" = 一轮"发请求 → 拿回应"）</figcaption>
+  </figure>
+
+  <h2>开始之前：四个绕不开的词</h2>
+
+  <p>这一页后面会反复砸出 13,000、20,000、90%、17,387 这样的数字，全都以 <strong>token</strong> 为单位。要是脑子里没有"13,000 tokens 到底是多少东西"的实感，后面所有阈值的讨论就只剩下抽象刻度了。所以先花几分钟，把四个词彻底钉死——它们的关系其实很简单：</p>
+
+  <ul>
+    <li><strong>token</strong> —— 量词（"多少东西"怎么数）；</li>
+    <li><strong>context window</strong> —— 容器（一次最多能装多少 token）；</li>
+    <li><strong>system prompt</strong> —— 永远占着容器开头那一截、每轮都得重发的固定内容；</li>
+    <li><strong>tool_use / tool_result</strong> —— 把容器撑爆的头号元凶。</li>
+  </ul>
+
+  <h3>token：模型眼里的"字数单位"</h3>
+
+  <p>模型不按字符读文本，也不完全按单词读——它按 <strong>token</strong> 读。文本进模型之前，先被一个叫 <em>tokenizer</em> 的东西切成一串小片段，每个片段就是一个 token。</p>
+
+  <p><strong>打个比方：</strong>这就是编译原理里的<em>词法分析</em>。编译器前端把源码切成一串 token 喂给 parser，tokenizer 把文本切成一串 token 喂给模型，是同一个动作、连名字都一样：</p>
+  <pre><code>// 编译器前端的那一步：
+std::vector&lt;Token&gt; tokens = lexer.tokenize("int x = 1;");
+
+// 模型前面这一层，长得几乎一模一样：
+std::vector&lt;int&gt; tokens = tokenizer.encode("def login(user, password):");
+// tokens ≈ { 750, 6404, 7, 1355, 11, 3636, 2599 }   ← 模型真正读到的东西
+// 长度是 7 —— 这个 7，就是「这句话花了多少 token」</code></pre>
+  <p>唯一的区别是切法的依据：lexer 按语法规则切，tokenizer 按"哪些片段在语料里常一起出现"统计着切，所以切出来的边界看着有点怪（单词前面的空格会被并进 token 里，长单词会被拦腰截断）。记住一句就够：<strong>token = 模型的最小输入单位，也是计费单位、也是"地方"</strong>。<span class="src">前置2 有更细的拆解：<a href="../foundations/f2-how-llm-is-called.html">f2 · 插播一分钟：token 到底是什么</a></span></p>
+
+  <p>下面这张换算表是为了对后文那些数字<em>有点手感</em>。ClaudeCode 源码里估算 token 用的经验值就是"英文 4 个字符 ≈ 1 token"，甚至有个常量直接叫 <code>CHARS_PER_TOKEN</code>：</p>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>token 数</th><th>大概是多少东西</th><th>在本页哪里出现</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>1</strong></td><td>约 4 个英文字符（≈ 0.75 个英文单词）；一个汉字约占 1～2 个 token</td><td>—</td></tr>
+        <tr><td><strong>1,000</strong></td><td>约 4,000 英文字符 ≈ 一页半 A4 的英文；或六七百个汉字</td><td>—</td></tr>
+        <tr><td><strong>13,000</strong></td><td>约一个 <strong>1000 行的源文件</strong>；或八千到一万个汉字（二三十页 A4）</td><td>ClaudeCode 的触发缓冲</td></tr>
+        <tr><td><strong>17,387</strong></td><td>比一个千行源文件还长一点——这是实测出来的"最长的那种压缩摘要"</td><td>摘要长度的实测上界。后文管这个数叫 <strong>p99.99</strong>：把一万次压缩产出的摘要长度从小到大排一遍，取第 9,999 名那个值——也就是"一万次里最多只有一次会超过它"的那条线</td></tr>
+        <tr><td><strong>20,000</strong></td><td>约一个半千行源文件</td><td>给摘要输出预留的空间</td></tr>
+        <tr><td><strong>200,000</strong></td><td>约 <strong>15～20 个千行源文件</strong>——这就是一个典型 context window 的全部家当</td><td>窗口本身</td></tr>
+        <tr><td><strong>372,000</strong></td><td>Codex 给 gpt-5.6 系列配的窗口，约 30 个千行源文件</td><td>models.json</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>看完这张表，几个判断就变得直观了：一次 <code>Read</code> 读个大文件，轻轻松松几千 token 进去了；读上十几个文件、再跑几十条命令把输出贴回来，20 万的窗口是真的会满的。而"给摘要输出预留 20,000"——那是<strong>整整一个半源文件的地方</strong>，一点都不小气。</p>
+
+  <h3>context window：一次能读进去多少 token 的硬上限</h3>
+
+  <p><strong>context window（上下文窗口）</strong>就是"这个模型一次最多能读进去多少 token"的那个硬上限。超了会怎样？不会截断、不会降级，是 API 当场把请求<em>拒收</em>、返回一个错误。</p>
+
+  <p><strong>打个比方：</strong>它像一个<strong>定长的缓冲区</strong>——可以往里塞东西，但塞过头不是"覆盖旧数据"，而是直接报错。而且它<em>不是</em>只装对话历史：<strong>系统提示词（system prompt）、所有工具的说明书（schema）、每次工具执行的输出，全都挤在这一个缓冲区里。</strong>（这句话里那两个还没解释的词——system prompt 和 schema——正是下一小节要讲的东西。）</p>
+
+  <p>整个上下文压缩机制存在的唯一理由，就是<strong>不要撞上这堵墙</strong>。撞上之后的那个错误，在 ClaudeCode 源码里有个名字叫 <code>PROMPT_TOO_LONG</code>（后文简称 <strong>PTL</strong>），在 Codex 里叫 <code>ContextWindowExceeded</code>——你会看到两边都在用各种手段拼命躲开它。</p>
+
+  <h3>system prompt：永远排在最前面的那段"规矩"</h3>
+
+  <p>上一段那句"它不是只装对话历史"里，藏着一个全站都会反复用到、却经常被默认成"不用解释"的词。这一节把它一次讲透，因为<strong>本页后面至少有三个地方离了它就说不清</strong>：prompt cache、prefill 基线（后面会正经讲，指的就是"每轮请求开头那段一字不变的内容"）、以及 Codex 的 <code>initial_context</code>。</p>
+
+  <p>回忆一下 <a href="../foundations/f2-how-llm-is-called.html">前置2</a> 里那个请求体：发给模型的一次 API 请求，说到底就是一包 JSON，大致长这样——</p>
+
+  <pre><code>{
+  "model":  "claude-opus-4-6",
+
+  "system": "You are Claude Code, Anthropic's official CLI for Claude.\n
+             你要遵守以下规矩：……\n
+             当前工作目录: /home/me/proj   当前分支: main\n
+             &lt;项目根目录 CLAUDE.md 的内容&gt;……",     // ★ 这一整块，就叫 system prompt
+
+  "tools":  [ { "name": "Read",
+                "description": "读一个文件的内容……",
+                "input_schema": { "file_path": "string" } },   // ★ 每个工具一份「说明书」= schema
+              { "name": "Bash",  ... }, ... ],
+
+  "messages": [ /* 整段对话历史：user / assistant / tool_result 一条条排下来 */ ]
+}</code></pre>
+
+  <p>三件事，一次说清：</p>
+  <ul>
+    <li><strong>它是什么内容？</strong>模型的"出厂设定 + 规矩 + 环境简报"。典型内容：你是谁（"你是一个命令行编码助手"）、你必须遵守哪些行为准则、当前工作目录和 git 分支是什么、项目自带的 <code>CLAUDE.md</code>（项目级的规矩文件）写了些什么。<strong>它不是对话，是背景板。</strong></li>
+    <li><strong>谁写进去的？</strong><em>harness 写的，不是你。</em>你在聊天框里敲的字进的是 <code>messages</code> 数组，不是这里。（你能间接影响它——比如往 <code>CLAUDE.md</code> 里写东西——但真正把这一整段拼出来的，永远是程序。）</li>
+    <li><strong>起什么作用？</strong>它排在整包输入的<strong>最前面</strong>，模型每一轮都会重新从头读一遍。因为模型没有记忆，这段规矩<strong>每一轮都必须原样重发</strong>——不发它就忘了自己是谁。</li>
+  </ul>
+
+  <p><strong>打个比方：</strong>把 system prompt 想成<em>一份全局只读配置 + 一个每次编译都自动带上的固定头文件</em>：每次请求都原样带上、内容基本不变，正文（对话历史）跟在它后面。而 <code>tools</code> 里的 <strong>schema</strong>，本质就是<em>函数声明 + 文档注释</em>——告诉模型"有这么个函数，叫 Read，参数是个 string 型的 file_path，它能替你读文件"。模型看着这份声明，决定要不要"申请调用"它。</p>
+
+  <p>下面三条现在记住，本页后面全都要用：</p>
+  <ol>
+    <li><strong><code>system</code> + <code>tools</code> 加起来，就是整包输入的"开头那一截"，而且轮轮不变。</strong>——讲 prompt cache 时，这一点是全部要害所在。</li>
+    <li><strong>它实打实占 context window。</strong>系统 prompt 几千 token、工具说明书上万 token 都很常见，你一个字还没说，窗口已经被啃掉一大口。</li>
+    <li><strong>压缩压不到它。</strong>压缩动的是 <code>messages</code> 里的对话历史；<code>system</code> 和 <code>tools</code> 那两块是每轮由程序重新拼出来的，压缩根本管不着，也不需要管——它们本来就不会随着聊天变长。（Codex 里那个 <code>initial_context</code> / <code>world_state</code> 干的就是"每轮重新拼开头这一截"的活，后面会看到。）</li>
+  </ol>
+
+  <h3>tool_use / tool_result：模型"调用工具"到底发生了什么</h3>
+
+  <p>这一页会大量出现 <code>tool_use</code> 和 <code>tool_result</code>，得知道它们具体长什么样。<strong>最关键的一点先说：模型自己什么也执行不了。</strong>它不能读文件、不能跑命令、不能碰你的磁盘——它只会输出文本。所谓"模型调用了 Read 工具"，实际发生的是：<strong>模型在回复里吐出一个结构化的"申请"，harness 看到这个申请，替它去执行，再把执行结果作为下一条消息塞回去。</strong>这就是 <a href="../foundations/f1-what-is-agent-harness.html">前置1</a> 里那道承重墙：<em>模型只产生意图，不产生效果。</em></p>
+
+  <p>落到 API 的消息数组上，一来一回是这样两条消息：</p>
+  <pre><code>// ① 模型吐出来的（注意：它并没有真的读文件，只是"提了个申请"）
+{
+  "role": "assistant",
+  "content": [
+    { "type": "text", "text": "我看一下这个文件。" },
+    { "type": "tool_use",
+      "id":    "toolu_01A...",                    // 这次申请的编号
+      "name":  "Read",                            // 想调哪个工具
+      "input": { "file_path": "/src/main.cc" } }  // 参数
+  ]
+}
+
+// ② harness 真的去读了盘，把结果作为下一条消息塞回历史
+{
+  "role": "user",                                 // ← 角色是 user，但这不是人打的字！
+  "content": [
+    { "type": "tool_result",
+      "tool_use_id": "toolu_01A...",              // 跟上面那条申请靠 id 配对
+      "content": "#include &lt;cstdio&gt;\n..." }        // 文件的真实内容
+  ]
+}</code></pre>
+
+  <p>两个细节后面会反复用到，先记住：</p>
+  <ul>
+    <li><strong><code>tool_result</code> 顶着 <code>user</code> 这个角色，但它不是人说的话。</strong>API 的消息数组里只有 system / user / assistant 三种角色，工具结果没地方放，就挂在 user 名下了。所以后面 ClaudeCode 的 prompt 里会特意写"列出所有<em>不是</em> tool_result 的 user 消息"——意思是：只把人真正说过的话留下来。</li>
+    <li><strong><code>tool_use</code> 和 <code>tool_result</code> 必须成对出现。</strong>id 一一配对，缺了任何一半，API 都会报错。所以后面你会看到：需要从历史里删消息时，两个项目都是<strong>整组整组地删</strong>，绝不敢从中间切一刀——切出一个配不上对的 <code>tool_use</code>，请求当场就废了。</li>
+  </ul>
+
+  <p>顺带把"为什么会撑爆"这件事对上号：一次 <code>Read</code> 的 <code>tool_result</code> 就可能是几千 token，一次 <code>Bash</code> 跑测试的输出也可能是几千 token。三小时下来几十次工具调用，<strong>撑爆窗口的从来不是你打的那几百个字，而是这几十条工具输出。</strong>后面讲 micro-compaction 时，你会看到这个观察直接变成了一手很划算的优化。</p>
+
+  <p>好，词汇备齐了。下面进正题。</p>
+
+  <h2>一、先看两段 prompt 原文</h2>
+
+  <h3><span class="tag tag-cc">ClaudeCode</span> 禁工具外壳 + 九段模板</h3>
+
+  <p>压缩 prompt 全在一个文件里，导出了 3 个<em>变体</em>——同一套 prompt 的三种版本，分别对付"压全部 / 只压最近一段 / 只压最前面一段"这三种情形。但三个变体都由同一套"无工具外壳 + 结构化说明 + 例子"拼成。</p>
+  <span class="src">claudecode-src/src/services/compact/prompt.ts（374 行）</span>
+
+  <p><strong>(A) 无工具外壳。</strong>放在最前面的一段叫 <code>NO_TOOLS_PREAMBLE</code>，它反复叮嘱模型："这一轮只许吐文字，别去调工具"。（这里的"工具"就是上面刚讲的那套机制里的 Read、Bash、Grep——模型能<em>申请</em>调用，但得由 harness 代劳。）</p>
+  <pre><code>CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.
+
+- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.
+- You already have all the context you need in the conversation above.
+- Tool calls will be REJECTED and will waste your only turn — you will fail the task.
+- Your entire response must be plain text: an &lt;analysis&gt; block followed by a &lt;summary&gt; block.</code></pre>
+  <span class="src">prompt.ts:19-26</span>
+
+  <p>放在最末尾再强调一遍的 <code>NO_TOOLS_TRAILER</code>：</p>
+  <pre><code>REMINDER: Do NOT call any tools. Respond with plain text only — an &lt;analysis&gt;
+block followed by a &lt;summary&gt; block. Tool calls will be rejected and you will fail the task.</code></pre>
+  <span class="src">prompt.ts:269-272</span>
+
+  <p><strong>为什么同一句话要在首尾各说一遍？</strong>这背后有个挺精彩的故事——但要讲明白，得先铺三块看上去互不相干的背景。</p>
+
+  <div class="note">
+    <strong>先给张路线图，省得读到一半不知道自己在哪儿。</strong>接下来三个小节各讲一件事，都很短：<br><br>
+    · <strong>背景一 · fork</strong> —— 生成摘要的那次调用，不是新开一个干净会话，而是从当前主会话"叉"出来的。<br>
+    · <strong>背景二 · prompt cache</strong> —— 之所以要"叉"，是为了省钱；而省钱的代价，是它<em>被迫</em>原样继承了一整套东西。<br>
+    · <strong>背景三 · maxTurns: 1</strong> —— 这次调用只有一轮机会，这一轮吐不出摘要，就没有摘要了。<br><br>
+    这三件事<em>单独看都很合理</em>，凑到一块儿却会撞出一场具体的事故。事故长什么样、多大概率发生，第四个小节揭晓。
+  </div>
+
+  <h4>背景一：fork —— 压缩<em>不是</em>新开一个干净会话</h4>
+
+  <p>直觉上你会以为：要生成摘要，就新开一个干净的请求，把历史贴进去，说一句"请总结"。<strong>ClaudeCode 不是这么干的。</strong>它是从当前这个主会话"<em>叉</em>"出一个子调用去问模型——源码里这个动作叫 <strong>fork（分叉）</strong>，函数叫 <code>runForkedAgent</code>。</p>
+
+  <p>叉出去的这次调用，请求参数跟主会话<strong>逐字对齐</strong>：同一个 system prompt、同一份工具清单、同一个模型、同一段消息前缀，只在最后追加一条"请你按下面的模板总结"。<span class="src">compact.ts:1188</span></p>
+
+  <p>注意这个反常识的点：<strong>它故意把父会话那一整套工具定义也原样继承了过去</strong>——明明这一轮压根不想让模型调工具，却还把 Read / Bash / Grep 的说明书全摆在它眼前。为什么要这么自找麻烦？答案在背景二。</p>
+
+  <h4>背景二：prompt cache —— 那个"故意"的原因</h4>
+
+  <p><strong>prompt cache（提示缓存）</strong>是模型 API 的一个省钱省时机制：如果这次请求的<em>开头一大段</em>跟上次<strong>逐字节完全一样</strong>，服务端就能直接复用上次算好的中间结果，这部分几乎不重复计算、计费也便宜一个数量级。</p>
+
+  <p>为什么它这么要紧？算笔账就懂了：一段三小时的会话历史动不动十几万 token，每轮都全价重算一遍，是<em>不可接受</em>的——又慢又贵。所以 harness 拼命想让每一轮请求都命中这个缓存。</p>
+
+  <p>而命中的条件很苛刻：<strong>请求的开头必须一个字都不能差。</strong>回忆刚才 system prompt 那节让你记住的第 1 条——<em>开头那一截正好是 system prompt + 工具定义</em>。所以：<strong>fork 出去的压缩调用要想蹭上父会话的缓存，就必须把父会话那套工具定义原样继承过来，改一个字都不行。</strong>否则缓存键对不上，十几万 token 全价重算，一分钱都省不下。</p>
+
+  <p>这就是背景一里那个"故意"的全部原因：<em>不是它想让模型看见工具，是它不敢把工具拿掉。</em><span class="src">前置2 里有 prompt cache 和 KV cache 的完整版：<a href="../foundations/f2-how-llm-is-called.html#cache">f2 · prompt caching</a></span></p>
+
+  <h4>背景三：maxTurns: 1 —— 只有一次机会</h4>
+
+  <p>这次压缩调用被参数限死成"只准输出一轮"（<code>maxTurns: 1</code>）。<strong>摘要要么这一轮吐出来，要么就没有。</strong>没有第二次机会，也没有"再问它一遍"。</p>
+
+  <h4>三块背景撞在一起：那 2.79% 的车是怎么翻的</h4>
+
+  <p>好，现在把三块拼起来。<strong>先用一句话把刚才那三节各自唤醒一下，不用往回翻：</strong>压缩调用是从主会话<em>叉</em>出来的（背景一）；为了蹭上缓存，它<em>被迫把父会话的全套工具原样带在身上</em>（背景二）；而它<em>只有一轮</em>输出机会（背景三）。</p>
+
+  <p>请顺着这条链读一遍——每一步我都标了它来自哪块背景：</p>
+
+  <ol>
+    <li><strong>（因为背景二，要蹭缓存）</strong>压缩这一轮的请求里，<em>全套工具的说明书还明晃晃地挂在开头</em>：Read、Bash、Grep 一个不少，模型全看得见。</li>
+    <li><strong>（可是这一轮的目的）</strong>我们只想要一段纯文字摘要。所以 prompt 里写着"别调工具"，而且程序会真的<em>拒收</em>任何工具调用。</li>
+    <li><strong>（而按背景三）</strong>模型只有<em>一轮</em>。</li>
+    <li><strong>于是坑就成型了：</strong>某些"会自己先想一会儿再回答"的新模型（Sonnet 4.6 及以后），眼前摆着满桌子的工具，有时候真的会伸手去调一个——尽管 prompt 尾巴上已经写了"别调"。<em>尾巴上那句话，劲儿不够。</em></li>
+    <li><strong>后果是灾难性的：</strong>它这一伸手，程序当场拒收（这轮不许调工具），而它<em>唯一的那一轮已经用掉了</em> → 一个字的摘要都没吐出来 → 这次压缩作废，只能掉到那条又慢又贵的降级路上去（马上就讲）。</li>
+  </ol>
+
+  <p>源码注释给了实测数字：某代模型上 <strong>2.79%</strong> 的压缩会这样翻车，上一代只有 <strong>0.01%</strong>。<strong>解法零成本：把禁令从尾巴搬到最前面，再补一句"调了会被拒、你会浪费掉唯一的一轮、你会失败"。</strong>这就是 <code>NO_TOOLS_PREAMBLE</code> 存在的全部理由。</p>
+
+  <p><strong>这是一手<em>独门诀窍</em>（原文喜欢叫它 secret sauce，就是"最值得抄走的那一手"——本页后面还会用这个说法标记好几处）：prompt 的结构不是凭空设计出来的，是被具体模型的真实行为逼出来的。</strong>你在源码注释里能看到它被写得明明白白：</p>
+  <pre><code>// Aggressive no-tools preamble. The cache-sharing fork path inherits the
+// parent's full tool set (required for cache-key match), and on Sonnet 4.6+
+// adaptive-thinking models the model sometimes attempts a tool call despite
+// the weaker trailer instruction. With maxTurns: 1, a denied tool call means
+// no text output → falls through to the streaming fallback (2.79% on 4.6 vs
+// 0.01% on 4.5). Putting this FIRST and making it explicit about rejection
+// consequences prevents the wasted turn.</code></pre>
+  <span class="src">prompt.ts:12-18（源码注释原文）</span>
+
+  <p>这段注释里每个短语都能跟上面那条链对上号。逐句认领一下，免得你还得回头猜：</p>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>注释里的原话</th><th>它说的其实是</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>The cache-sharing fork path inherits the parent's full tool set (required for cache-key match)</code></td>
+          <td>就是<strong>背景一 + 背景二</strong>：为了让缓存键对得上，fork 出去的压缩调用被迫连父会话的整套工具一起继承。</td>
+        </tr>
+        <tr>
+          <td><code>on Sonnet 4.6+ <strong>adaptive-thinking models</strong></code></td>
+          <td><strong>"adaptive-thinking models"，指的就是上面说的那类"会自己先想一会儿再回答"的新模型</strong>——它在回答前会自行决定要不要先在内部推演一段、推演多久（adaptive = 自适应，这个"想多久"不是你设死的，是它自己定的）。此处特指 Sonnet 4.6 及之后的型号。翻车率 2.79% 说的就是它们。</td>
+        </tr>
+        <tr>
+          <td><code>despite the <strong>weaker trailer instruction</strong></code></td>
+          <td>trailer = 尾巴，就是上面贴的那段 <code>NO_TOOLS_TRAILER</code>。"weaker" 是说：<em>光把禁令放在 prompt 结尾，力度不够，模型会无视它。</em></td>
+        </tr>
+        <tr>
+          <td><code>With maxTurns: 1, a denied tool call means no text output</code></td>
+          <td>就是<strong>背景三</strong>：只有一轮，这一轮被一次注定被拒的工具调用占掉，等于什么都没产出。</td>
+        </tr>
+        <tr>
+          <td><code>→ falls through to the <strong>streaming fallback</strong> (2.79% on 4.6 vs 0.01% on 4.5)</code></td>
+          <td>掉进"降级路"——这是什么，紧接着下一小节就展开讲。</td>
+        </tr>
+        <tr>
+          <td><code>Putting this FIRST ... prevents the wasted turn</code></td>
+          <td>于是有了 <code>NO_TOOLS_PREAMBLE</code>：把禁令怼到最前面，并且明说"调了会被拒"。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h4>那句 "falls through to the streaming fallback" 是什么意思？</h4>
+
+  <p>这句话里藏着一整条降级路径，值得展开——因为它正好说明了"翻车"到底翻的是什么车。</p>
+
+  <p>先说 <em>streaming（流式）</em>：模型吐字不是憋完整段再一次性返回，而是<strong>一个 token 一个 token 往外冒</strong>，像水管里的水一样流回来（请求里那个 <code>stream: true</code> 就是干这个的，<a href="../foundations/f2-how-llm-is-called.html">前置2</a> 讲过）。这是调模型的常规姿势。</p>
+
+  <p>关键在于，ClaudeCode 生成摘要其实有<strong>两条路</strong>，一快一慢。</p>
+
+  <div class="note">
+    <strong>下面这张表里会蹦出两个还没解释过的词，先各钉一句话，免得你悬着往下读。</strong>（两个词第三节都会正经展开，这里有个印象就够了。）<br><br>
+
+    · <strong>tool search（工具搜索，又叫"延迟加载工具"）</strong>：还记得吗——每个工具都得给模型附一份说明书（schema），而说明书是<em>实打实占 token</em> 的。内置十几个工具，再外接几十个，光把说明书列一遍就能吃掉几万 token：<em>用户一个字还没说，窗口先被工具目录啃掉一大块。</em>于是有了个偷懒办法：<strong>大部分工具的说明书一开始根本不放进上下文</strong>，只给模型一个叫 <code>ToolSearchTool</code> 的"目录检索工具"；模型想干某件事时先搜一下，需要哪个工具，再把<em>那一份</em>说明书临时加载进来。<strong>打个比方：</strong>把"一上来就把所有头文件都 <code>#include</code> 进来"换成"用到哪个再引哪个"。<br><br>
+
+    · <strong>MCP 工具</strong>：<strong>MCP = Model Context Protocol（模型上下文协议）</strong>，一套标准接口，让 harness 能<em>外接第三方的工具和数据源</em>——比如接一个 GitHub 服务、接一个数据库查询服务、接一个公司内部 API。通过它接进来的外部工具就叫 <strong>MCP 工具</strong>，它们跟内置的 Read / Bash 并排出现在同一份工具清单里，模型用起来没有区别。<br><br>
+
+    所以待会儿表格里那句"砍到只剩 <code>FileReadTool</code>（开了 tool search 时再加 <code>ToolSearchTool</code> + MCP 工具）"的意思就是：<strong>降级路把工具清单砍到只剩一个"读文件"工具；要是用户开了 tool search，就再留下那个检索工具本身、以及外部接进来的 MCP 工具。</strong>——总之，是把桌上的工具尽量收走。
+  </div>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th></th><th>首选路：fork + 共享 prompt cache</th><th>降级路：普通 streaming 请求</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>怎么发请求</td><td><code>runForkedAgent(...)</code>，请求参数（system、tools、model、消息前缀、thinking 配置）跟主线程<strong>逐字对齐</strong><span class="src">compact.ts:1188</span></td><td>老老实实重新发一个独立的流式请求<span class="src">compact.ts:1250</span></td></tr>
+        <tr><td>工具表</td><td><strong>被迫</strong>继承父会话的全套工具（不然缓存键对不上）</td><td>自由了：砍到只剩 <code>FileReadTool</code>（开了 tool search 时再加 <code>ToolSearchTool</code> + MCP 工具）</td></tr>
+        <tr><td>那十几万 token 的历史</td><td>几乎全部命中缓存，又快又便宜</td><td><strong>全价重算一遍</strong>，又慢又贵</td></tr>
+        <tr><td>模型还会不会乱调工具</td><td>会——工具都还挂着（那 2.79%）</td><td>基本不会——<strong>工具表都快空了，它想调也没得调</strong></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>所以整条链路是这样的：先走首选路（fork + 缓存），如果<strong>拿回来的 assistant 消息里一个字都没有</strong>——比如模型把唯一那一轮浪费在一次注定被拒的工具调用上——或者干脆抛了错，那就<strong>掉到降级路</strong>，重新发一个不共享缓存的普通流式请求，最多重试 <code>MAX_COMPACT_STREAMING_RETRIES = 2</code> 次。<span class="src">compact.ts:131 · compact.ts:1250-1255</span></p>
+
+  <p>顺带说一句：源码给"一个字都没有"这种失败情形<em>记了一个原因码</em> <code>'no_text_response'</code>——也就是在代码里埋一行统计日志，把每次失败按原因归类记下来，好回头统计"各种失败原因各占多少"（那个 2.79% 就是这么数出来的）。行业黑话把这个动作叫"<strong>打点</strong>"。<span class="src">compact.ts:1234-1245</span></p>
+
+  <p>现在能回答"它为什么兜得住"了：<strong>降级路之所以不会重蹈覆辙，恰恰是因为它放弃了缓存——不用再跟父会话对齐缓存键，它就有自由把工具表砍到几乎为零，模型自然也就无从"手贱"。</strong>代价是那几十万 token 的历史全部按新输入重新算一遍钱。</p>
+
+  <div class="note">
+    <strong>下面三段是一条岔路：算一算这条降级路到底"贵"到什么程度。</strong>源码注释里替我们把这笔账算过，数字挺吓人，也很能说明问题——但它跟"为什么禁令要在首尾各说一遍"这条主线<em>没有依赖关系</em>。<br><br>
+    只想跟着主线走的话，记住一句<strong>"降级路很贵"</strong>就够了，可以直接跳到本节最后那段"一句话总结这个坑"，不会漏掉任何后文要用的东西。想把账看明白的话，得先认两个计费名词，接着往下读。
+  </div>
+
+  <div class="note">
+    <strong>prompt cache 的账是怎么记的：cache_read / cache_creation / cache miss</strong><br><br>
+
+    一次请求的输入 token，在账单上<em>不是一个数字</em>，而是被拆成几栏：<br><br>
+
+    · <strong><code>cache_read</code>（缓存命中的那部分）</strong>：这段前缀服务端上次算过、结果还存着，这次直接复用，不用重算。<strong>最便宜</strong>——大约只要普通输入价的十分之一。<br>
+    · <strong><code>cache_creation</code>（写入缓存的那部分）</strong>：这段前缀<em>没</em>命中，服务端只好老老实实重算一遍，<em>顺便</em>把算出来的中间结果存进缓存、供下次复用。因为多了"存"这个动作，它反而比普通输入还<strong>略贵一点</strong>（约 1.25 倍）。<br>
+    · <strong>cache miss（未命中）</strong>：它不是账单上的一栏，而是对一件事的描述——<em>本该被复用的前缀没对上号</em>。它的<em>后果</em>就是这些 token 只能走 <code>cache_creation</code> 重新算一遍。<br><br>
+
+    所以注释里那句"98% cache miss"翻译过来是：<strong>这条降级路发出去的请求，98% 的输入 token 都没能命中缓存，全都得重算 + 重写缓存</strong>——于是全都记在了 <code>cache_creation</code> 这一栏里。<br><br>
+
+    （<a href="../foundations/f2-how-llm-is-called.html#cache">前置2 · prompt caching</a> 讲了它到底怎么工作、以及为什么前缀必须逐字节一样。）
+  </div>
+
+  <p>有了这两个词，那笔账就读得懂了。还差最后一个黑话，先钉掉：注释里说的 <em>fleet</em>，中文一般译成<strong>机队</strong>，是运维口语，指这家公司线上<strong>全部</strong>请求流量的总和——不是某一个用户、某一个会话，而是全世界所有人加起来烧掉的那个总量。</p>
+
+  <p>于是这笔账是：关掉缓存共享的那条降级路，98% 的输入都是 cache miss；<strong>光这一条路径，就吃掉了整个线上机队 <code>cache_creation</code> 总量的约 0.76%——换算成绝对值，一天大约 380 亿 token。</strong></p>
+
+  <p>0.76% 听着不大，可它的分母是全世界所有人用 ClaudeCode 烧掉的缓存写入量——<strong>一条只在压缩失败时才会走的降级路径，居然能占到千分之七点六，已经足够让人心疼了。</strong>（顺手把注释里另一个词也解释掉：<em>feature flag（功能开关）</em>是个能在线上随时开关某段代码的配置项，不用重新发版就能把一段逻辑关掉；源码里这个开关叫 <code>tengu_compact_cache_prefix</code>。）<span class="src">compact.ts:432-437（feature flag <code>tengu_compact_cache_prefix</code> 的注释）</span></p>
+
+  <p><strong>岔路结束，回到主线。</strong>一句话总结这个坑：<strong>为了省钱（共享缓存）而被迫带上全套工具 → 模型偶尔真去调工具 → 唯一一轮作废 → 只好走那条贵的路。</strong>而把禁令从 prompt 尾部搬到最前面、再加一句"调了会被拒、你会失败"，就是花零成本把这 2.79% 摁下去。<em>这就是本节开头那个问题——"为什么同一句话要在首尾各说一遍"——的完整答案。</em></p>
+
+  <p><strong>(B) <code>&lt;analysis&gt;</code> 草稿说明。</strong><code>&lt;analysis&gt;</code> 是留给模型先打草稿、理思路的地方（写完最后会被程序扔掉，见下）。这段说明要求模型按时间顺序把对话逐条过一遍，逐段识别：用户的显式请求、你当时怎么处理的、关键决策、文件名 / 完整代码片段 / 函数签名 / 文件改动、踩过什么坑又是怎么修的，<em>尤其是用户的纠错反馈</em>（"especially if the user told you to do something differently"）。<span class="src">prompt.ts:31-44（DETAILED_ANALYSIS_INSTRUCTION_BASE）</span></p>
+
+  <p><strong>(C) 主 prompt <code>BASE_COMPACT_PROMPT</code>。</strong>"不能丢的东西"在这里被写死成九个固定小节，原文如下：</p>
+  <pre><code>Your summary should include the following sections:
+
+1. Primary Request and Intent: Capture all of the user's explicit requests and intents in detail
+2. Key Technical Concepts: List all important technical concepts, technologies, and frameworks discussed.
+3. Files and Code Sections: Enumerate specific files and code sections examined, modified, or created.
+   Pay special attention to the most recent messages and include full code snippets where applicable
+   and include a summary of why this file read or edit is important.
+4. Errors and fixes: List all errors that you ran into, and how you fixed them. Pay special attention
+   to specific user feedback that you received, especially if the user told you to do something differently.
+5. Problem Solving: Document problems solved and any ongoing troubleshooting efforts.
+6. All user messages: List ALL user messages that are not tool results. These are critical for
+   understanding the users' feedback and changing intent.
+7. Pending Tasks: Outline any pending tasks that you have explicitly been asked to work on.
+8. Current Work: Describe in detail precisely what was being worked on immediately before this summary
+   request, paying special attention to the most recent messages from both user and assistant. Include
+   file names and code snippets where applicable.
+9. Optional Next Step: List the next step that you will take that is related to the most recent work you
+   were doing. IMPORTANT: ensure that this step is DIRECTLY in line with the user's most recent explicit
+   requests ... Do not start on tangential requests or really old requests that were already completed
+   without confirming with the user first.
+   If there is a next step, include direct quotes from the most recent conversation showing exactly what
+   task you were working on and where you left off. This should be verbatim to ensure there's no drift in
+   task interpretation.</code></pre>
+  <span class="src">prompt.ts:61-143（BASE_COMPACT_PROMPT，此处略去内嵌的 analysis 展开与 example 示例）</span>
+
+  <p>第 6 节里那句 "not tool results" 值得单独点一句——现在你已经知道为什么了：<code>tool_result</code> 在 API 的消息数组里顶着 <code>user</code> 这个角色，但它并不是人打的字，而是程序执行完工具后塞回去的结果（就是上面那段 JSON 的第 ② 条）。所以这里要求"列出所有<em>不是</em> tool_result 的 user 消息"——意思就是：<strong>只把人真正说过的话留下来，别把几十条工具输出也当成用户发言抄一遍。</strong></p>
+
+  <p><strong>它明确要求留下的（独门诀窍）：</strong></p>
+  <ul>
+    <li><strong>第 6 节 All user messages</strong>——把用户原话一条不落地留下，防止模型压完之后"忘了你最早到底想要什么"。</li>
+    <li><strong>第 7 节 Pending Tasks</strong>——还没做完的活儿。</li>
+    <li><strong>第 9 节 Optional Next Step</strong> 的两条硬约束：(1) 下一步必须 <em>DIRECTLY in line with the user's most recent explicit requests</em>，不许跑偏去做那些早就完成的旧任务；(2) <strong>必须带 verbatim（逐字）引用</strong>，理由写得很直白——"to ensure there's no drift in task interpretation"，免得对任务的理解一点点漂走。</li>
+    <li><strong>第 3 节 Files and Code Sections</strong>——文件名、完整代码片段、函数签名、文件改动，而且还得说清"这个文件为什么重要"。</li>
+  </ul>
+
+  <p><strong>它明确丢掉的：</strong>图片和文档——在代码里被 <code>stripImagesFromMessages</code>（专门把图片/文档块替换掉的一个函数）换成 <code>[image]</code>/<code>[document]</code> 这样的纯文字占位符，否则光是"压缩"这一次请求自己就可能撑爆窗口；还有 <code>&lt;analysis&gt;</code> 草稿本身——写完就被 <code>formatCompactSummary</code>（负责把模型输出整理成最终摘要的函数）整段剥掉，注释原话是：草稿 "has no informational value once the summary is written"（摘要一写完，草稿就没有信息价值了）。<span class="src">prompt.ts:311-335 · compact.ts:145-200</span></p>
+
+  <p>另外两个变体只改"摘要哪一段"，九节结构原封不动：<code>PARTIAL_COMPACT_PROMPT</code> 只摘 <em>pivot</em>（一个人为划的分界点）之后的近期消息，之前的原样留着，prompt 里明说 "earlier messages are being kept intact and do NOT need to be summarized"；<code>PARTIAL_COMPACT_UP_TO_PROMPT</code> 反过来，把摘要摆在会话开头、后面接更新的消息（模型看不到后续那部分），于是第 8/9 节相应改成 Work Completed / Context for Continuing Work。<span class="src">prompt.ts:145-204 · prompt.ts:208-267</span></p>
+
+  <p>最后由两个拼装函数把这些零件串起来——<code>getCompactPrompt</code>（<code>prompt.ts:293</code>）和 <code>getPartialCompactPrompt</code>（<code>prompt.ts:274</code>），顺序就是下面这张图：</p>
+
+  <figure>
+    <svg viewBox="0 0 460 356" role="img" aria-label="ClaudeCode 压缩 prompt 的外壳分层">
+      <defs>
+        <marker id="q4a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+      <g class="arrow">
+        <path d="M230 58 L230 70" marker-end="url(#q4a2)"/>
+        <path d="M230 108 L230 120" marker-end="url(#q4a2)"/>
+        <path d="M230 178 L230 190" marker-end="url(#q4a2)"/>
+        <path d="M230 230 L230 242" marker-end="url(#q4a2)"/>
+        <path d="M230 292 L230 304" marker-end="url(#q4a2)"/>
+      </g>
+      <g>
+        <rect class="box-hi" x="80" y="20" width="300" height="38" rx="6"/>
+        <text class="lbl-hi" x="230" y="43" text-anchor="middle">NO_TOOLS_PREAMBLE · 禁工具（首）</text>
+
+        <rect class="box" x="80" y="70" width="300" height="38" rx="6"/>
+        <text class="lbl" x="230" y="93" text-anchor="middle">&lt;analysis&gt; 草稿说明</text>
+
+        <rect class="box-cc" x="80" y="120" width="300" height="58" rx="6"/>
+        <text class="lbl-cc" x="230" y="144" text-anchor="middle">九段式摘要模板</text>
+        <text class="cap" x="230" y="162" text-anchor="middle">9 sections · 含"All user messages"/逐字引用</text>
+
+        <rect class="box" x="80" y="190" width="300" height="38" rx="6"/>
+        <text class="lbl" x="230" y="213" text-anchor="middle">&lt;example&gt; 输出示例</text>
+
+        <rect class="box dashed" x="80" y="242" width="300" height="38" rx="6"/>
+        <text class="lbl" x="230" y="265" text-anchor="middle">Additional Instructions（可选）</text>
+
+        <rect class="box-hi" x="80" y="304" width="300" height="38" rx="6"/>
+        <text class="lbl-hi" x="230" y="327" text-anchor="middle">NO_TOOLS_TRAILER · 禁工具（尾）</text>
+      </g>
+    </svg>
+    <figcaption>getCompactPrompt 的拼装顺序（prompt.ts:293）：一层禁工具外壳，把九段模板首尾夹住。倒数第二层的 Additional Instructions 是可选的——下面马上解释它是什么。</figcaption>
+  </figure>
+
+  <h4>插一段：hook 和 customInstructions 是什么</h4>
+
+  <p>上图倒数第二层那个"Additional Instructions"槽位，在源码里对应一个叫 <code>customInstructions</code> 的字符串参数。要说清它，得先讲 <strong>hook</strong>——这个词后面还会出现好几次，现在一次讲透。</p>
+
+  <div class="note">
+    <strong><em>hook（钩子）</em>：用户预先在配置文件里挂好的一段脚本，由 harness 在特定的生命周期节点自动执行，脚本的输出会被塞进上下文或影响流程。</strong><br><br>
+    说白了就是<em>回调</em>——只不过注册进去的不是一个函数指针，而是<strong>一条命令行</strong>；触发它的也不是调用方的代码，而是 harness 跑到某个节点时替你调一下。git 的 <code>pre-commit</code> 钩子是一模一样的东西：在 <code>.git/hooks/</code> 里放个脚本，一 commit 就自动跑——不用改 git 的源码，git 答应在那个点上叫你一声。<br><br>
+    这一页会遇到两个 hook：<br>
+    · <strong><code>PreCompact</code></strong>——在<em>开始压缩之前</em>触发，还能顺手告诉 harness"这次压缩请按我的要求来"。<span class="src">compact.ts:412-418（executePreCompactHooks）</span><br>
+    · <strong><code>SessionStart</code></strong>——正常是会话开始时跑；<em>压缩完成后也会以 <code>'compact'</code> 为触发源再跑一次</em>，因为压缩相当于"给模型换了一段新记忆重新开局"，该重新注入的开场信息得补上。<span class="src">compact.ts:591-592（processSessionStartHooks('compact', ...)）</span>
+  </div>
+
+  <p>回到 <code>customInstructions</code>：<strong>它就是"追加到九段模板后面的一段自定义压缩要求"</strong>，比如"这次摘要请特别留意数据库 schema 的改动"。它有两个来源，会被合并成一条：</p>
+  <ul>
+    <li>用户敲 <code>/compact</code> 时在后面跟的那句话（作为参数传进 <code>compactConversation</code>，<span class="src">compact.ts:392</span>）；</li>
+    <li><code>PreCompact</code> hook 返回的 <code>newCustomInstructions</code>——你的脚本可以在压缩前动态生成一段要求塞进来。</li>
+  </ul>
+  <pre><code>const hookResult = await executePreCompactHooks(
+  { trigger: isAutoCompact ? 'auto' : 'manual',   // 是自动压的还是手敲 /compact
+    customInstructions: customInstructions ?? null },
+  context.abortController.signal,
+)
+customInstructions = mergeHookInstructions(         // 两个来源合并成一条
+  customInstructions,
+  hookResult.newCustomInstructions,
+)
+// ...
+const compactPrompt = getCompactPrompt(customInstructions)   // 拼进九段模板后面</code></pre>
+  <p class="note"><strong>逐句翻译：</strong><code>await</code> 表示"停在这儿，等这件事办完再往下走"——脚本要跑一会儿，跑完才继续。（它跟"把整个线程卡死"不一样：等待期间程序可以先去干别的。）<code>x ?? null</code> 是"空值合并"：<code>x</code> 要是 <code>null</code> 或 <code>undefined</code> 就取 <code>null</code>，否则取 <code>x</code>——大致相当于 <code>x ? x : nullptr</code>，区别是它只认空值，不会把空字符串、0 也当成假。<code>isAutoCompact ? 'auto' : 'manual'</code> 就是普通的三目运算符。整段翻成人话：<strong>压缩正式开始之前，先把用户挂的 PreCompact 脚本跑一遍；脚本要是吐回来一段自定义要求，就跟用户自己写的那段合并，一起拼到九段模板后面去。</strong><span class="src">compact.ts:412-440</span></p>
+
+  <h3><span class="tag tag-cx">Codex</span> 7 行交接便条</h3>
+
+  <p>Codex 这边真正生效的压缩 prompt 不写在代码里，而是一个独立的 Markdown 模板文件，编译时被读进来变成一个字符串常量：</p>
+  <pre><code>// prompts/src/compact.rs
+pub const SUMMARIZATION_PROMPT: &amp;str = include_str!("../templates/compact/prompt.md");
+pub const SUMMARY_PREFIX: &amp;str      = include_str!("../templates/compact/summary_prefix.md");</code></pre>
+  <p class="note"><strong>逐句翻译：</strong><code>include_str!(...)</code> 是在编译期把一个文件的文本原样嵌进二进制，变成一个字符串常量——有点像 <code>#include</code>，只不过引进来的是"一段文字"而不是代码，而且运行时不会再去读盘。<code>pub const X: &amp;str = ...</code> 就是个全局只读字符串常量（<code>&amp;str</code> 约等于 <code>const char*</code> 再外挂一个长度）。所以这两行的意思是：把两个 <code>.md</code> 文件的内容，在打包时就焊死成程序里的两个常量。<span class="src">codex-rs/prompts/src/compact.rs:1-2</span></p>
+
+  <p><code>SUMMARIZATION_PROMPT</code> 全文就这么短——注意，是<em>全文</em>，一个字没删：</p>
+  <pre><code>You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.
+
+Include:
+- Current progress and key decisions made
+- Important context, constraints, or user preferences
+- What remains to be done (clear next steps)
+- Any critical data, examples, or references needed to continue
+
+Be concise, structured, and focused on helping the next LLM seamlessly continue the work.</code></pre>
+  <span class="src">codex-src/codex-rs/prompts/templates/compact/prompt.md（全文）</span>
+
+  <p><strong>它要求留下的：</strong>当前进度和关键决策、重要上下文/约束/<em>用户偏好</em>、剩下要做的事（clear next steps）、以及继续干活所需的关键数据/例子/引用。<strong>它要的风格：</strong>concise、structured、"让下一个 LLM 能无缝接着跑"。<strong>它没有的：</strong>固定分节模板、<code>&lt;analysis&gt;</code> 草稿、逐字引用要求、"列出所有 user 消息"这类硬约束——这些东西 Codex 一样也不指望 prompt，全都<em>甩给代码兜底</em>（下面第三节会看到具体怎么兜）。</p>
+
+  <p>还有第二段常量 <code>SUMMARY_PREFIX</code>。它<em>不</em>发给"负责压缩的那次调用"，而是等摘要生成完、要把摘要拼进新历史时，贴在摘要正文前面的一段前缀：</p>
+  <pre><code>Another language model started to solve this problem and produced a summary of its thinking process. You also have access to the state of the tools that were used by that language model. Use this to build on the work that has already been done and avoid duplicating work. Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:</code></pre>
+  <span class="src">codex-src/codex-rs/prompts/templates/compact/summary_prefix.md（全文）</span>
+
+  <div class="note">
+    <strong>这段措辞是刻意设计的。</strong>它把压缩塑造成"<em>另一个</em>模型的思考摘要 + 你还能看到它用过的工具状态，拿去接着干、别重复劳动"——是一次 model-to-model 的<em>交接</em>，而不是"你自己的记忆被截断了"。对照 ClaudeCode 那句前缀 "This session is being continued from a previous conversation that ran out of context"，后者维持的是"同一个助手继续往下写"的连续感。同一件事，两家给模型的心理暗示完全相反。<br>
+    再避个坑：仓库里 <code>codex-rs/core/*.md</code>（比如 <code>gpt_5_codex_prompt.md</code>）看着像 prompt，其实是没人用的死文件，跟压缩无关。真正的压缩 prompt <em>只有</em>上面这两个 <code>.md</code>。
+  </div>
+
+  <p>那这段 prompt 怎么送到模型面前？答案挺朴素：把它当成一条"合成的 user 消息"——程序伪造一条、假装是用户发的——追加到历史末尾，然后照常跑一轮模型，模型吐出的最后一条 assistant 消息就是摘要。</p>
+  <pre><code>let prompt = turn_context.config.compact_prompt
+    .as_deref()
+    .unwrap_or(SUMMARIZATION_PROMPT)      // 配置里没填，就用默认那段
+    .to_string();
+let input = vec![UserInput::Text { text: prompt, text_elements: Vec::new() }];</code></pre>
+  <p class="note"><strong>逐句翻译：</strong>第一句 <code>.as_deref().unwrap_or(SUMMARIZATION_PROMPT)</code> 的意思是"配置里如果填了 <code>compact_prompt</code> 就用它，没填就用默认那段"——<code>unwrap_or(默认值)</code> 就是"有值取值、没值取这个默认值"，<code>as_deref</code> 只是顺手避免一次字符串拷贝。第二句 <code>vec![ UserInput::Text{ ... } ]</code> 是造一个只有一个元素的动态数组（<code>vec!</code> 相当于 <code>std::vector</code>）；元素的类型是个"带标签的联合体"——同一个类型可以有好几种形态、每种形态装的东西不一样，这里用的是 <code>Text</code> 这一种。合起来看：整段 prompt 被封成一条 user 消息塞进历史——模型压根分不出这是程序伪造的还是人真打的，它只当又来了个新请求。顺带一提，<strong>整段 prompt 能被 <code>config.compact_prompt</code> 一把换掉</strong>，这在 ClaudeCode 那边是做不到的。<span class="src">codex-rs/core/src/compact.rs:91-121（run_inline_auto_compact_task）</span></p>
+
+  <p>手动敲 <code>/compact</code> 走的是另一个入口 <code>run_compact_task</code>，参数写死成 <code>trigger = Manual</code>、<code>reason = UserRequested</code>、<code>phase = StandaloneTurn</code>（这三个枚举后面讲触发点时会全部展开）。<span class="src">codex-rs/core/src/compact.rs:123-147</span></p>
+
+  <h2>二、什么时候开压：确切的阈值</h2>
+
+  <p>为什么不等窗口塞满了再压？因为<strong>"生成摘要"本身也是一次模型调用</strong>，它要往外吐好几千 token 的摘要（回忆一下上面那张换算表：一份摘要能长到 17,387 token，比一个千行源文件还大）。要是等窗口刚好塞满才动手，就<em>没地方放摘要的输出了</em>——压缩自己先撑爆。所以两边都提前一段动手，给"摘要输出"预留空间。这段提前量，ClaudeCode 用<em>固定 token 数</em>（减法），Codex 用<em>百分比</em>。</p>
+
+  <figure>
+    <svg viewBox="0 0 800 214" role="img" aria-label="两家触发阈值的示意对比">
+      <g>
+        <text class="lbl-cc" x="20" y="18">ClaudeCode · 从窗口里一层层减掉固定 token</text>
+        <rect class="box" x="20" y="30" width="520" height="40" rx="6"/>
+        <text class="cap" x="280" y="55" text-anchor="middle">对话历史可以长到这里</text>
+
+        <rect class="box-cc" x="540" y="30" width="130" height="40" rx="6"/>
+        <text class="lbl-cc" x="605" y="55" text-anchor="middle">缓冲 13,000</text>
+
+        <rect class="box-hi" x="670" y="30" width="110" height="40" rx="6"/>
+        <text class="lbl-hi" x="725" y="47" text-anchor="middle">输出预留</text>
+        <text class="cap" x="725" y="61" text-anchor="middle">≤ 20,000</text>
+
+        <g class="arrow">
+          <path class="dashed" d="M640 26 L640 76"/>
+        </g>
+        <text class="cap" x="630" y="90" text-anchor="end">↑ 触发线：越过就自动压缩</text>
+        <text class="cap" x="650" y="90" text-anchor="start">↑ 阻断线，直接报错</text>
+
+        <text class="lbl-cx" x="20" y="130">Codex · 按百分比卡线</text>
+        <text class="cap" x="742" y="128" text-anchor="end">95% = 有效窗口</text>
+        <rect class="box" x="20" y="136" width="760" height="40" rx="6"/>
+        <rect class="box-cx" x="20" y="136" width="684" height="40" rx="6"/>
+        <text class="lbl-cx" x="352" y="161" text-anchor="middle">对话历史 · 涨到 90% 就压</text>
+        <g class="arrow">
+          <path class="dashed" d="M742 132 L742 180"/>
+        </g>
+        <text class="cap" x="704" y="196" text-anchor="middle">90% → 自动压缩线</text>
+      </g>
+    </svg>
+    <figcaption>上：ClaudeCode 从窗口右端往回减固定 token（示意，未按比例——13K/20K 相对于 20 万的窗口其实很窄）。下：Codex 直接按百分比卡两条线（大致按比例）</figcaption>
+  </figure>
+
+  <h3><span class="tag tag-cc">ClaudeCode</span> 减法：13K 触发、3K 阻断、20K 预留</h3>
+
+  <p>先说两个自造词的意思。<em>有效窗口</em>：先从物理窗口里扣掉一块留给模型输出，剩下真正能装输入的额度。<em>缓冲</em>：在有效窗口之下再往回退的一段安全余量。常量都在同一个文件里：</p>
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>常量</th><th>值</th><th>位置</th><th>干什么用</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>MAX_OUTPUT_TOKENS_FOR_SUMMARY</code></td><td><strong>20,000</strong></td><td>autoCompact.ts:30</td><td>给摘要输出预留的空间</td></tr>
+        <tr><td><code>AUTOCOMPACT_BUFFER_TOKENS</code></td><td><strong>13,000</strong></td><td>autoCompact.ts:62</td><td>触发线的缓冲</td></tr>
+        <tr><td><code>WARNING_THRESHOLD_BUFFER_TOKENS</code></td><td><strong>20,000</strong></td><td>autoCompact.ts:63</td><td>给用户提示"快满了"的警告线</td></tr>
+        <tr><td><code>ERROR_THRESHOLD_BUFFER_TOKENS</code></td><td><strong>20,000</strong></td><td>autoCompact.ts:64</td><td>错误线</td></tr>
+        <tr><td><code>MANUAL_COMPACT_BUFFER_TOKENS</code></td><td><strong>3,000</strong></td><td>autoCompact.ts:65</td><td>阻断线的缓冲</td></tr>
+        <tr><td><code>MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES</code></td><td><strong>3</strong></td><td>autoCompact.ts:70</td><td><em>熔断</em>（像保险丝：连续失败到一定次数就自己断开、不再重试）——连败 3 次就别再试了</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>算法链其实就三行小学算术：</p>
+  <ul>
+    <li><code>有效窗口 = 物理窗口 − min(该模型单次最大输出, 20,000)</code>（<code>getEffectiveContextWindowSize</code>，<span class="src">autoCompact.ts:33-49</span>；环境变量 <code>CLAUDE_CODE_AUTO_COMPACT_WINDOW</code> 可以把它人为压小）</li>
+    <li><code>触发线 = 有效窗口 − 13,000</code>（<code>getAutoCompactThreshold</code>，<span class="src">autoCompact.ts:72-91</span>；环境变量 <code>CLAUDE_AUTOCOMPACT_PCT_OVERRIDE</code> 可以改成按百分比）</li>
+    <li><code>阻断线 = 有效窗口 − 3,000</code>（<span class="src">autoCompact.ts:122-136</span>）——越过这条就不是"压一下"了，而是直接抛 <code>PROMPT_TOO_LONG</code>（<span class="src">query.ts:640-648</span>）。<strong>PTL</strong> 就是前面说过的那堵墙：请求总长度撞穿了 context window、被 API 当场拒收——这是整套机制拼命想避开的终局。</li>
+  </ul>
+  <p>真正判定"到线没有"的是 <code>shouldAutoCompact</code>：<code>当前消息的 token 估算 − 已裁剪省下的 token ≥ 触发线</code>。<span class="src">autoCompact.ts:160-239</span></p>
+
+  <p>这里有两个数字不是拍脑袋来的，很值得抄作业：<strong>20,000</strong> 这个预留量，注释里说依据是压缩摘要输出长度的 <em>p99.99</em>（就是换算表里那个数——把一万次压缩的摘要长度排个序，第 9,999 名那个值，一万次里最多只有一次会超过它）= <strong>17,387 tokens</strong>。<em>换句话说：他们真的把摘要长度的分布量出来了，取了个几乎不可能被突破的上界，再往上抹个整数。</em>而熔断阈值 <strong>3</strong>（连续失败 3 次就停手、不再硬试）是被真实事故逼出来的——注释记载曾有 <strong>1,279 个会话</strong>连续失败 50+ 次，一天白烧掉约 <strong>250K 次 API 调用</strong>。</p>
+
+  <h3><span class="tag tag-cx">Codex</span> 百分比：窗口先打 95 折，90% 开压</h3>
+
+  <p>Codex 不减固定 token，而是按百分比卡线，而且窗口要经过两层折算。先解释一个名字：<code>resolved_context_window</code> 是"这个模型解析之后实际认定的窗口大小"——之所以叫 resolved，是因为它可能被服务端下发的配置表 <code>models.json</code> 覆盖，不是写死在代码里的。</p>
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>项</th><th>值</th><th>位置</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>第一层：有效窗口折算</td><td>resolved_context_window <strong>× 95%</strong></td><td>model_info.rs:155 · turn_context.rs:192-201</td></tr>
+        <tr><td>第二层：自动压缩线</td><td>resolved_context_window <strong>× 90%</strong></td><td>openai_models.rs:452-464</td></tr>
+        <tr><td>context_window（gpt-5.6-*）</td><td><strong>372,000</strong></td><td>models-manager/models.json</td></tr>
+        <tr><td>context_window（5.2 / 5.4 / 5.5 · fallback 默认值）</td><td><strong>272,000</strong></td><td>models.json · model_info.rs:151-153</td></tr>
+        <tr><td><code>COMPACT_USER_MESSAGE_MAX_TOKENS</code></td><td><strong>20,000</strong></td><td>compact.rs:53</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="note">
+    <strong>先拆个雷：这个 20,000，跟上一节 ClaudeCode 那个 20,000 完全不是一回事。</strong>两边各有一个数值撞车的常量，含义天差地别，不点破的话后文很容易搞混：<br><br>
+    · <span class="tag tag-cc">ClaudeCode</span> <code>MAX_OUTPUT_TOKENS_FOR_SUMMARY = 20,000</code> —— 管的是<strong>输出侧</strong>：在窗口里<em>空出</em>这么大一块地方，好让模型有位置把摘要吐出来。（依据是摘要长度的 p99.99 = 17,387，往上抹了个整。）<br>
+    · <span class="tag tag-cx">Codex</span> <code>COMPACT_USER_MESSAGE_MAX_TOKENS = 20,000</code> —— 管的是<strong>输入侧</strong>：压缩完拼新历史时，代码要把用户原话<em>逐字塞回去</em>，最多塞这么多。（第三节细讲。）<br><br>
+    一个是"给摘要腾出来的空地"，一个是"给用户原话留的配额"。数字撞上纯属巧合，别把它们当成同一个设计。
+  </div>
+
+  <p>那条 90% 线的算法本体长这样（<code>Option</code>、匿名函数这些写法在 <a href="../foundations/f3-reading-ts-rust-for-cpp.html#cheat">前置3 的对照表</a>里能查到，不过下面也逐句翻译了）：</p>
+  <pre><code>pub fn auto_compact_token_limit(&amp;self) -> Option&lt;i64&gt; {
+    let context_limit = self.resolved_context_window()
+        .map(|context_window| (context_window * 9) / 10);   // 90%
+    let config_limit = self.auto_compact_token_limit;        // models.json 里通常是 null
+    if let Some(context_limit) = context_limit {
+        return Some(config_limit.map_or(context_limit,
+            |limit| std::cmp::min(limit, context_limit)));    // 取两者较小
+    }
+    config_limit
+}</code></pre>
+  <div class="note">
+    <strong>逐句翻译。</strong>这九行里塞了好几个 Rust 语法点，一个一个拆开看，每个都不难：<br><br>
+
+    · <strong>返回类型 <code>Option&lt;i64&gt;</code></strong> —— 一个"<strong>要么装着一个 64 位整数、要么是空</strong>"的值。拿到它<em>必须先判断是哪一种</em>，不能直接当整数用。这就从语法上堵死了"忘了检查空值"这类错误。<br><br>
+
+    · <strong><code>.map(...)</code></strong> —— "里面<em>有值</em>，就对这个值做一下括号里的变换；里面<em>是空</em>，那结果还是空。"<br><br>
+
+    · <strong><code>|w| (w * 9) / 10</code></strong> —— 这是 Rust 写<em>匿名函数</em>的语法：两根竖线之间是参数名，后面跟函数体。整个读作"给我一个 <code>w</code>，我还你 <code>w*9/10</code>"——也就是取 90%。<br><br>
+
+    · <strong><code>map_or(默认值, f)</code></strong> —— "有值就返回 <code>f(值)</code>；没值就返回那个默认值。"<br><br>
+
+    · <strong><code>if let Some(x) = opt { ... }</code></strong> —— "如果 <code>opt</code> 里面有值，就把它取出来、命名成 <code>x</code>，然后进这个花括号。"<br><br>
+
+    · <strong><code>std::cmp::min</code></strong> —— 取两者里较小的那个，跟 C++ 里同名的那个是一回事。<br><br>
+
+    · 另外还有两条 Rust 的<em>隐性习惯</em>，眼生但无害：<code>if</code> 后面<strong>不写小括号</strong>；花括号块里<strong>最后一行不写 <code>return</code> 也算返回值</strong>。<br><br>
+
+    <strong>整段翻成人话：</strong>自动压缩线 = min(窗口的 90%, <code>models.json</code> 里配的那个硬上限)；而那个硬上限字段基本都是 null（也就是"空"），所以实际上就是直接取 <strong>90%</strong>。<span class="src">codex-rs/protocol/src/openai_models.rs:452-464</span>
+  </div>
+
+  <p>真正做判定的函数叫 <code>context_window_token_status</code>，它算出一个布尔量 <code>token_limit_reached</code>：只要"进入压缩预算的 token 数 ≥ 90% 线"<em>或者</em>"整段活动上下文 ≥ 完整窗口上限"，就算到线。<span class="src">codex-rs/core/src/session/context_window.rs:24-108</span></p>
+
+  <p>这里还藏着一个细节：<strong>"进入压缩预算的 token"怎么算，有两种口径</strong>，源码里是个枚举叫 <code>AutoCompactTokenLimitScope</code>：</p>
+  <ul>
+    <li><code>Total</code>：把整段活动上下文都算进 90% 线，简单粗暴。</li>
+    <li><code>BodyAfterPrefix</code>：只算"prefill 基线之后新长出来的正文"，也就是 <code>active_context_tokens − prefill_input_tokens</code>。这里的 <em>prefill</em>（前缀基线）指的就是<strong>每一轮请求开头那段一模一样的固定内容——就是前面钉过的 system prompt + 工具定义那一截</strong>。<code>BodyAfterPrefix</code> 的意思是：把这段永远不变的固定前缀排除在压缩预算之外，只盯着真正在变大的那部分对话正文。<em>道理也很实在：那段前缀你压也压不掉（它每轮由程序重新拼），把它算进"该不该压"的账里，只会让你压得过早。</em></li>
+  </ul>
+  <span class="src">codex-rs/core/src/session/context_window.rs:32-60</span>
+
+  <h3><span class="tag tag-cx">Codex</span> 压缩会在三个地方被触发</h3>
+
+  <p>ClaudeCode 的自动压缩只有一个入口——主循环每转一圈检查一次。Codex 则有三处，值得单独列出来，因为第二和第三处很能说明它的设计取向：</p>
+  <ol>
+    <li><strong>采样前（Pre-turn）。</strong>每次准备向模型发请求之前先看一眼，到线就先压。（"<em>采样</em>"是模型圈的说法，指的就是"让模型生成一次输出"这个动作——所以"采样前"＝"发请求之前"。）<code>run_pre_sampling_compact</code>，<span class="src">turn.rs:799-823</span></li>
+    <li><strong>一轮活儿干到一半（Mid-turn）。</strong>模型正在连着调工具、还没干完的时候，也可能被打断去压缩。触发条件写成：
+      <pre><code>needs_follow_up &amp;&amp; (take_new_context_window_request() || token_limit_reached)</code></pre>
+      <p class="note"><strong>逐句翻译：</strong><code>&amp;&amp;</code> / <code>||</code> 跟 C++ 里一样是短路求值。名字里带 <code>take_</code> 是 Rust 的一个常见习惯：<em>取出并清空</em>——读一次这个"请求开新窗口"的标志位，同时顺手把它复位成 false，免得下一圈又被同一个信号触发一次。整句话是：<strong>如果这轮还得接着干（needs_follow_up），而且要么有人显式要求开新窗口、要么已经到线了，那就地压一次。</strong>压完 <code>continue</code> 回循环接着干。<span class="src">codex-rs/core/src/session/turn.rs:348-372</span></p>
+      <p>顺便，源码在这儿留了句很实在的注释：只要压缩能把 token 数压到<em>远低于</em>阈值，就不用担心陷入"压完立刻又到线、又压"的死循环。<span class="src">turn.rs:346</span></p>
+    </li>
+    <li><strong>换模型的时候。</strong>这条最有意思，两种情况会触发：一是<strong>跟压缩有关的那堆配置变了</strong>（源码把这些配置揉成一个哈希值——也就是所谓"指纹"，配置改一个字，算出来的指纹就不一样了，对应 <code>CompHashChanged</code>）；二是<strong>要降级到一个上下文窗口<em>更小</em>的模型</strong>（<code>ModelDownshift</code>——旧历史在新模型里根本装不下）。这两种情况都会先用<strong>旧模型</strong>把历史压一遍，再切过去。<code>maybe_run_previous_model_inline_compact</code>，<span class="src">turn.rs:860-947</span></li>
+  </ol>
+
+  <p>这三处最后都汇到同一个分派函数 <code>run_auto_compact</code>（<span class="src">turn.rs:955-1030</span>），它按开关决定走哪条路：</p>
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>条件</th><th>走哪条路</th><th>什么意思</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>Feature::TokenBudget</code> 打开</td><td><code>compact_token_budget</code></td><td><strong>压根不叫模型生成摘要</strong>，直接开一个干净的新窗口从头来</td></tr>
+        <tr><td>OpenAI 官方后端</td><td><code>compact_remote</code> / <code>compact_remote_v2</code></td><td>压缩这件事交给服务端做，本地不亲自跑摘要</td></tr>
+        <tr><td>其它</td><td><code>run_inline_auto_compact_task</code></td><td>本地跑，就是前面贴的那段</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>每次压缩还会带上两个标签，方便日志和策略判断：<code>reason ∈ {ContextLimit, CompHashChanged, ModelDownshift, UserRequested}</code>（为什么压），<code>phase ∈ {PreTurn, MidTurn, StandaloneTurn}</code>（在哪压的）。</p>
+
+  <h2>三、压完之后，怎么把历史拼回去</h2>
+
+  <p>摘要生成出来了，接下来才是真正决定成败的一步：<strong>用什么替换掉原来那段历史</strong>。两边都把摘要包成<em>一条 user 消息</em>塞回去——但摘要周围还陪着些什么，两家完全不同。这正是前面那句"哲学分歧"落到数据结构上的地方。</p>
+
+  <div class="note">
+    顺便点一句 <a href="../foundations/f1-what-is-agent-harness.html">前置1</a> 里那面承重墙：模型在这里做的事只有"吐出一段摘要文字"，真正动手重建历史、决定留谁丢谁的，永远是 harness 代码。<strong>模型只产生意图，不产生效果。</strong>下面你会看到，Codex 把这条原则用到了极致。
+  </div>
+
+  <figure>
+    <svg viewBox="0 0 800 226" role="img" aria-label="两个项目压缩后新历史的排布对照">
+      <g>
+        <text class="lbl-cc" x="20" y="30">ClaudeCode 新历史 · buildPostCompactMessages（compact.ts:330）</text>
+        <rect class="box" x="20" y="42" width="96" height="46" rx="6"/>
+        <text class="lbl" x="68" y="70" text-anchor="middle">边界标记</text>
+
+        <rect class="box-cc" x="126" y="42" width="128" height="46" rx="6"/>
+        <text class="lbl-cc" x="190" y="70" text-anchor="middle">摘要 (user)</text>
+
+        <rect class="box" x="264" y="42" width="150" height="46" rx="6"/>
+        <text class="lbl" x="339" y="70" text-anchor="middle">保留的近期消息</text>
+
+        <rect class="box-hi" x="424" y="42" width="176" height="46" rx="6"/>
+        <text class="lbl-hi" x="512" y="64" text-anchor="middle">重读 ≤5 个文件</text>
+        <text class="cap" x="512" y="79" text-anchor="middle">每文件 ≤5K · 总 ≤50K</text>
+
+        <rect class="box" x="610" y="42" width="170" height="46" rx="6"/>
+        <text class="lbl" x="695" y="70" text-anchor="middle">hook 输出 / 增量播报</text>
+
+        <text class="lbl-cx" x="20" y="130">Codex 新历史 · build_compacted_history（compact.rs:585）</text>
+        <rect class="box" x="20" y="142" width="210" height="52" rx="6"/>
+        <text class="lbl" x="125" y="164" text-anchor="middle">initial_context</text>
+        <text class="cap" x="125" y="180" text-anchor="middle">重新注入 world_state</text>
+
+        <rect class="box" x="240" y="142" width="290" height="52" rx="6"/>
+        <text class="lbl" x="385" y="164" text-anchor="middle">近期的真·user 消息</text>
+        <text class="cap" x="385" y="180" text-anchor="middle">≤20K token · 逐字保留（代码硬塞回）</text>
+
+        <rect class="box-cx" x="540" y="142" width="240" height="52" rx="6"/>
+        <text class="lbl-cx" x="660" y="164" text-anchor="middle">SUMMARY_PREFIX + 摘要</text>
+        <text class="cap" x="660" y="180" text-anchor="middle">也是一条 user 消息</text>
+
+        <text class="cap" x="400" y="216" text-anchor="middle">同一个目标"别丢用户原始意图"——ClaudeCode 靠 prompt 第 6 节，Codex 靠代码把 20K token 逐字塞回</text>
+      </g>
+    </svg>
+    <figcaption>拼回后的历史排布：摘要都是一条 user 消息，但"守住用户原话"的兜底方式恰好相反</figcaption>
+  </figure>
+
+  <h3><span class="tag tag-cc">ClaudeCode</span>：摘要 + 把最近的文件重新读一遍</h3>
+
+  <p><strong>先看摘要被包成了什么样的一条 user 消息。</strong>函数 <code>getCompactUserSummaryMessage</code> 给摘要加了个开场白（这也是 prompt 的一部分，只不过是发给"压缩之后那个模型"的）：</p>
+  <pre><code>This session is being continued from a previous conversation that ran out of context.
+The summary below covers the earlier portion of the conversation.
+
+&lt;这里接格式化后的摘要&gt;</code></pre>
+  <p>后面再按情况追加三句，每一句都值得琢磨：</p>
+  <ul>
+    <li><strong>取证指针</strong>（有 transcript 路径时）：<code>If you need specific details from before compaction (like exact code snippets, error messages, or content you generated), read the full transcript at: &lt;path&gt;</code>。<em>transcript</em> 就是落在磁盘上的完整原始对话日志。<strong>这是一手独门诀窍（secret sauce）：摘要是有损的，但留了一根"回原始记录取证"的指针</strong>——模型觉得摘要里哪句话不踏实，可以自己去把原文读回来。<span class="src">prompt.ts:350</span></li>
+    <li><strong>别装失忆</strong>（自动压缩时默认开启 <code>suppressFollowUpQuestions</code>）：<code>Continue the conversation from where it left off without asking the user any further questions. Resume directly — do not acknowledge the summary, do not recap ... Pick up the last task as if the break never happened.</code>——不许跟用户寒暄"好的我看完摘要了"，直接接着干，就当中间那次断档没发生过。<span class="src">prompt.ts:358-359</span></li>
+    <li>若近期消息是原样保留的，补一句 <code>Recent messages are preserved verbatim.</code></li>
+  </ul>
+
+  <p><strong>再看整段新历史是怎么拼出来的。</strong>函数叫 <code>buildPostCompactMessages</code>，本体就是一个数组字面量：</p>
+  <pre><code>[boundaryMarker, ...summaryMessages, ...messagesToKeep, ...attachments, ...hookResults]</code></pre>
+  <p class="note"><strong>逐句翻译：</strong>TypeScript 里的 <code>...x</code> 叫展开（spread），意思是"把数组 x 里的元素<em>逐个</em>摊平放进这个新数组"，而不是把 x 整个当成一个元素塞进去。等价于先 <code>push_back(boundaryMarker)</code>，再对后面几个 vector 依次 <code>insert(end(), v.begin(), v.end())</code>，最后得到一个新的 <code>vector&lt;Message&gt;</code>。<span class="src">compact.ts:330-338</span></p>
+
+  <p>这五个槽位分别装什么、名字里的黑话都是啥意思：</p>
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>槽位</th><th>装的东西</th><th>名词解释</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>boundaryMarker</code></td><td>一条特殊的"边界标记"消息</td><td>记下压缩发生在历史的哪个位置，还带着压缩前的 token 数（<code>preCompactTokenCount</code>）和当时已发现的工具集，方便日志和后续判断</td></tr>
+        <tr><td><code>summaryMessages</code></td><td>摘要包成的那条 user 消息</td><td>带一个 <code>isCompactSummary</code> 标记，程序日后能认出"这条不是人说的，是摘要"</td></tr>
+        <tr><td><code>messagesToKeep</code></td><td>原样留着不动的近期消息</td><td>局部压缩时才有；全量压缩基本为空</td></tr>
+        <tr><td><code>attachments</code></td><td>重读的文件 + plan + skill + 几种 <em>delta</em></td><td><em>attachment（附件）</em>是 harness 在正常对话消息之外额外挂上去的一段内容——不是人说的，也不是模型说的，是程序<strong>替模型补的课</strong>。<br><br>这里先把 <strong><em>delta（增量）</em></strong> 也钉一句，下面表格里连着出现三次：它的意思是<strong>只播报"跟上次相比新增/变了的那一点点"，不把整份清单重发一遍</strong>——整段重发也是要花 token 的。（下面单独展开。）</td></tr>
+        <tr><td><code>hookResults</code></td><td><code>SessionStart</code> hook 的输出</td><td>就是前面讲过的 hook（用户挂的脚本）。压缩相当于"重新开局"，所以这里以 <code>'compact'</code> 为触发源再跑一遍会话开场脚本</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h4><code>attachments</code> 槽位里到底塞了些什么</h4>
+
+  <p><strong>这个槽位是 ClaudeCode 最大的一手独门诀窍（secret sauce）</strong>，值得逐项拆开——因为它回答了一个很实际的问题：<em>压缩之后，模型手上到底还剩什么？</em></p>
+
+  <p>先讲最重要的一项。<strong>摘要里写一句"我读过 <code>foo.ts</code>"其实一点用都没有</strong>——模型手上没有文件内容，照样改不动代码。所以压缩之后，ClaudeCode 会先把 <code>readFileState</code>（harness 内部记着"我读过哪些文件、内容是什么"的一张表）清空，然后<strong>把最近的最多 5 个文件重新读一遍、把当前真实内容塞回上下文</strong>。</p>
+
+  <p>为什么要"重读"而不是"从旧消息里把内容抄回来"？因为<strong>文件可能在这期间已经被改过了</strong>——重读拿到的是<em>此刻</em>的内容，抄回来的是过期快照。这个区别在 agent 场景里是致命的：模型拿着一份三小时前的文件快照去生成 diff，改出来的东西根本打不上。</p>
+
+  <p>其余几项，逐个说清：</p>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>attachment</th><th>它是什么</th><th>为什么压缩后要补</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>重读的文件<br><code>fileAttachments</code></td>
+          <td>最近读过的 ≤5 个文件的<em>当前</em>内容</td>
+          <td>摘要只能说"我读过它"，说不出它的内容；而且旧快照可能已经过期</td>
+        </tr>
+        <tr>
+          <td><code>plan</code><br>（<code>plan_file_reference</code>）</td>
+          <td><strong>计划模式（plan mode）下模型写出来的那份"我打算怎么做"的方案文本。</strong>ClaudeCode 有个 plan mode：只许调研和写方案、<em>不许动手改代码</em>，方案会落盘成一个 markdown 文件（<code>getPlanFilePath</code>）。这个 attachment 把 <strong>plan 的文件路径 + 完整正文</strong>整个挂回上下文。</td>
+          <td>方案是"整件事的纲领"，压缩时被摘要吃掉的话，模型会忘了自己答应过要按什么步骤走<span class="src">compact.ts:545-548 · compact.ts:1467-1487</span></td>
+        </tr>
+        <tr>
+          <td><code>plan_mode</code></td>
+          <td>如果<em>此刻还处在</em> plan mode（<code>toolPermissionContext.mode === 'plan'</code>），再补一条：把"你现在是计划模式，只许规划不许动手"这套指令重新说一遍</td>
+          <td>源码注释说得很直白：这套指令平时只在 tool-use 轮次里注入，压缩一冲就没了——不补的话，模型压完会<strong>直接开始改代码</strong><span class="src">compact.ts:1537-1560</span></td>
+        </tr>
+        <tr>
+          <td><code>skill</code></td>
+          <td><em>skill</em> = 一份按需加载的操作说明书（"怎么发布版本""怎么写迁移脚本"），用到才塞进上下文。这里把本会话已经调用过的 skill 正文重新挂回去</td>
+          <td>同理：摘要里一句"我用了 release skill"没法指导下一步操作</td>
+        </tr>
+        <tr>
+          <td><strong>延迟加载工具的 delta</strong><br><code>deferred_tools_delta</code></td>
+          <td>就是前面那个 note 里提过的 <strong>tool search</strong>：大部分工具的说明书默认不进上下文，模型靠 <code>ToolSearchTool</code> 现搜现加载。这条 attachment 告诉模型"现在有哪些工具能被搜到"。下面单独展开。</td>
+          <td>这份"可搜工具清单"本来就是靠 attachment 挂在旧消息里的，压缩一冲全没了</td>
+        </tr>
+        <tr>
+          <td>MCP 指令的 delta</td>
+          <td>前面钉过：<strong>MCP = Model Context Protocol（模型上下文协议）</strong>，一套让 harness 外接第三方工具/数据源的标准接口（接个 GitHub 服务、接个数据库）。接进来的每个 MCP 服务，除了工具本身，通常还会<em>附带一段给模型看的使用说明</em>（"用这个服务查数据时请注意……"）。这条 delta 播报的就是那段说明。</td>
+          <td>这段说明也在被压掉的历史里，得补回来——不然模型手上有工具、却不知道该怎么正确地用</td>
+        </tr>
+        <tr>
+          <td>agent 名单的 delta</td>
+          <td><strong><em>子 agent（sub-agent）</em>是什么：</strong>当活儿又脏又大（比如"翻遍整个仓库，找出所有用到这个 API 的地方"），主 agent 可以<em>派一个子 agent 去干</em>——给它<strong>另开一块空白的 context</strong>，让它在自己那块记忆里翻箱倒柜，翻完只把一句结论递回来。那几十个文件的原文全烂在它自己的上下文里，随它一起被丢掉，主会话的窗口干干净净。<strong>所以"多个 agent"根本不是角色扮演，纯粹是为了隔离上下文</strong>（细节见 <a href="../concepts/08-orchestration.html">08 · Orchestration</a>）。这条 attachment 播报的就是"你现在能派出去的子 agent 有哪些、各自擅长什么"。</td>
+          <td>这份名单原本也是靠 attachment 挂在旧消息里的，压缩一冲就没了——不补回来，模型就不知道自己还能派人干活，只会什么脏活都自己硬扛，把刚清空的窗口重新填满</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p><strong>"延迟加载工具"到底延迟加载了什么？</strong>（就是前面那个 note 里一句话带过的 tool search，现在正经展开。）这个名字有点绕，但道理很简单，而且直击本页主题——<em>还是 context window 不够用</em>。</p>
+
+  <p>回忆一下：每个工具都要给模型附一份"说明书"（schema：这个工具叫什么、干什么用、参数有哪些、什么类型——就是给模型看的函数声明 + 文档注释）。这份说明书是<strong>实打实占 token 的</strong>，而且每一轮请求都得原样带上（回想 system prompt 那节的第 2 条）。工具一多——内置十几个，再接几个 MCP 服务，动辄上百个——光是把所有工具的 schema 列一遍，就能吃掉几万 token。<em>用户一个字还没说，窗口先被工具说明书占掉一大块。</em></p>
+
+  <p>于是有了 <strong>defer_loading（延迟加载）</strong>：大部分工具的 schema <em>一开始根本不进上下文</em>（API 侧会把它们从 token 计数里滤掉，不占额度），模型真要用的时候，通过一个专门的 <code>ToolSearch</code> 工具去<strong>搜、然后按需把那个工具的说明书加载进来</strong>。<strong>还是那个比方：</strong>把"一上来就把所有头文件都 <code>#include</code> 进来"，改成"用到哪个再引哪个"。</p>
+
+  <p>harness 会用一条 attachment 告诉模型"现在有哪些工具可以通过 ToolSearch 拿到"。名字里那个 <em>delta（增量）</em>就是上面钉过的意思：<strong>只播报跟上次相比新增/变化的那一点点，不整段重发</strong>——毕竟整段清单本身也是要花 token 的。</p>
+
+  <p>那压缩之后为什么要重新播报？源码注释一句话说透，而且这个实现手法相当漂亮：</p>
+  <pre><code>// Compaction ate prior delta attachments. Re-announce from the current
+// state so the model has tool/instruction context on the first
+// post-compact turn. Empty message history → diff against nothing →
+// announces the full set.
+for (const att of getDeferredToolsDeltaAttachment(
+  context.options.tools,
+  context.options.mainLoopModel,
+  [],                              // ← 注意这个空数组
+  { callSite: 'compact_full' },
+)) {
+  postCompactFileAttachments.push(createAttachmentMessage(att))
+}</code></pre>
+  <p class="note"><strong>逐句翻译：</strong><code>for (const att of xs)</code> 就是最普通的遍历循环，一个个走过 <code>xs</code> 里的元素（C++ 里写成 <code>for (const auto&amp; att : xs)</code>）。真正的妙处在第三个参数那个 <code>[]</code>——正常调用时这里传的是"消息历史"，函数会拿它跟当前工具集做 diff，只播报新增的部分。<strong>压缩之后，harness 直接传了个<em>空历史</em>进去：跟"什么都没播报过"做 diff，结果自然就是"全都得播报一遍"。</strong>一个增量函数，喂它一段空历史，就自动退化成了全量播报——不用另写一个全量版本。注释里那句 "Empty message history → diff against nothing → announces the full set" 说的就是这个。<span class="src">compact.ts:563-574</span></p>
+
+  <p>这背后的道理，其实是压缩这件事最容易被忽视的一半：<strong>压缩不只是"丢掉旧的"，它同时还得"把该在场的东西重新请回来"。</strong>那些原本散落在旧消息里的、模型赖以工作的环境信息——文件内容、方案、技能、可搜的工具清单、MCP 的使用说明、能派出去的子 agent 名单——被摘要一冲全没了，代码必须一件件把它们捡回来。</p>
+
+  <p>重注入的预算写得很死：</p>
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>常量</th><th>值</th><th>位置</th><th>管什么</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>POST_COMPACT_MAX_FILES_TO_RESTORE</code></td><td><strong>5</strong></td><td>compact.ts:122</td><td>最多重读 5 个文件</td></tr>
+        <tr><td><code>POST_COMPACT_MAX_TOKENS_PER_FILE</code></td><td><strong>5,000</strong></td><td>compact.ts:124</td><td>单个文件最多占 5K token</td></tr>
+        <tr><td><code>POST_COMPACT_TOKEN_BUDGET</code></td><td><strong>50,000</strong></td><td>compact.ts:123</td><td>重注入文件的总预算</td></tr>
+        <tr><td><code>POST_COMPACT_MAX_TOKENS_PER_SKILL</code></td><td><strong>5,000</strong></td><td>compact.ts:129</td><td>单个 skill 最多 5K</td></tr>
+        <tr><td><code>POST_COMPACT_SKILLS_TOKEN_BUDGET</code></td><td><strong>25,000</strong></td><td>compact.ts:130</td><td>skill 的总预算</td></tr>
+        <tr><td><code>MAX_COMPACT_STREAMING_RETRIES</code></td><td><strong>2</strong></td><td>compact.ts:131</td><td>降级到普通流式路径后的重试次数（就是前面那条 streaming fallback）</td></tr>
+        <tr><td><code>MAX_PTL_RETRIES</code></td><td><strong>3</strong></td><td>compact.ts:227</td><td>压缩请求自己超长时的重试次数</td></tr>
+        <tr><td><code>COMPACT_MAX_OUTPUT_TOKENS</code></td><td><strong>20,000</strong></td><td>utils/context.ts:12</td><td>摘要这次调用允许输出的上限</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p><strong>整条主流程</strong>（<code>compactConversation</code>，<span class="src">compact.ts:387-763</span>）串起来是这样：</p>
+  <ol>
+    <li><code>stripImagesFromMessages</code>：先把图片/文档换成 <code>[image]</code>/<code>[document]</code> 文字标记——不然光是"压缩"这一次请求自己就可能撞 PTL。</li>
+    <li>跑 <code>PreCompact</code> hook（用户挂的那个压缩前脚本，还能顺手塞进一段 <code>customInstructions</code>），然后叫模型生成摘要——fork 出去、复用 prompt cache，就是前面那套首尾禁工具的 prompt；万一那一轮吐不出文字，就掉进 streaming fallback 重试。</li>
+    <li><strong>万一压缩请求自己就 PTL 了</strong>（历史太长，连"请你总结一下"这个请求都发不出去）：<code>truncateHeadForPTLRetry</code> 从<em>头部</em>丢掉最老的一整组 <em>API-round</em>（一次"请求 → 回应"往返里产生的那一组消息）。<strong>注意"整组丢"三个字</strong>——回忆开头讲的 <code>tool_use</code>/<code>tool_result</code> 必须成对：从中间切一刀会留下配不上对的半截，请求当场就废。所以只能整组整组地砍。最多重试 3 次。<span class="src">compact.ts:243-291</span></li>
+    <li>清空 <code>readFileState</code>，然后重注入上面那一整套 attachment：重读文件、plan、plan_mode、用过的 skill、延迟加载工具的 delta、MCP 指令的 delta、agent 名单的 delta，最后跑 <code>SessionStart</code> hook 拿它的输出。</li>
+    <li>造 <code>boundaryMarker</code>，把摘要包成 user 消息，按上面那个数组顺序拼出新历史。</li>
+  </ol>
+  <p>最后在主循环里，压缩结果被这样应用：<code>messagesForQuery = postCompactMessages</code>——<strong>整段消息数组被换掉</strong>，然后当前这次 query 若无其事地继续跑。<span class="src">query.ts:454-535</span></p>
+
+  <h3><span class="tag tag-cx">Codex</span>：代码硬塞回用户原话</h3>
+
+  <p>Codex 的 prompt 里<em>没有</em>"请列出所有 user 消息"这条要求。它压根不求模型——直接用 Rust 代码把用户原话塞回去。<code>run_compact_task_inner_impl</code>（<span class="src">compact.rs:322-368</span>）依次做这几件事：</p>
+
+  <ol>
+    <li><strong>拼摘要正文</strong>：<pre><code>let summary_text = format!("{SUMMARY_PREFIX}\n{summary_suffix}");</code></pre>
+      <p class="note"><strong>逐句翻译：</strong><code>format!</code> 是<strong>按模板拼字符串</strong>——花括号里直接写变量名，运行时把变量的值填进去，跟 <code>printf</code>、跟 Python 的 f-string 是一回事。它返回一个 <code>String</code>：自己在堆上持有内容的字符串，区别于前面那个只是"借着看一眼、不拥有内容"的 <code>&amp;str</code>。<code>summary_suffix</code> 就是模型刚吐出来的那段摘要（<span class="src">compact.rs:324</span>）。所以这一行拼出来的东西是：<strong>前缀"这是另一个模型写的摘要" + 换行 + 摘要正文</strong>。</p>
+    </li>
+    <li><strong>把真·user 消息全捞出来</strong>：<code>collect_user_messages</code> 扫一遍原始历史，挑出所有真正由用户发出的消息（把那些"其实是摘要"的排除掉），并保留它们的元数据。<span class="src">compact.rs:499-522</span></li>
+    <li><strong>拼新历史</strong>：<code>build_compacted_history</code> 从<em>最新往回</em>挑用户消息，累计不超过 <code>COMPACT_USER_MESSAGE_MAX_TOKENS = 20,000</code>，超了就把最后那条截断。最终顺序是：<br>
+      <code>[initial_context] + [挑中的近期 user 消息（逐字）] + [summary_text 包成一条 user 消息]</code><br>
+      这里的 <code>initial_context</code>（源码里也叫 <em>world_state</em>）是 Codex 的"开场底料"——<strong>就是前面第四节钉过的那一截：system prompt、环境信息、工具当前状态，这些每轮都得在场、又压不掉的东西。</strong>压缩把历史整个换掉之后，这截底料必须由代码重新铺一遍。<span class="src">compact.rs:585-659</span></li>
+    <li><strong>底料放在哪，分两种情况</strong>（枚举 <code>InitialContextInjection</code>，<span class="src">compact.rs:64-85</span>）：
+      <ul>
+        <li><code>DoNotInject</code>（采样前压缩 / 手动 <code>/compact</code>）：把旧的 initial context 清掉不管——反正下一个正常 turn 开头会完整重新注入一份最新的。</li>
+        <li><code>BeforeLastUserMessage(world_state)</code>（干到一半时压缩）：把 initial context 插到"最后一条真·user 消息<em>之前</em>"。<strong>为什么这么别扭？</strong>因为模型被训练成"mid-turn 压缩之后，摘要应该是历史里的最后一项"——底料只能往前塞，不能压在摘要后面，否则模型会认不出这个格式。<span class="src">compact.rs:538-583</span></li>
+      </ul>
+    </li>
+    <li><strong>收尾</strong>：<code>advance_auto_compact_window</code> 推进压缩窗口计数、<code>replace_compacted_history</code> 整体替换历史、<code>recompute_token_usage</code> 重算 token 账本。<span class="src">compact.rs:334-368</span></li>
+    <li><strong>给用户提个醒</strong>（<span class="src">compact.rs:372-375</span>）：<code>Heads up: Long threads and multiple compactions can cause the model to be less accurate. Start a new thread when possible to keep threads small and targeted.</code>——难得的一句大实话：压多了模型确实会变笨，能开新会话就开新会话。</li>
+  </ol>
+
+  <p><strong>压缩过程自己也撑爆了怎么办？</strong>Codex 的处理和 ClaudeCode 同构：收到 <code>ContextWindowExceeded</code> 错误就调 <code>history.remove_first_item()</code>，从<em>头部</em>删掉最老的一项、腾出空间再重试。为什么删头不删尾？两个理由：尾部是最近、最相关的消息，删了最亏；而且从头删能尽量保住前缀的一致性（想想前面说的 prompt cache——前缀一变，缓存全丢）。<span class="src">compact.rs:284-293</span></p>
+
+  <p><strong>还有一条"干脆不叫模型"的退路。</strong>当 <code>Feature::TokenBudget</code> 这个开关打开时，压缩<em>完全跳过摘要生成</em>——不叫模型、不写 prompt，直接 <code>start_new_context_window</code> 开一个干净窗口从头来，但压缩前后的 hook 生命周期照走一遍。这是最极端的退化：宁可丢掉全部中间推理，也不冒"摘要这次调用又失败"的风险。<span class="src">compact_token_budget.rs:48-91</span></p>
+
+  <h2>四、两种取舍，到底差在哪</h2>
+
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode</span> 重 prompt · 模板化</h4>
+      <p>它信的是"把要求写清楚，让模型产出一份<strong>人也读得懂的详尽日志</strong>"。九段模板、逐字引用、完整代码片段，全写进 prompt；压缩后再把最近 5 个文件重读一遍塞回去。这份摘要面向的是"同一个助手接着往下写 + 人能 review + 命令行 <code>--resume</code>（恢复历史会话）时能看懂"。</p>
+      <p>可改的地方集中在 <code>customInstructions</code>（前面讲过：用户敲 <code>/compact</code> 时跟的那句话，或 <code>PreCompact</code> hook 吐回来的自定义要求，拼在九段模板后面），外加一堆环境变量开关；prompt 主体是写死的模板。</p>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex</span> 轻 prompt · 代码兜底</h4>
+      <p>关键不变量（用户原话、initial_context、文件状态）全部由 <strong>Rust 代码</strong>保证，prompt 只负责把中间那堆推理压成一张便条——所以它能写得极短，也更抗"模型不听话"：代码兜住的东西，模型漏没漏都不影响结果。摘要面向的是"<strong>另一个</strong> LLM 无缝接手"（<code>SUMMARY_PREFIX</code> 特意弱化了"我的记忆被删了"这种感觉）。</p>
+      <p>整段 prompt 能被 <code>config.compact_prompt</code> 或服务端配置一把换掉；另有远程压缩、token-budget（干脆不用 LLM）两条退路。</p>
+    </div>
+  </div>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>维度</th><th>ClaudeCode</th><th>Codex</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>prompt 篇幅</td><td>~4KB：九段模板 + analysis 草稿 + 例子 + 首尾禁工具</td><td>~7 行 bullet 便条</td></tr>
+        <tr><td>输出模板</td><td>强结构，9 个固定小节</td><td>没有小节，只要 concise / structured</td></tr>
+        <tr><td>"保留全部 user 消息"</td><td>靠 <strong>prompt</strong>（第 6 节让模型自己列）</td><td>靠 <strong>代码</strong>（<code>collect_user_messages</code> + 20K 预算逐字塞回）</td></tr>
+        <tr><td>防意图漂移</td><td>Next Step 必须 verbatim 引用、不许跑偏</td><td>保留用户原话 + <code>SUMMARY_PREFIX</code> 那句"别重复劳动"</td></tr>
+        <tr><td>文件/代码怎么保住</td><td>prompt 要完整片段 + 压缩后重读 ≤5 个文件</td><td>靠下一轮重新注入 initial_context</td></tr>
+        <tr><td>摘要在历史里的角色</td><td>一条 user 消息，前缀"本会话是接着上一段继续的"，附 transcript 取证路径</td><td>一条 user 消息，前缀"这是<em>另一个</em>模型写的摘要"，没有取证指针</td></tr>
+        <tr><td>触发线</td><td>有效窗口 − <strong>13K</strong>（固定量）</td><td>窗口 × <strong>90%</strong>（有效窗口先 ×95%）</td></tr>
+        <tr><td>触发点</td><td>主循环一处</td><td>三处：采样前 / 干到一半 / 换模型时</td></tr>
+        <tr><td>压缩请求自己也超长</td><td><code>truncateHeadForPTLRetry</code> 丢最老一组往返，≤3 次</td><td><code>remove_first_item()</code> 从头部删，循环重试</td></tr>
+        <tr><td>摘要那一轮吐不出文字</td><td>掉进 streaming fallback：放弃缓存、砍光工具表、重发，≤2 次</td><td>token-budget 开关下干脆不叫模型</td></tr>
+        <tr><td>退化 / 熔断</td><td>连续失败 3 次熔断</td><td>token-budget 跳过摘要开新窗口 · 远程压缩</td></tr>
+        <tr><td>轻量层</td><td>micro-compaction，只清 tool_result</td><td><code>BodyAfterPrefix</code> 口径把固定前缀排除出预算</td></tr>
+        <tr><td>可插拔性</td><td><code>PreCompact</code> hook 的 <code>customInstructions</code> + 一堆环境变量</td><td><code>config.compact_prompt</code> 整段覆盖 + 服务端下发</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>差异背后的逻辑，说白了就一句：<strong>关键不变量应该由谁来守？</strong>ClaudeCode 押在 prompt 上——把该做的事写得足够清楚，模型就会照做，而且顺便产出一份人类可读的日志。Codex 押在代码上——模型有可能不听话，那就别指望它：用户原话由 <code>collect_user_messages</code> 逐字塞回，底料由 <code>initial_context</code> 重新注入，prompt 只负责压那些"丢了也不致命"的中间推理。这也解释了为什么 Codex 的 prompt 可以只有 7 行——<em>它本来就没打算靠这 7 行守住什么。</em></p>
+
+  <h2>五、还有一档更便宜的：micro-compaction</h2>
+
+  <p>最后补一条比"全量摘要"轻得多、也靠前得多的第一道防线——<span class="tag tag-cc">ClaudeCode</span> 的 <strong>micro-compaction（微压缩）</strong>。它压根不生成摘要（也就不用调模型、不花钱、不冒险），只是把老的 <code>tool_result</code>（还记得吗：程序执行完工具后塞回去的那种结果消息）内容原地换成一句常量：</p>
+  <pre><code>TIME_BASED_MC_CLEARED_MESSAGE = '[Old tool result content cleared]'</code></pre>
+  <span class="src">microCompact.ts:36</span>
+
+  <p>为什么这招划算？两点。<strong>一是它掏空的正好是最肥的那块肉</strong>——一次 <code>Read</code> 的结果可能就是几千 token（前面刚说过：撑爆窗口的元凶从来不是你打的字，而是这几十条工具输出），而三小时前读的那个文件内容，此刻多半已经没用了。<strong>二是它<em>不动消息的前缀结构</em></strong>，只把中间那些又长又过期的工具输出替换成一句话，前面那一大截保持逐字不变——所以 prompt cache 的前缀还能继续命中（回想一下：缓存要求开头一个字都不能差）。而全量摘要是把整段历史换掉，缓存必然全丢、下一轮全是 <code>cache_creation</code>。</p>
+
+  <p>它只对 8 类工具的结果动手——Read / shell / Grep / Glob / WebSearch / WebFetch / Edit / Write（<span class="src">microCompact.ts:41-50</span>），这些工具的输出通常又大又"过期即无用"。</p>
+
+  <p>三层防线在主循环里是<strong>依次</strong>跑的，不互斥——先用便宜手段清一波，扛不住了再上贵的：</p>
+  <ol>
+    <li><code>snip</code>（裁剪掉个别超长内容）—— <span class="src">query.ts:396</span></li>
+    <li><code>microcompact</code>（清空老的 tool_result，不用调模型）—— <span class="src">query.ts:412-426</span></li>
+    <li><code>autocompact</code>（真正的全量摘要，要调一次模型）—— <span class="src">query.ts:454</span></li>
+  </ol>
+
+  <h2>六、可以内化什么</h2>
+  <ol>
+    <li><strong>"防意图漂移"是压缩里最值钱的一件事。</strong>"下一步必须逐字引用最近的对话 + 保留全部用户原话 + 不许跑去做旧任务"——这是压缩最容易翻车的地方（模型压完就开始干一件三小时前你已经否掉的事）。要么写进模板（ClaudeCode），要么用代码强制留住（Codex），别指望它自己不飘。</li>
+    <li><strong>代码兜底关键不变量，胜过纯 prompt。</strong>Codex 用 <code>collect_user_messages</code> + 20K 预算把用户原话逐字塞回，比"求模型别漏"可靠得多。合理的分工是：<em>prompt 负责压中间推理，代码负责守住不能丢的东西。</em></li>
+    <li><strong>prompt 的结构会被具体模型的行为逼出来。</strong>ClaudeCode 首尾双重"禁止调工具"，是因为某些模型在 fork + <code>maxTurns=1</code> 的情况下会把唯一一轮浪费在一次注定被拒的工具调用上（实测 2.79%），结果只能掉进那条又慢又贵的 streaming fallback。压缩这种"岔开主线、单独问模型一次"的 side-query，一定要把输出形态说死。</li>
+    <li><strong>省钱的优化会反过来给你挖坑。</strong>为了命中 prompt cache 而被迫继承整套工具定义，正是模型"手贱去调工具"的根源。降级路径之所以兜得住，恰恰是因为它放弃了缓存、于是能把工具表砍空。<em>每一个"为了省钱而保持一致"的约束，都在别处欠了一笔债。</em></li>
+    <li><strong>有损压缩要留一根"回原始取证"的指针。</strong>ClaudeCode 在摘要里附上 transcript 路径——摘要靠不住的时候，模型自己能回去查原始日志。</li>
+    <li><strong>压缩不只是"丢掉旧的"，还得"把该在场的重新请回来"。</strong>摘要里写一句"我读过 foo.ts"没有任何用；把文件<em>此刻</em>的内容重新读回来塞进去（ClaudeCode 最多 5 个、每个 ≤5K），模型才有得改。plan、skill、可搜工具清单、MCP 说明、子 agent 名单同理——它们原本散落在被压掉的旧消息里，代码必须一件件捡回来。</li>
+    <li><strong>分档：全量摘要 vs 只清 tool_result。</strong>micro-compaction 只清那 8 类工具的结果、不用调模型、还能保住 prompt cache，比全量摘要便宜一个数量级，理应当第一道防线。</li>
+    <li><strong>阈值必须给"摘要输出本身"留空间。</strong>ClaudeCode 预留 20K，依据是真实分布 p99.99 = 17,387——这个数字是量出来的，不是猜的。</li>
+    <li><strong>压缩失败要熔断。</strong>连败 3 次就停手，否则一个永远压不动的超长会话会无限烧 API（真实事故：1,279 个会话、每天约 250K 次无效调用）。</li>
+    <li><strong>压缩自己也可能撑爆。</strong>两边都专门处理了这一层递归的尴尬，而且都是<em>从头部</em>删、<em>整组</em>删——保住最近的消息，保住能命中缓存的前缀，也保住 <code>tool_use</code>/<code>tool_result</code> 的配对完整。</li>
+  </ol>
+
+  <div class="rel">
+    <h4>相关</h4>
+    <ul>
+      <li><a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 怎么被调用</a>（token / context window / system prompt / tool_use / prompt cache 的完整版）</li>
+      <li><a href="../concepts/05-context-state.html">05 · State & Context</a></li>
+      <li><a href="../concepts/08-orchestration.html">08 · Orchestration</a>（子 agent 为什么存在：它的本质是 context 隔离）</li>
+      <li><a href="../deep-dives/q1-context-assembly.html">Q1 · 上下文怎么塞进 LLM</a></li>
+    </ul>
+  </div>
+
+  <div class="foot">
+    源码分析基于 <a href="https://github.com/Rito-w/ClaudeCode">Rito-w/ClaudeCode</a> 与 <a href="https://github.com/openai/codex">openai/codex</a>。所有论断指到 <code>文件:行号</code>，常量为源码确切值。
+  </div>
+
+</div>
+</body>
+</html>

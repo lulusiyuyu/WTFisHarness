@@ -1,0 +1,1288 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>沙箱是怎么跑起来的？ · WTFisHarness</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<div class="wrap">
+
+  <nav class="nav">
+    <a href="../index.html" class="home">WTFisHarness</a>
+    <a href="../index.html#foundations">前置知识</a>
+    <a href="../index.html#concepts">九大组件</a>
+    <a href="../index.html#deep">专项深挖</a>
+    <a href="../graph.html">关系图</a>
+    <span class="spacer"></span>
+    <a href="https://github.com/Rito-w/ClaudeCode">ClaudeCode</a>
+    <a href="https://github.com/openai/codex">Codex</a>
+  </nav>
+
+  <div class="crumb"><a href="../index.html#deep">专项深挖</a> / q8 · sandbox-runtime</div>
+
+  <h1>沙箱是怎么跑起来的？</h1>
+  <p class="lede">模型说"我想跑这条 shell 命令"，程序真的把它 spawn 出去之前，能不能先给它套一个连内核都认的笼子？这一页把 ClaudeCode 和 Codex 两条沙箱链路从"要不要沙箱"一路拆到"最终 argv 长什么样"。两家用的内核机制几乎一模一样，但工程路线彻底分岔。</p>
+
+  <h2>先从一个场景进来</h2>
+
+  <p>你让 agent 帮你"把这个仓库的依赖升级一下"。这里的 <strong>agent</strong> 是指"能自己动手干活的 LLM"，而让它真能动手的那层程序叫 <strong>harness</strong>——LLM 本身只会想和说，harness 才是它的手脚。（这两个词第一次见？先看 <a href="../foundations/f1-what-is-agent-harness.html">前置1 · 什么是 agent、什么是 harness</a>。）</p>
+
+  <p>于是模型输出了一个 <strong>tool_use</strong> 请求：<code>Bash("npm install")</code>。注意——模型<em>并没有</em>执行任何东西，它只是在回复里吐出一段结构化的 JSON，说"我想调 Bash 这个工具，参数是这串命令"。真正 <code>spawn()</code> 的永远是 harness 这段普通程序。（不熟悉 tool_use 的确切含义？看 <a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 到底怎么被调用</a>。）</p>
+
+  <p>这就是整个 harness 的核心闸门思想：<strong>模型只产生意图，不产生效果</strong>。效果由谁产生、在什么约束下产生，是 harness 说了算。</p>
+
+  <p>问题来了。<code>npm install</code> 会跑第三方包的 <code>postinstall</code> 脚本。那个脚本可以：读你的 <code>~/.ssh/id_rsa</code>、把它 POST 到某个域名、顺手改掉 harness 自己的配置文件让下次审批全部自动通过。模型是善意的，命令看起来也人畜无害——但<strong>命令跑起来之后能干什么，和模型想干什么，是两回事</strong>。</p>
+
+  <p>没有沙箱会怎样？那条命令就是以你本人的 UID、你本人的完整权限，在你本人的机器上裸奔。你的所有防线只剩"跑之前问一下用户"。而用户看到 <code>npm install</code> 只会按 y。</p>
+
+  <div class="note">
+    <strong>两道闸门，性质完全不同。</strong> 一道是<em>权限系统</em>（规则匹配 + 弹窗问人），它在命令<em>跑之前</em>做判断，靠的是"我猜这条命令是安全的"——本质是启发式，可以被复合命令、别名、脚本嵌套绕过。另一道是<em>沙箱</em>，它在命令<em>跑起来之后</em>由操作系统内核强制执行——进程根本没有能力写到工作区之外，绕不过去，因为它不是"检查"，而是"物理上做不到"。权限系统那一侧详见 <a href="../concepts/04-policy-sandbox.html">组件04 · policy &amp; sandbox</a>；这一页只讲沙箱这一侧。
+  </div>
+
+  <figure>
+    <svg viewBox="0 0 780 175" role="img" aria-label="从模型意图到真正执行，中间的两道闸门">
+      <defs>
+        <marker id="q8ar0" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+      <g class="arrow">
+        <path d="M130 84 L158 84" marker-end="url(#q8ar0)"/>
+        <path d="M294 84 L322 84" marker-end="url(#q8ar0)"/>
+        <path d="M466 84 L494 84" marker-end="url(#q8ar0)"/>
+        <path d="M628 84 L656 84" marker-end="url(#q8ar0)"/>
+      </g>
+
+      <rect class="box-hi" x="20" y="60" width="110" height="48" rx="6"/>
+      <text class="lbl-hi" x="75" y="89" text-anchor="middle">LLM</text>
+      <text class="cap" x="75" y="128" text-anchor="middle">只输出意图</text>
+      <text class="cap" x="75" y="145" text-anchor="middle">tool_use 请求</text>
+
+      <rect class="box" x="162" y="60" width="132" height="48" rx="6"/>
+      <text class="lbl" x="228" y="89" text-anchor="middle">Bash 工具</text>
+      <text class="cap" x="228" y="128" text-anchor="middle">harness 接住意图</text>
+
+      <rect class="box" x="326" y="60" width="140" height="48" rx="6"/>
+      <text class="lbl" x="396" y="89" text-anchor="middle">权限规则 / 问用户</text>
+      <text class="cap" x="396" y="128" text-anchor="middle">软闸门：靠猜、可绕</text>
+
+      <rect class="box-hi" x="498" y="60" width="130" height="48" rx="6"/>
+      <text class="lbl-hi" x="563" y="89" text-anchor="middle">OS 沙箱</text>
+      <text class="cap" x="563" y="128" text-anchor="middle">硬闸门：内核拒绝</text>
+
+      <rect class="box" x="660" y="60" width="104" height="48" rx="6"/>
+      <text class="lbl" x="712" y="89" text-anchor="middle">spawn 执行</text>
+      <text class="cap" x="712" y="128" text-anchor="middle">真正产生效果</text>
+    </svg>
+    <figcaption>沙箱不是"再检查一遍"，而是把进程放进一个它物理上出不去的盒子</figcaption>
+  </figure>
+
+  <h2>动手前先认几个词</h2>
+
+  <p>后面会反复出现四个 OS 层面的名字：<code>seccomp</code>、<code>namespace</code>、<code>bubblewrap</code>、<code>Seatbelt</code>。它们不是这两个项目发明的，是 Linux/macOS 本来就有的机制。这里统一交个底，后面就不用停下来解释了。</p>
+
+  <p>不过在那之前，得先补一个更基础的词——它是整个 Linux 沙箱的地基，下面 bubblewrap 那一行会直接用到。</p>
+
+  <h3>先补一课：bind mount 是什么</h3>
+
+  <p>先说 <code>mount</code>：它把一块磁盘分区"接"到 <code>/mnt/data</code> 这个路径上，此后访问 <code>/mnt/data/...</code> 就是在访问那块盘。<strong>bind mount</strong> 是它的一个变种，命令写作 <code>mount --bind &lt;源&gt; &lt;目标&gt;</code>，作用是：<strong>把一个<em>已经存在</em>的目录（或单个文件）再挂到另一个路径上，让这两个路径指向同一份内容。</strong></p>
+
+  <pre><code># 宿主机上本来只有 /home/you/proj 这个目录
+mount --bind /home/you/proj  /sandbox/workspace
+
+# 此后这两条路径看到的是同一批文件、同一批 inode：
+/home/you/proj/main.cpp   ←→   /sandbox/workspace/main.cpp    # 同一个文件
+# 在任意一边改动，另一边立刻可见（因为压根就是一份东西）</code></pre>
+
+  <p>关键是"同一份"三个字。bind mount <em>不是</em>拷贝（不占额外空间，改一边另一边立刻可见），也<em>不是</em>符号链接（不是在目标位置放一个"指向别处"的特殊文件，而是内核在挂载表里真的记了一笔：<em>走到这条路径时，改去看那个目录</em>）。更贴切的说法是：它给同一份数据<strong>又取了一个名字</strong>（就像给一个对象起个别名），而不是复制出第二份。</p>
+
+  <p>再加一个"只读"选项，就成了沙箱最常用的动作：<strong>把宿主机的某个目录，以只读方式，暴露到沙箱世界的某条路径上</strong>。bubblewrap 的 <code>--ro-bind A B</code> 就是这个意思（ro = read-only），<code>--bind A B</code> 则是可读写。</p>
+
+  <p>为什么沙箱离不开它？因为沙箱的做法是"<strong>先给进程一个空世界，再往里挂东西</strong>"：先把根目录换成一个空的内存文件系统（进程 <code>ls /</code> 什么都看不到），然后把该让它看见的目录一条条 bind 进去——<code>/usr</code> 只读、<code>/etc</code> 只读、项目目录可写。<strong>没被 bind 进去的东西，在那个世界里根本不存在</strong>：不是"打开时报权限不足"，而是 <code>/home/you/.ssh</code> 这条路径压根没有。这跟"给文件设权限位"是两种完全不同的思路——权限位是"你看得见但不让你碰"，bind mount 白名单是"你连它的存在都感知不到"。</p>
+
+  <h3>回到那四个名字</h3>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>名字</th><th>是什么</th><th>拿它干什么</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><code>seccomp</code> BPF</td>
+          <td>Linux 内核的<strong>系统调用过滤器</strong>。给内核装一段小程序（BPF 字节码），此后这个进程每发一次 syscall，内核先跑这段程序，决定是放行、返回错误码，还是直接杀掉。</td>
+          <td>拦 <code>connect()</code> / <code>bind()</code> 实现断网；恒禁 <code>ptrace</code> 之类的危险 syscall。</td>
+        </tr>
+        <tr>
+          <td><code>namespace</code></td>
+          <td>Linux 的<strong>资源视图隔离</strong>，Docker 就是靠它。拆掉网络 namespace，进程眼里就一张网卡都没有；拆掉 PID namespace，它看不见外面的进程。</td>
+          <td>断网、隔离进程树、以非 root 身份重建挂载点。</td>
+        </tr>
+        <tr>
+          <td><code>bubblewrap</code>（<code>bwrap</code>）</td>
+          <td>一个命令行小工具，把上面这些 namespace + 刚讲的 bind mount 的脏活，包装成一串好用的 flag。<code>bwrap --ro-bind /usr /usr -- cmd</code> 就是"给 cmd 造一个只有只读 <code>/usr</code> 的世界"。Flatpak 用的就是它。</td>
+          <td>Linux 上的<strong>文件系统</strong>隔离。</td>
+        </tr>
+        <tr>
+          <td>Seatbelt / <code>sandbox-exec</code></td>
+          <td>macOS 自带的沙箱框架。写一段 <strong>SBPL</strong> 策略（Sandbox Profile Language，语法长得像 Lisp、满屏括号，怎么读后面会专门讲一节），交给 <code>/usr/bin/sandbox-exec</code>，它把策略装进内核再执行你的命令。Chrome、Safari 的渲染进程都跑在里面。</td>
+          <td>macOS 上的文件系统 + 网络隔离，一步到位。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2>这一页要回答的三个问题</h2>
+
+  <p>先给一个<strong>不算剧透的事实</strong>：两家用的内核机制几乎一模一样。macOS 都走 Seatbelt（<code>/usr/bin/sandbox-exec -p &lt;SBPL策略&gt;</code>），Linux 都走 bubblewrap（管文件系统）+ seccomp BPF（管网络和危险 syscall）。也就是说，"<em>怎么</em>把一条命令关进笼子"这一步，业界基本已有共识，没什么可争的。</p>
+
+  <p>真正分岔的是<strong>笼子之外</strong>的三个工程决定。它们也是这一页的三条主线：</p>
+
+  <div class="key">
+    <span class="l">带着这三个问题往下读</span>
+    <strong>① 沙箱的代码放在哪？</strong>——是塞进一个外部包（用得上但读不到），还是原生写在仓库里（逐行可审计）？<br>
+    <strong>② 默认是开还是关？</strong>——开箱即用的那一刻，你到底有没有沙箱？<br>
+    <strong>③ 沙箱和"审批"这两个东西怎么连起来？</strong>——这里说的"<strong>连</strong>"指的是<em>调用关系</em>：是先问用户、再决定沙箱，还是先默认关进沙箱、被内核拒了再回头问用户？<span class="src">本文后面会把这层调用关系叫"接线"或"耦合方向"，这两个说法在本文里是<strong>同一个意思</strong>，就是"谁在前、谁在后、谁触发谁"。</span>
+  </div>
+
+  <p>先不揭晓答案。我们从"要不要沙箱"这个判断一路挖到最终 <code>spawn</code> 出去的 argv，素材攒够了，答案自己会浮出来——文末会专门回到这三个问题上。（顺便说一句结论的味道：这三问两家<em>几乎处处相反</em>。）</p>
+
+  <div class="note">
+    <strong>这一页很长，先说怎么读。</strong> 主线只有一条：<em>一条命令，从"要不要沙箱"一路走到"最终 argv 长什么样"</em>。沿途那几张大表——SBPL 基础策略的逐条解释、seccomp 的 syscall 名单、探针的几个常量——都是<strong>扫读材料</strong>：看一眼感受质感就够了，<strong>一条都不需要记</strong>。真正要带走的东西全都收在文末的"回到开头的三个问题"和"可以内化什么"两节里。中途累了，直接跳到那两节，也不会断链。
+  </div>
+
+  <h2>一张图：两条路线，同一个内核底座</h2>
+
+  <figure>
+    <svg viewBox="0 0 780 340" role="img" aria-label="两个项目的沙箱链路对照">
+      <defs>
+        <marker id="q8ar1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+      <g class="arrow">
+        <path d="M390 48 L200 70" marker-end="url(#q8ar1)"/>
+        <path d="M390 48 L580 70" marker-end="url(#q8ar1)"/>
+        <path d="M180 116 L180 138" marker-end="url(#q8ar1)"/>
+        <path d="M600 116 L600 138" marker-end="url(#q8ar1)"/>
+        <path d="M180 184 L180 206" marker-end="url(#q8ar1)"/>
+        <path d="M600 184 L600 206" marker-end="url(#q8ar1)"/>
+        <path d="M180 252 L320 288" marker-end="url(#q8ar1)"/>
+        <path d="M600 252 L460 288" marker-end="url(#q8ar1)"/>
+      </g>
+
+      <rect class="box-hi" x="290" y="14" width="200" height="34" rx="6"/>
+      <text class="lbl-hi" x="390" y="35" text-anchor="middle">模型发起的 bash 命令</text>
+
+      <rect class="box-cc" x="64" y="72" width="232" height="44" rx="6"/>
+      <text class="lbl-cc" x="180" y="90" text-anchor="middle">shouldUseSandbox()</text>
+      <text class="cap" x="180" y="106" text-anchor="middle">要不要沙箱</text>
+
+      <rect class="box-cx" x="484" y="72" width="232" height="44" rx="6"/>
+      <text class="lbl-cx" x="600" y="90" text-anchor="middle">get_platform_sandbox()</text>
+      <text class="cap" x="600" y="106" text-anchor="middle">选哪种平台沙箱</text>
+
+      <rect class="box-cc" x="64" y="140" width="232" height="44" rx="6"/>
+      <text class="lbl-cc" x="180" y="158" text-anchor="middle">wrapWithSandbox()</text>
+      <text class="cap" x="180" y="174" text-anchor="middle">命令字符串级包裹</text>
+
+      <rect class="box-cx" x="484" y="140" width="232" height="44" rx="6"/>
+      <text class="lbl-cx" x="600" y="158" text-anchor="middle">argv + arg0 re-exec</text>
+      <text class="cap" x="600" y="174" text-anchor="middle">进程 spawn 边界</text>
+
+      <rect class="box-cc dashed" x="64" y="208" width="232" height="44" rx="6"/>
+      <text class="lbl-cc" x="180" y="226" text-anchor="middle">@anthropic-ai/sandbox-runtime</text>
+      <text class="cap" x="180" y="242" text-anchor="middle">外部 npm 包（本仓库看不到实现）</text>
+
+      <rect class="box-cx" x="484" y="208" width="232" height="44" rx="6"/>
+      <text class="lbl-cx" x="600" y="226" text-anchor="middle">codex-linux-sandbox · sandbox-exec</text>
+      <text class="cap" x="600" y="242" text-anchor="middle">仓库内原生（逐行可读）</text>
+
+      <rect class="box-hi" x="150" y="288" width="480" height="42" rx="6"/>
+      <text class="lbl-hi" x="390" y="309" text-anchor="middle">同一内核底座</text>
+      <text class="cap" x="390" y="324" text-anchor="middle">macOS Seatbelt  ·  Linux bubblewrap + seccomp BPF</text>
+    </svg>
+    <figcaption>同样的内核机制，不同的封装：CC 到"外部包"就断线，Codex 一路可读到 argv</figcaption>
+  </figure>
+
+  <div class="note">
+    <strong>图里 Codex 那一路写着 <code>arg0 re-exec</code>——这是什么？先给一句话，不必现在弄懂。</strong> 意思是：Codex 没有额外分发一个"沙箱可执行文件"，而是<strong>换一个名字重新执行它自己</strong>，靠这个名字判断"这一次我要扮演的是沙箱执行器，不是主程序"。<em>为什么换个名字就能改变行为</em>、这个技巧的原理是什么，留到后面 <strong>Linux 沙箱</strong>那一节再拆（那里会讲清 <code>argv[0]</code> 的门道）。这张图只是预告全貌，看到这个词先记个问号往下读就行。
+  </div>
+
+  <h2><span class="tag tag-cc">ClaudeCode</span> 决策层 + 适配层，真身在外部包</h2>
+
+  <p>CC 侧整条链路由三个文件构成。开始之前先把两个词交代清楚，后面会一直用：</p>
+  <ul>
+    <li><strong>决策层</strong>——只回答一个问题的那段代码："这条命令，到底要不要走沙箱？"它不碰任何内核机制，只输出一个 <code>true</code>/<code>false</code>。</li>
+    <li><strong>适配层</strong>——夹在"CC 自己的配置格式"和"外部沙箱包认识的格式"中间的翻译层，顺便转发调用。说白了就是给第三方库套的那层 wrapper：外部只跟这层接口说话，由它把参数捏成库要的样子。</li>
+  </ul>
+
+  <p>而沙箱的"真身"（seccomp 名单、bwrap flag、SBPL 文本）都<em>不在</em>这个仓库里：</p>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>层</th><th>文件</th><th>职责</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>决策层</td><td><code>shouldUseSandbox.ts</code>（153 行）</td><td>判断某条 bash 命令是否走沙箱</td></tr>
+        <tr><td>适配层</td><td><code>sandbox-adapter.ts</code>（985 行）</td><td>包住外部包的 <code>SandboxManager</code>，把 CC 的配置翻译成沙箱能懂的 <code>SandboxRuntimeConfig</code></td></tr>
+        <tr><td>执行点</td><td><code>Shell.ts</code>（<code>wrapWithSandbox</code> @260）</td><td>把命令字符串包成沙箱命令，再 spawn</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>真正干活的类是从外部包 import 进来的：</p>
+  <pre><code>import {
+  SandboxManager as BaseSandboxManager,
+  SandboxRuntimeConfigSchema,
+  SandboxViolationStore,
+} from '@anthropic-ai/sandbox-runtime'</code></pre>
+  <span class="src">src/utils/sandbox/sandbox-adapter.ts:18-22</span>
+
+  <p><strong>这段在干什么：</strong> 从另一个 npm 包里取出三个东西——真正的沙箱管理器 <code>SandboxManager</code>（本地改名叫 <code>BaseSandboxManager</code>，因为本文件要在它外面再包一层同名的类）、一个配置校验器 <code>SandboxRuntimeConfigSchema</code>、以及记录沙箱违规事件的 <code>SandboxViolationStore</code>。</p>
+
+  <p>短短五行里藏着三个得交代的概念，一次说清，后面就不再解释了：</p>
+
+  <ul>
+    <li>
+      <strong><code>import</code> 和它的孪生兄弟 <code>export</code>（TS/JS 的模块系统）。</strong>
+      在 TS/JS 里，<strong>一个文件就是一个模块</strong>，文件里定义的东西<strong>默认是这个文件私有的</strong>，别的文件根本看不见；只有在定义前面加了 <code>export</code> 的，才允许被别人 <code>import</code> 走。所以后面会看到 <code>export function shouldUseSandbox(...)</code>——那个 <code>export</code> 的意思就是"这个函数是本文件对外的公开接口"。<strong>它和 Rust 的 <code>pub</code> 是同一件事</strong>（本页后半段 Codex 的 <code>pub enum</code> / <code>pub fn</code> 就是它的 Rust 版）。<br>
+      C++ 里没有一个完全对应的关键字：最接近的做法是"写进头文件的才算公开，只留在 <code>.cpp</code> 里的 <code>static</code> 函数就是私有的"——只不过 TS 把这件事变成了一个显式关键字，而不是靠声明写在哪个文件里来决定。<br>
+      至于 <code>import { A as B } from 'pkg'</code>，大致等于 <code>#include &lt;pkg&gt;</code> 再加一句 <code>using B = pkg::A;</code>——区别是 TS 的 import 要<em>精确点名</em>（我只要这三个符号），不像 <code>#include</code> 那样把整个头文件的内容一股脑倒进来。
+    </li>
+    <li>
+      <strong><code>Schema</code>（配置校验器）。</strong>
+      TS 的类型只活在<strong>编译期</strong>，编译完就被擦干净了，运行时一个字节都不剩。可外部传进来的配置是<em>运行时</em>才拿到的一团 JSON，编译期的类型对它一点忙都帮不上。于是社区的通行做法是：<strong>额外造一个 schema 对象</strong>，让它在运行时描述"这份数据应该长什么样"（有哪些字段、各是什么类型、哪些必填），拿到 JSON 先让 schema 验一遍，不合规当场报错。<br>
+      静态类型语言里也躲不掉这件事：解析一份外部 JSON 时同样得逐个字段检查，只不过通常是手写 <code>if (!j.contains("x")) throw ...</code>。<code>SandboxRuntimeConfigSchema</code> 就是这么个东西：外部包对外宣布"我认的配置长这样"。
+    </li>
+    <li>
+      <strong><code>npm</code> 包是什么，以及"看不到实现"到底是什么意思。</strong>
+      npm 是 JS/TS 世界的<strong>包管理器</strong>——一个公共仓库加一条命令：你在配置文件里写下"我要用哪几个第三方库、各要什么版本"，它负责去下载、装好、锁住版本号。C++ 世界里没有一套官方的、人人都用的同类东西（很多项目就是手写 CMake / Makefile 把依赖拉进来），vcpkg、conan 这些第三方工具做的正是这件事。<code>@anthropic-ai/sandbox-runtime</code> 就是这样一个包的名字。<br>
+      <strong>把话说准一点</strong>：npm 包分发出来的通常仍然是 JS 代码（能读、能打断点），并<em>不是</em>编译成二进制的静态库。所以"读不到实现"不是技术上不可能，而是——<strong>它不在我们分析的这个仓库里</strong>，它有自己的源码仓库、自己的发版节奏。<br>
+      对读这篇文章的我们来说，处境类似"只拿到了 <code>.lib</code> + 头文件"：接口能用、实现不在手边；但机制上它并不是编译产物，这一点别记岔了。
+    </li>
+  </ul>
+
+  <div class="note">
+    <strong>那本仓库到底能确定什么、不能确定什么？</strong> 能确定：底座技术栈、接线方式、决策和降级逻辑。<em>不能</em>确定：seccomp BPF 到底禁了哪些 syscall、bwrap 到底传了哪些 flag、Seatbelt 的 SBPL 策略原文长什么样——这些全在那个 npm 包里。所以这一节讲的是 CC 仓库里"看得见的那一半"；想看"沙箱底层到底怎么写"，得往下翻到 Codex 那半页。
+  </div>
+
+  <h3>技术栈：从"依赖检查"的代码反推</h3>
+  <p>虽然实现看不到，但依赖检查的 UI 会老老实实告诉你它要装什么。Linux 三件套（<span class="src">src/components/sandbox/SandboxDependenciesTab.tsx:85</span>）：</p>
+  <ul>
+    <li><code>bubblewrap</code>——管文件系统隔离和 namespace。</li>
+    <li><code>socat</code>——一个"把 A 端口的字节倒到 B 端口"的经典管道工具。沙箱里没网卡，但可以留一个 loopback 口子，用 socat 把流量转发给宿主机上的受控代理。这是"断网但留一条白名单通道"的常见做法。</li>
+    <li><code>seccomp</code> BPF——依赖检查里写明用途是 <em>required to block unix domain sockets</em>：光拆网络 namespace 拦不住 unix domain socket（那是本机进程间通信，不走网卡），得靠 syscall 过滤补上。</li>
+  </ul>
+  <p>macOS 什么都不用装，系统自带 <code>sandbox-exec</code>（<span class="src">sandbox-adapter.ts:585</span>）。</p>
+
+  <h3>总闸：四个条件全过才算开</h3>
+  <p>平台门槛由外部包的 <code>isSupportedPlatform()</code> 给出，注释写明支持 <strong>macOS / Linux / WSL2+（WSL1 不支持）</strong>（<span class="src">sandbox-adapter.ts:491</span>）。WSL1 是微软早期那版"用翻译层假装成 Linux"的实现，没有真内核，建不了 user namespace，所以 bwrap 跑不起来。真正的总开关是这个函数：</p>
+  <pre><code>function isSandboxingEnabled(): boolean {
+  if (!isSupportedPlatform()) return false                  // 平台不支持
+  if (checkDependencies().errors.length &gt; 0) return false   // bwrap/socat 缺失
+  if (!isPlatformInEnabledList()) return false              // 不在 enabledPlatforms 白名单
+  return getSandboxEnabledSetting()                         // settings.sandbox.enabled（默认 false）
+}</code></pre>
+  <span class="src">sandbox-adapter.ts:532</span>
+
+  <p><strong>这段在干什么：</strong> 四个条件串联，全过才返回 <code>true</code>。语法上没什么坎——<code>: boolean</code> 是返回类型标注，只是写在函数名后面而已。唯一值得说的是最后一行的 <code>settings.sandbox.enabled</code>：CC 的配置是一棵 JSON 树（用户级、项目级、企业下发的 managed settings 层层覆盖），这个字段<strong>默认是 <code>false</code></strong>。也就是说，<em>ClaudeCode 开箱即用时根本没有沙箱</em>，它靠权限系统当主防线，沙箱是你要主动打开的增强件。这个默认值是后面所有对比的起点（也是问题②的半个答案）。</p>
+
+  <p>任一条不满足 → <code>shouldUseSandbox()</code> 直接返 <code>false</code>（<span class="src">shouldUseSandbox.ts:131-133</span>）→ 命令<strong>不加沙箱、明文执行</strong>，回落到普通 Bash + 权限询问。</p>
+
+  <p>"悄悄地降级成没有防护"是个典型的安全坑：用户以为自己开了沙箱，实际上什么都没有。所以 CC 加了两层补救：</p>
+  <ul>
+    <li><code>getSandboxUnavailableReason()</code>（<span class="src">:562</span>）：用户<em>显式</em>开了 <code>sandbox.enabled</code> 却跑不起来时，启动时打印一句人能看懂的原因（"WSL1 not supported"、"dependencies are missing: … apt install bubblewrap socat"）。注释里直接管静默降级叫 "security footgun"（自己给自己脚上开一枪的设计），并标注这是 issue <code>#34044</code> 的修复。</li>
+    <li><code>isSandboxRequired()</code>（<span class="src">:479</span>）：如果配了 <code>sandbox.failIfUnavailable=true</code>（默认 <code>false</code>），沙箱起不来就<strong>拒绝启动整个程序</strong>——交互模式和一次性打印模式两个入口都查（<span class="src">REPL.tsx:2352 / print.ts:603</span>）。这是给"宁可不跑也不能裸奔"的场景准备的开关。</li>
+  </ul>
+
+  <h3>配置翻译：允许写哪、允许连哪</h3>
+  <p>沙箱起来之后，"什么算越界"由一份运行时配置说了算。CC 的做法是把自己那套 settings 和权限规则，翻译成外部包认识的格式——这就是前面说的<em>适配层</em>在干的事，核心函数是 <code>convertToSandboxRuntimeConfig()</code>（<span class="src">sandbox-adapter.ts:172</span>）。</p>
+
+  <h4>文件系统部分</h4>
+  <pre><code>const allowWrite: string[] = ['.', getClaudeTempDir()]   // 默认可写：cwd + Claude 临时目录
+
+// 默认拒写（防沙箱逃逸）：
+denyWrite.push(...settingsPaths)                            // 所有 settings.json（写它 = 改权限 = 逃逸）
+denyWrite.push(getManagedSettingsDropInDir())              // 企业下发的策略目录
+denyWrite.push(resolve(originalCwd, '.claude', 'skills'))  // skills 与自定义命令同权限级别
+
+// 防"伪造裸 git 仓库逃逸"（issue #29316）：
+const bareGitRepoFiles = ['HEAD', 'objects', 'refs', 'hooks', 'config']</code></pre>
+  <span class="src">sandbox-adapter.ts:225-280</span>
+
+  <p><strong>这段在干什么：</strong> 攒两个列表——可写路径白名单、拒写路径黑名单，最后交给沙箱。语法上两处：<code>const allowWrite: string[]</code> 就是一个字符串数组（相当于 <code>const std::vector&lt;std::string&gt;</code>）——这里的 <code>const</code> 只锁住"这个名字不能再指向别的数组"，数组本身照样能往里 push，所以下面的 <code>.push()</code> 并不矛盾；<code>push(...settingsPaths)</code> 里的 <code>...</code> 是展开运算符，意思是把后面那个数组里的元素一个个追加进来（等价于 <code>allowWrite.insert(end, xs.begin(), xs.end())</code>）。</p>
+
+  <p>值得琢磨的是<strong>拒写清单里的东西为什么在那儿</strong>：它们全都是"写进去就能提升自己权限"的文件。改 <code>settings.json</code> → 下次审批规则由我说了算；写 <code>.claude/skills/</code> → 塞一个会被自动加载执行的技能。这类"配置即代码"的路径，在沙箱里必须是只读的，否则沙箱就是个纸糊的。</p>
+
+  <div class="note">
+    <strong>裸 git 仓库投毒是怎么回事</strong>（<span class="src">sandbox-adapter.ts:257-266</span>）。git 判断"当前目录是不是一个裸仓库"，靠的是有没有 <code>HEAD</code> + <code>objects/</code> + <code>refs/</code> 这几个东西。攻击者只要在工作目录里造出这几个文件，git 就会把 cwd 当成仓库根，从而<em>读取并信任</em>其中的 <code>config</code>。而 git config 里有个 <code>core.fsmonitor</code> 字段，值是"一条会被 git 自动执行的命令"。于是链条闭合了：沙箱内的进程写下这几个文件 → CC 自己那个<strong>不在沙箱里</strong>的 git 调用读到它 → 以宿主机权限执行攻击者的命令 → 逃逸。<br>
+    CC 的对策分两种情况：这些文件如果<em>已经存在</em>（你确实在一个仓库里），就加进 <code>denyWrite</code>，让沙箱原地把它们挂成只读；如果<em>本来不存在</em>，那就允许写，但命令跑完立刻用 <code>scrubBareGitRepoFiles()</code>（<span class="src">:404</span>）把凭空冒出来的这几个文件清掉。
+  </div>
+
+  <h4>网络部分：先看这份配置最终长什么样</h4>
+
+  <p>网络这块的字段有点多，一口气罗列容易糊。所以我们反过来——<strong>先看适配层最后吐出去的那个对象</strong>，再一个个说每个字段是干嘛的。这个对象就是外部沙箱包唯一认识的东西：</p>
+
+  <pre><code>return {
+  network: {
+    allowedDomains,
+    deniedDomains,
+    allowUnixSockets: settings.sandbox?.network?.allowUnixSockets,
+    allowAllUnixSockets: settings.sandbox?.network?.allowAllUnixSockets,
+    allowLocalBinding: settings.sandbox?.network?.allowLocalBinding,
+    httpProxyPort: settings.sandbox?.network?.httpProxyPort,
+    socksProxyPort: settings.sandbox?.network?.socksProxyPort,
+  },
+  filesystem: { denyRead, allowRead, allowWrite, denyWrite },
+  ignoreViolations: settings.sandbox?.ignoreViolations,
+  enableWeakerNestedSandbox: settings.sandbox?.enableWeakerNestedSandbox,
+  enableWeakerNetworkIsolation: settings.sandbox?.enableWeakerNetworkIsolation,
+  ripgrep: ripgrepConfig,
+}</code></pre>
+  <span class="src">sandbox-adapter.ts:359-380（convertToSandboxRuntimeConfig 的返回值）</span>
+
+  <p><strong>这段在干什么：</strong> 把一堆散落在用户配置里的开关，收拢成一个结构体交出去。<strong>语法上只有一个新东西</strong>：<code>settings.sandbox?.network?.allowUnixSockets</code> 里的 <code>?.</code>，叫<em>可选链</em>——意思是"如果 <code>settings.sandbox</code> 是 null/undefined，整个表达式直接求值成 <code>undefined</code>，而不是解引用空指针崩掉"。C++ 里没有这个语法，得手写 <code>if (p &amp;&amp; p-&gt;network) v = p-&gt;network-&gt;allowUnixSockets;</code> 这么一串。因为用户可能一个字段都没配，这里每一层都得防空，所以 <code>?.</code> 满天飞。</p>
+
+  <p>然后逐个字段看。<strong>不用记，扫一眼知道"沙箱的网络面能调哪些旋钮"就够了：</strong></p>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>字段</th><th>管什么</th><th>为什么需要它</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><code>allowedDomains</code> / <code>deniedDomains</code></td>
+          <td>域名白名单 / 黑名单。</td>
+          <td>沙箱默认断网，但你总得让它 <code>npm install</code>。这两个列表决定"哪些域名放行"。它们的来源很有意思，见下一段。</td>
+        </tr>
+        <tr>
+          <td><code>allowUnixSockets</code></td>
+          <td>放行<em>指定的</em>本机 unix domain socket（按路径白名单）。</td>
+          <td>unix socket 是本机进程间通信的"文件"，不走网卡。断网时它默认也被禁（否则可以通过它去够到宿主机上的服务）。但有些工具必须要：比如连本地的 <code>docker.sock</code>、连数据库的本地 socket。</td>
+        </tr>
+        <tr>
+          <td><code>allowAllUnixSockets</code></td>
+          <td>干脆放行<strong>全部</strong> unix socket。</td>
+          <td>上一条的核弹版。省事，但等于把"本机所有服务"重新暴露给沙箱内的进程。</td>
+        </tr>
+        <tr>
+          <td><code>allowLocalBinding</code></td>
+          <td>沙箱内的进程能不能 <code>bind()</code> + <code>listen()</code> 一个本地端口。</td>
+          <td>你让 agent"跑一下 dev server"，它得能监听 <code>localhost:3000</code>；不放行就起不来。但放行也意味着它能开一个端口等外面来连。</td>
+        </tr>
+        <tr>
+          <td><code>httpProxyPort</code> / <code>socksProxyPort</code></td>
+          <td>宿主机上那个<em>受控代理</em>监听在哪个端口。</td>
+          <td>回想前面的 <code>socat</code>：沙箱里没网卡，放行的域名是怎么访问到的？答案是流量被导到宿主机上一个代理进程，由<strong>它</strong>去做域名白名单校验再代为发出。这两个字段就是告诉沙箱"把 HTTP / SOCKS 流量分别转到本机的哪个口"。</td>
+        </tr>
+        <tr>
+          <td><code>ignoreViolations</code></td>
+          <td>哪些沙箱违规事件不必上报/不必打扰。</td>
+          <td>有些程序天生就会去戳一些被禁的东西（比如探测某个不存在的配置文件），每次都告警就是噪音。</td>
+        </tr>
+        <tr>
+          <td><code>enableWeakerNestedSandbox</code><br><code>enableWeakerNetworkIsolation</code></td>
+          <td>两个"我知道我在削弱安全性"的逃生舱。</td>
+          <td>字段名里直接写了 <strong><code>Weaker</code></strong>——和 <code>dangerouslyDisableSandbox</code> 一个套路：<em>让削弱安全性的选项，名字自己喊出来</em>。嵌套场景（沙箱里再跑一个容器）和某些网络环境下，标准隔离会直接跑不通，只能退一步。</td>
+        </tr>
+        <tr>
+          <td><code>ripgrep</code></td>
+          <td>那个 npm 包里<strong>顺手内嵌了一份 ripgrep</strong>（<code>rg</code>，快速搜索工具），这里把它的路径和 <code>argv0</code> 传进去。</td>
+          <td>沙箱世界里 <code>/usr/bin</code> 可能压根没挂进来，得自带一份能用的 <code>rg</code>。<code>argv0='rg'</code> 这个技巧后面讲 Codex 的 arg0 re-exec 时会细讲——同一个二进制，靠 <code>argv[0]</code> 决定自己扮演谁。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>其中 <code>allowedDomains</code> 的来源最值得看一眼，因为它体现了"一处配置、两处生效"：</p>
+
+  <pre><code>for (const domain of settings.sandbox?.network?.allowedDomains || []) {
+  allowedDomains.push(domain)
+}
+for (const ruleString of permissions.allow || []) {
+  const rule = permissionRuleValueFromString(ruleString)
+  if (rule.toolName === WEB_FETCH_TOOL_NAME &amp;&amp;
+      rule.ruleContent?.startsWith('domain:')) {
+    allowedDomains.push(rule.ruleContent.substring('domain:'.length))
+  }
+}</code></pre>
+  <span class="src">sandbox-adapter.ts:198-208</span>
+
+  <p><strong>这段在干什么：</strong> 第一个循环是常规的——把用户在 <code>sandbox.network.allowedDomains</code> 里写的域名收进来。第二个循环才是重点：它去翻<strong>权限系统</strong>的允许规则列表，凡是形如 <code>WebFetch(domain:example.com)</code> 的规则，就把 <code>domain:</code> 后面那截字符串抠出来，<em>也</em>加进沙箱的域名白名单。</p>
+
+  <p>换句话说：你当初为了让 agent 能抓某个网页而批准的那条权限规则，被自动复用成了沙箱的出网白名单。用户不必把同一个域名在两个地方各写一遍。（<code>|| []</code> 是"如果左边是 null/undefined 就用空数组"，防的是 <code>for...of</code> 遍历 undefined 直接抛异常。）</p>
+
+  <h4>企业版的收紧开关：<code>allowManagedDomainsOnly</code></h4>
+
+  <p>企业场景下还有一个把口子收死的开关 <code>allowManagedDomainsOnly</code>（<span class="src">sandbox-adapter.ts:152</span>）。打开之后：<strong>只有企业策略层（<code>policySettings</code>，也就是 IT 部门下发、用户改不了的那层配置）里写死的域名才算数，用户自己在个人配置里加的域名一律不认。</strong></p>
+
+  <p>有意思的是它<strong>被安放在哪里</strong>。CC 里有一个回调函数，专门回答"这个域名要不要放行"，所有想出网的请求最后都会走到它。而 <code>allowManagedDomainsOnly</code> 并没有去改这个回调的内部逻辑，而是<strong>在这个回调的外面又套了一层拦截</strong>（<span class="src">:743-749</span>）：请求先撞上外面这层，域名不在企业名单里就当场被挡回去，压根进不到回调里面。</p>
+
+  <p>注释写明了为什么要这么绕一下：CC 有两条不同的入口——<strong>REPL</strong>（你在终端里敲 <code>claude</code> 打开的那个交互界面，Read-Eval-Print Loop）和 <strong>SDK</strong>（别人把 CC 当成一个库调用）。两条入口各有各的调用路径。把强制逻辑塞进任何一条路径里，都可能被另一条路径绕过去；套在两者<em>共用</em>的那一层外面，才能一次盖住两条路，谁也别想从旁边溜过去。<strong>这是一个通用套路：强制项要放在所有调用者的必经之路上，而不是放在其中某个调用者里。</strong></p>
+
+  <h3>决策点：哪些命令进沙箱</h3>
+  <pre><code>export function shouldUseSandbox(input: Partial&lt;SandboxInput&gt;): boolean {
+  if (!SandboxManager.isSandboxingEnabled()) return false
+  // 显式 dangerouslyDisableSandbox 且策略允许非沙箱命令 → 不沙箱
+  if (input.dangerouslyDisableSandbox &amp;&amp; SandboxManager.areUnsandboxedCommandsAllowed())
+    return false
+  if (!input.command) return false
+  if (containsExcludedCommand(input.command)) return false  // 用户配的 excludedCommands
+  return true
+}</code></pre>
+  <span class="src">shouldUseSandbox.ts:130</span>
+
+  <p><strong>这段在干什么：</strong> 一串"任一命中就不沙箱"的短路判断。开头那个 <code>export</code> 就是前面说过的"本文件把这个函数公开出去"（= Rust 的 <code>pub</code>），不用多想。</p>
+
+  <p>只有一个新语法：<code>Partial&lt;SandboxInput&gt;</code>。<code>SandboxInput</code> 是一个结构体类型，<code>Partial&lt;T&gt;</code> 则是一个<em>类型级函数</em>——喂给它一个类型，它吐出一个同款类型，只是<strong>所有字段都变成"可以不填"</strong>：没填的字段读出来是 <code>undefined</code>（"这儿没有值"），而不是一个默认值。所以这个入参的含义就是"允许只带一部分字段"，下面才会有 <code>if (!input.command) return false</code>——连命令这个字段都可能压根没传。（C++ 里没有一句话就能这么变形的写法，土办法是给结构体的每个成员再配一个"这次到底填没填"的布尔标记。）</p>
+
+  <p>顺带一提 <code>dangerouslyDisableSandbox</code>：这是<strong>模型可以在 tool_use 参数里主动设置</strong>的字段（比如它知道这条命令一定要联网）。名字里带 <code>dangerously</code> 是刻意的——让模型每次用它都得"念出"这个词。但注意第二个条件：光模型说了不算，还得 <code>areUnsandboxedCommandsAllowed()</code> 这边的策略同意才行。模型只产生意图，闸门仍在 harness 手里。</p>
+
+  <p><code>containsExcludedCommand</code>（<span class="src">:21</span>）是"用户配置的、明确不走沙箱的命令列表"（比如 <code>docker:*</code>——docker 本来就要连 daemon socket，关进沙箱就废了）。它的注释特意强调：<strong><code>excludedCommands</code> 只是便利功能，不是安全边界。</strong> 因为它得跟命令字符串搏斗——把复合命令 <code>docker ps &amp;&amp; curl evil.com</code> 拆成一段一段分别匹配，还要做一轮轮的<strong>前缀剥离</strong>：把 <code>FOO=bar timeout 30 bazel run</code> 前面的环境变量赋值（<code>FOO=bar</code>）和一层层包着的 wrapper 命令（<code>timeout 30</code>）一个个扒掉，<strong>反复扒到再也扒不动为止</strong>（这个"重复同一个操作，直到结果不再变化"的终止条件，数学和算法里管它叫<em>不动点</em>），才能认出这条命令其实是 <code>bazel:*</code>。<br>
+  问题在于：这一整套判断都发生在<strong>字符串层面</strong>，而字符串是可以变着花样写的（换个别名、套一层脚本、拼接一下参数），所以<strong>总有它没想到、因而能被绕过去的写法</strong>。这就是注释把话说在前头的原因：别拿它当防线。</p>
+
+  <h3>关键设计：进了沙箱 = 自动放行</h3>
+  <p>这就是问题③在 CC 这边的答案。CC 的沙箱和权限系统是<strong>接在一起</strong>的（回忆一下开头的约定："接线"=谁调用谁、谁触发谁）——命令一旦被沙箱包起来，就可以免弹窗自动放行：</p>
+  <pre><code>if (SandboxManager.isSandboxingEnabled() &amp;&amp;
+    SandboxManager.isAutoAllowBashIfSandboxedEnabled() &amp;&amp;   // 默认 true
+    shouldUseSandbox(input)) {
+  const sandboxAutoAllowResult = checkSandboxAutoAllow(...)
+  // → behavior: 'allow', reason: 'Auto-allowed with sandbox (autoAllowBashIfSandboxed enabled)'
+}</code></pre>
+  <span class="src">bashPermissions.ts:1831</span>
+
+  <p><strong>这段在干什么：</strong> 权限判定的主流程里插了一条捷径——沙箱开着 &amp;&amp; 允许自动放行（<code>isAutoAllowBashIfSandboxedEnabled()</code> 默认返回 <code>true</code>，<span class="src">sandbox-adapter.ts:471</span>）&amp;&amp; 这条命令确实会进沙箱，那就直接判 <code>allow</code>，不弹窗、不问人。</p>
+
+  <p>背后的推理很直白：既然这条命令已经被内核关住了（写不到工作区外、连不了白名单之外的网），那再去打扰用户就是纯摩擦。<strong>用沙箱换掉审批摩擦</strong>——这是 CC 沙箱设计的题眼。它赌的是"沙箱够硬"，赢了的话用户体验直接起飞（agent 可以连续跑几十条命令一次都不问你）。</p>
+
+  <p>最后真正执行时（<span class="src">Shell.ts:259</span>），<code>wrapWithSandbox()</code>（<span class="src">sandbox-adapter.ts:704</span>）返回的是<strong>一个已经包好沙箱的命令字符串</strong>（形如 <code>&lt;binShell&gt; -c '&lt;原命令&gt;'</code>，PowerShell 场景特殊处理成 <code>/bin/sh</code>），交给普通的 spawn 去跑；同时用 <code>mode: 0o700</code> 建一个沙箱专用临时目录。命令跑完 <code>cleanupAfterCommand()</code>（<span class="src">:963</span>）负责 scrub 那些裸 git 文件，stderr 里的沙箱违规信息则由 <code>annotateStderrWithSandboxFailures()</code>（<span class="src">BashTool.tsx:710</span>）加上人话注解——这样模型看到报错时能明白"我是被沙箱拦了，不是命令写错了"。</p>
+
+  <h2><span class="tag tag-cx">Codex</span> 全链路可读，进程级 argv</h2>
+
+  <p>Codex 的沙箱全部实现都在仓库内，是这道题的主菜。开始之前，先把 Rust 的项目组织方式交代一下——后面会不断出现这几个词：</p>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>Rust 的词</th><th>C++ 世界里最像的东西</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><strong>Cargo</strong></td>
+          <td>Rust 官方的<strong>构建工具 + 包管理器</strong>：一个东西同时干了两份活——<em>构建</em>（怎么编、编出什么，这一半的角色相当于 CMake / Makefile）和<em>依赖管理</em>（第三方库从哪儿下、锁哪个版本，这一半在 C++ 里通常得自己想办法，或者外挂 vcpkg / conan 这类工具）。<code>cargo build</code> 编译，<code>cargo test</code> 跑测试，依赖写在 <code>Cargo.toml</code> 里自动拉取。Rust 只有这一套，没有 C++ 那种"每个项目一个流派"的局面。</td>
+        </tr>
+        <tr>
+          <td><strong>crate</strong></td>
+          <td>一个编译单元 ≈ <strong>一个 C++ 静态库 target</strong>。Codex 有上百个（架构全貌见 <a href="../foundations/f4-two-architectures.html">前置4 · 两个项目的架构地图</a>）。</td>
+        </tr>
+        <tr>
+          <td><strong>Cargo workspace</strong></td>
+          <td>顶层一个 <code>Cargo.toml</code>，把这上百个 crate <strong>当成一个整体来管</strong>：共享同一个 <code>target/</code> 输出目录、共享一份 <code>Cargo.lock</code>（所以全仓库的第三方依赖版本强制统一，不会出现同一个库被链进来两个版本）、一条 <code>cargo test</code> 把所有 crate 的测试全跑一遍。≈ 顶层 <code>CMakeLists.txt</code> 里 <code>add_subdirectory()</code> 一串子目录，而且强制大家用同一份依赖版本。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="note">
+    <strong>还得先知道一件事：Codex 不是一个单体程序，它是"核心 + 客户端"两半。</strong><br><br>
+    你在终端里敲 <code>codex</code>，眼睛看到的那个交互界面，是一个<strong>客户端</strong>（术语叫 TUI，Terminal UI，跑在终端里的图形化界面）。但真正干活的那一半在别处：<strong>core</strong>（<code>codex-core</code> 这个 crate）——调模型、跑工具、管沙箱，全是它。除了 TUI，客户端还可以是别的：VS Code 插件、非交互的 <code>codex exec</code>、以及第三方程序通过 <strong><code>app-server</code></strong> 接进来——<code>app-server</code> 就是"把 core 包成一个常驻服务"的那个壳：别的程序按约定好的消息格式跟它一问一答，就等于把 Codex 当引擎用。（这个名字下文不会再出现，不用记，知道它也是一种客户端接入方式就行。）<strong>一个核心，多种前端。</strong><br><br>
+    两半之间靠一套<strong>协议</strong>说话：客户端往里发<em>操作</em>（"跑这个任务"、"这条命令我批准了"），core 往外回<em>事件</em>（"模型说了这段话"、"我要执行这条命令，请批准"、"本次会话的沙箱策略是这个"）。这些消息的类型定义单独住在一个 crate 里——就是 <code>codex-rs/protocol/</code>。<strong>下面所有标着 <span class="src">protocol/src/protocol.rs</span> 的行号，都出自这里。</strong><br><br>
+    消息要跨进程（甚至跨语言）传递，就必须能<strong>序列化</strong>——把内存里的结构体变成一串能传输的字节（这里是 JSON 文本），到了对面再<em>反</em>序列化成结构体。C++ 里这活儿通常是手写 <code>to_json/from_json</code>，或者上 protobuf；Rust 这边是给类型加一行 <code>#[derive(Serialize, Deserialize)]</code>，让编译器自动生成这两套代码。<br><br>
+    <strong>这跟沙箱有什么关系？</strong> 关系很大：马上要出场的 <code>SandboxPolicy</code> 就住在 <code>protocol</code> 这个 crate 里。也就是说它<em>不是</em>一个内部实现细节，而是一个<strong>要被 JSON 序列化、要在 core 和客户端之间传来传去、还要出现在用户配置文件里</strong>的类型。这就注定了它必须长得"好懂、稳定、能 JSON 化"。<strong>记住这一条</strong>——过两节你就会明白，Codex 为什么<em>另外</em>又搞了一套内部类型。（整体架构见 <a href="../foundations/f4-two-architectures.html">前置4 · 两个项目的架构地图</a>。）
+  </div>
+
+  <p>沙箱本身涉及这个 workspace 里的两个 crate：</p>
+  <ul>
+    <li><code>codex-rs/sandboxing/</code>——跨平台选择 + 策略生成（拼 SBPL 文本、拼 bwrap argv、定 seccomp 规则）。</li>
+    <li><code>codex-rs/linux-sandbox/</code>——Linux 沙箱的<em>子进程本体</em>。</li>
+  </ul>
+
+  <h3>沙箱类型与平台选择（这就是降级逻辑）</h3>
+  <pre><code>pub enum SandboxType {
+    None,
+    MacosSeatbelt,
+    LinuxSeccomp,
+    WindowsRestrictedToken,
+}
+
+pub fn get_platform_sandbox(windows_sandbox_enabled: bool) -&gt; Option&lt;SandboxType&gt; {
+    if cfg!(target_os = "macos") {           Some(SandboxType::MacosSeatbelt) }
+    else if cfg!(target_os = "linux") {      Some(SandboxType::LinuxSeccomp) }
+    else if cfg!(target_os = "windows") {
+        if windows_sandbox_enabled { Some(SandboxType::WindowsRestrictedToken) } else { None }
+    } else { None }   // 其它平台 → None → 不沙箱
+}</code></pre>
+  <span class="src">sandboxing/src/manager.rs:34 / :60</span>
+
+  <p><strong>这段在干什么：</strong> 根据当前操作系统，决定用哪一种沙箱。四个 Rust 语法点顺嘴说一下（详见 <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · TS / Rust 语法速览</a>）：</p>
+  <ul>
+    <li><code>pub</code>：前面讲 TS 的 <code>export</code> 时提过——<strong>这两个是同一件事</strong>，都是"这个东西对模块外公开"。Rust 里不写 <code>pub</code>，默认只有本模块内部可见。</li>
+    <li><code>Option&lt;T&gt;</code>：一个"<strong>要么装着一个值、要么什么都没装</strong>"的返回值。装着值时写作 <code>Some(x)</code>，空的时候写作 <code>None</code>。调用方拿到它<em>必须先问一句是哪一种</em>，才能把里面的值取出来用——不像空指针那样可以稀里糊涂地直接解引用。这里"什么都没装"的含义就是：<strong>这个平台没沙箱可用</strong>。（C++ 里表达同一件事，最土的办法是"返回一个指针，空指针代表没有"——区别在于 Rust 逼着你先检查，忘了检查根本编译不过。）</li>
+    <li><code>cfg!(target_os = "macos")</code> 是编译期宏，编译到 macOS 时它整个就被替换成字面量 <code>true</code>——功能上等价于 C++ 的 <code>#ifdef __APPLE__</code>，只不过它求值成一个 <code>bool</code> 表达式，所以能直接写在 <code>if</code> 里，不用把代码切成预处理块。</li>
+    <li>函数末尾那个 <code>{ ... }</code> 块没有 <code>return</code>——Rust 里块的最后一个表达式就是它的值，等于隐式 return。</li>
+  </ul>
+
+  <p>不支持的平台返回 <code>None</code>，<code>select_initial()</code>（<span class="src">manager.rs:280</span>）把它落成 <code>SandboxType::None</code>，命令明文执行。Windows 那条分支还要额外的显式开关（<code>WindowsSandboxLevel != Disabled</code>）——Windows 上用的是 <em>restricted token</em>（一种把进程令牌里的特权和 SID 剥掉的原生机制，跟 Linux/mac 是完全不同的技术），还不够成熟，所以默认不开。</p>
+
+  <h3>策略类型（一）：用户面的 SandboxPolicy</h3>
+  <pre><code>pub enum SandboxPolicy {
+    DangerFullAccess,                        // 无限制
+    ReadOnly { network_access: bool },       // 只读，默认断网
+    ExternalSandbox { network_access: bool },// 外面已经有沙箱了（比如 Docker / CI）
+    WorkspaceWrite {
+        writable_roots: Vec&lt;AbsolutePathBuf&gt;,
+        network_access: bool,                // 默认 false
+        exclude_tmpdir_env_var: bool,
+        exclude_slash_tmp: bool,
+    },
+}</code></pre>
+  <span class="src">protocol/src/protocol.rs:1001</span>
+
+  <p><strong>这段在干什么：</strong> 定义"这次会话的沙箱策略"有哪几种形态。注意它的位置——<code>protocol/</code>，正是上面那个 note 说的、<strong>会被序列化、会在 core 和客户端之间传来传去</strong>的那个 crate。</p>
+
+  <p>这是 Rust 的 <strong>enum</strong>——<em>不是</em> C++ 的 enum。C++ 的 enum 只是<strong>一组带名字的整数</strong>，一个 <code>enum</code> 值除了"我是第几个"之外什么信息都带不了。Rust 的 enum 则是<strong>带数据的标签联合</strong>：一个 <code>SandboxPolicy</code> 值在任一时刻只可能是这四个分支中的<em>一个</em>，而且<strong>每个分支可以挂自己的字段</strong>——是 <code>ReadOnly</code> 的时候它身上带着一个 <code>network_access</code>，是 <code>WorkspaceWrite</code> 的时候它身上带着四个字段。</p>
+
+  <p>要在脑子里落地，可以想成一个结构体：里面有一个<strong>标签</strong>字段（"我现在是哪一种"），外加一块<strong>只有当前这一种分支才用得上的数据</strong>。区别在于 Rust 把这两样绑死了——你不可能读到"当前不是那一种"的那份数据（标签是 <code>ReadOnly</code> 时，你根本没法去访问 <code>writable_roots</code>，编译期就被拦下）。配合 <code>match</code>（下一节就会见到，可以先粗理解成"必须写全所有分支的 <code>switch</code>"）用起来非常顺。C++ 里要表达同一件事，通常得自己手搓：一个结构体，里面放一个标签字段（enum，"我是哪一种"）加一块按标签解释的数据；取值时先查标签、再手动把数据当成对应的类型来用——能做，但没人替你检查有没有查错标签。另外 <code>Vec&lt;T&gt;</code> 就是 <code>std::vector&lt;T&gt;</code>，一个动态数组。</p>
+
+  <p>四个分支里有一个特别有意思：<code>ExternalSandbox</code>——"我已经被别人关起来了"。当 Codex 跑在 Docker 容器或 CI runner 里时，宿主环境本身就是沙箱，再套一层 bwrap 往往会因为权限不足而失败。所以它单独成一档：不再自建沙箱，但仍然照这份策略去描述边界。</p>
+
+  <p><strong>请记住这四个名字</strong>（<code>DangerFullAccess</code> / <code>ReadOnly</code> / <code>ExternalSandbox</code> / <code>WorkspaceWrite</code>）——马上下一节，你会看到另一组<em>长得不一样</em>的名字，那正是最容易看晕的地方，我们会把它彻底讲清楚。</p>
+
+  <p>配置侧还有一个更粗粒度的 <code>SandboxMode</code>（用户在配置文件里写的那个），默认值是 <strong><code>ReadOnly</code></strong>（<span class="src">config_types.rs:86</span>）：</p>
+  <pre><code>pub enum SandboxMode {
+    #[default] ReadOnly,     // read-only
+    WorkspaceWrite,          // workspace-write
+    DangerFullAccess,        // danger-full-access
+}</code></pre>
+  <p><code>#[default]</code> 是一个属性标注，告诉编译器自动生成的"默认构造"该选哪个分支——大致相当于 C++ 里给成员写默认初始化值。<strong>划重点：Codex 开箱即用就是沙箱只读 + 断网。</strong>这和 CC 的 <code>enabled: false</code> 正好相反（问题②的另外半个答案）。</p>
+
+  <p>和它配对的是审批策略 <code>AskForApproval</code>（<span class="src">protocol.rs:914</span>）：<code>UnlessTrusted</code>（除非明确可信否则都问）/ <code>OnRequest</code>（<strong>默认</strong>：平时不问，等模型或沙箱主动要求升级时才问）/ <code>Granular{...}</code>（按类别细分）/ <code>Never</code>（永不问）。沙箱模式和审批模式是两个正交的旋钮，交叉出的行为矩阵详见 <a href="../concepts/04-policy-sandbox.html">组件04</a>。</p>
+
+  <h3>策略类型（二）：运行时把它拆成了两半</h3>
+
+  <p>这里有个坎，不迈过去后面的代码会看得很懵，所以单独拿一节讲。</p>
+
+  <p>刚才那个 <code>SandboxPolicy</code> 是<strong>用户面 / 协议面</strong>的类型。所谓"协议面"，就是前面那个 note 里说的那回事：<strong>它定义在 <code>protocol</code> crate 里，会被序列化成 JSON，在 core 和客户端（TUI、编辑器插件、<code>codex exec</code>…）之间来回传，同时也是你在配置文件里直接选的那个东西。</strong>正因为它要给人看、给别的程序看，它被设计得"好懂"——一个枚举就把所有情况说完了。</p>
+
+  <p>但注意它有个特点：<strong>文件系统和网络这两个维度是揉在一起的</strong>。你看，每个分支里都单独挂着一个 <code>network_access: bool</code>。</p>
+
+  <p>而真正喂给沙箱去干活的时候，Codex 把它<strong>拆成了两个正交的类型</strong>——文件系统一个，网络一个：</p>
+
+  <pre><code>// 文件系统策略：一个 kind 打底 + 一串具体条目
+pub enum FileSystemSandboxKind {
+    #[default]
+    Restricted,        // 受限：具体限成什么样，看下面的 entries
+    Unrestricted,      // 不限：全盘随便读写
+    ExternalSandbox,   // 外面已经有沙箱了，我不管
+}
+
+pub struct FileSystemSandboxPolicy {
+    pub kind: FileSystemSandboxKind,
+    pub glob_scan_max_depth: Option&lt;usize&gt;,
+    pub entries: Vec&lt;FileSystemSandboxEntry&gt;,   // 一条条"哪个路径、什么权限"
+}
+
+// 网络策略：就两种
+pub enum NetworkSandboxPolicy {
+    #[default]
+    Restricted,   // 断网
+    Enabled,      // 有网
+}</code></pre>
+  <span class="src">protocol/src/permissions.rs:84-88 / :210-225</span>
+
+  <div class="note">
+    <strong>看到这里如果你正皱眉，那是对的——两组名字对不上号。</strong><br>
+    上一节的 <code>SandboxPolicy</code> 有<strong>四个</strong>变体：<code>DangerFullAccess</code> / <code>ReadOnly</code> / <code>ExternalSandbox</code> / <code>WorkspaceWrite</code>。<br>
+    这一节的 <code>FileSystemSandboxKind</code> 只有<strong>三个</strong>：<code>Restricted</code> / <code>Unrestricted</code> / <code>ExternalSandbox</code>。<br>
+    只有 <code>ExternalSandbox</code> 是重名的，其它全对不上。<strong>它们是两个不同的类型，不是同一个东西的简写。</strong><br><br>
+    为什么少了一个？因为<strong>网络那一维被抽走了</strong>。<code>SandboxPolicy</code> 里每个分支都带着 <code>network_access</code>，拆分之后网络单独成了 <code>NetworkSandboxPolicy</code>，文件系统这边就只剩"限 / 不限 / 别人已经限了"三种。而且 <code>ReadOnly</code> 和 <code>WorkspaceWrite</code> 在文件系统这一层<strong>都是 <code>Restricted</code></strong>——它俩的区别不在 <code>kind</code> 上，而在 <code>entries</code> 里（一个只给读，一个还给某些目录写）。<br><br>
+    源码里管 <code>SandboxPolicy</code> 叫 "legacy sandbox policy"（<span class="src">permissions.rs:628 的函数名 <code>from_legacy_sandbox_policy_for_cwd</code> 和它的文档注释</span>），可见拆分是后来引入的新模型，旧的那个枚举作为用户面 / 协议面的表达保留了下来。
+  </div>
+
+  <h3>两组名字之间的桥：一个 <code>impl From</code>（分段读）</h3>
+
+  <p>两者之间靠一个转换函数连接。这就是把两组名字对上号的<strong>唯一的桥</strong>，也是本页最"Rust"的一段代码——它一口气用上了四个对 Rust 新手来说全新的语法。所以我们<strong>分段读</strong>：先看骨架，再一个分支一个分支地拆，最后把原文完整贴一遍验收。</p>
+
+  <h4>第一步：骨架</h4>
+  <pre><code>impl From&lt;&amp;SandboxPolicy&gt; for FileSystemSandboxPolicy {
+    fn from(value: &amp;SandboxPolicy) -&gt; Self {
+        match value {
+            /* 四个分支，下面逐个拆 */
+        }
+    }
+}</code></pre>
+  <ul>
+    <li><code>impl From&lt;A&gt; for B</code>：Rust 的<strong>标准转换写法</strong>。<code>From</code> 是标准库里的一个 <strong>trait</strong>——一组方法约定，谁实现了它，谁就具备对应的能力（≈ 抽象基类 / 接口，见 <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3</a>），含义是"我能从 A 造出一个 B"。这一行读作："给 <code>FileSystemSandboxPolicy</code> 实现'从 <code>&amp;SandboxPolicy</code> 转过来'的能力"。<strong>C++ 类比</strong>：等于给 <code>B</code> 写一个转换构造函数 <code>B::B(const A&amp;)</code>。写完之后，别处就能直接 <code>let fs: FileSystemSandboxPolicy = policy.into();</code>——<code>.into()</code> 大致就是 <code>static_cast</code> 的味道。</li>
+    <li><code>&amp;SandboxPolicy</code> 里的 <code>&amp;</code>：就是 C++ 的 <code>const&amp;</code>——借来看看，不拿走所有权，也不拷贝。</li>
+    <li><code>-&gt; Self</code>：<code>Self</code> 是"当前正在 impl 的那个类型"的代称，这里就是 <code>FileSystemSandboxPolicy</code>。</li>
+    <li><code>match value { ... }</code>：<strong>模式匹配</strong>。可以先粗暴理解成 <code>switch</code>，但它比 C++ 的 switch 强两点：<strong>(a) 它能顺手把分支里的数据解构出来</strong>——判断"是哪一种"和"把那一种带的字段拿出来"是<em>一步</em>完成的；换成 C++ 那种"标签 + 数据"的结构体，你得先 <code>if (tag == WorkspaceWrite)</code>，再另写一行去取那份数据，然后才能读字段。<strong>(b) 它是穷尽的</strong>——少写一个分支，编译器直接报错，而不像 switch 漏了 case 就默默滑过去。</li>
+  </ul>
+
+  <h4>第二步：分支一、二（最简单的两个）</h4>
+  <pre><code>SandboxPolicy::DangerFullAccess =&gt; FileSystemSandboxPolicy::unrestricted(),
+SandboxPolicy::ExternalSandbox { .. } =&gt; FileSystemSandboxPolicy::external_sandbox(),</code></pre>
+  <p>第一行读作："如果 <code>value</code> 是 <code>DangerFullAccess</code> 这个变体，那整个 <code>match</code> 的值就是 <code>unrestricted()</code> 造出来的那个策略。" <code>=&gt;</code> 的左边是<em>形状</em>，右边是这个分支的<em>值</em>——注意整个 <code>match</code> 是一个<strong>表达式</strong>，它算出来的值就是函数的返回值（Rust 里块的最后一个表达式即返回值，不用写 <code>return</code>）。</p>
+  <p>第二行多了个新东西：<code>{ .. }</code>。<code>ExternalSandbox</code> 这个变体是<em>带字段</em>的（里面有个 <code>network_access: bool</code>），而 <strong><code>..</code> 的意思是"它还有别的字段，但我一个都不关心，全忽略"</strong>。凭什么能不关心？因为这个函数只负责<em>文件系统</em>那一半，网络那一半自有另一个函数管。</p>
+
+  <h4>第三步：分支三 ReadOnly（顺手构造 entries）</h4>
+  <pre><code>SandboxPolicy::ReadOnly { .. } =&gt; {
+    FileSystemSandboxPolicy::restricted(vec![FileSystemSandboxEntry {
+        path: FileSystemPath::Special { value: FileSystemSpecialPath::Root },
+        access: FileSystemAccessMode::Read,      // 根目录，只读
+    }])
+}</code></pre>
+  <p>还是那个 <code>{ .. }</code>，忽略掉 <code>network_access</code>。但这次 <code>=&gt;</code> 右边是一个<strong>代码块</strong>（用 <code>{}</code> 包起来）——分支要写好几行时就这么写，<em>块的最后一个表达式</em>就是这个分支的值。</p>
+  <p>块里在干什么：造一个"受限"策略，里面只有一条 entry——路径 = 根目录 <code>/</code>，权限 = 只读。也就是说 <strong><code>ReadOnly</code> 的真身 = "整个根目录挂进来，但只给读"</strong>。语法上：<code>vec![...]</code> 是构造 <code>std::vector</code> 的字面量语法；<code>FileSystemSandboxEntry { path: ..., access: ... }</code> 是 Rust 的<strong>结构体字面量</strong>——在花括号里按<em>字段名</em>逐个给值，当场造出一个结构体，不用先声明一个变量再一行行赋值。</p>
+
+  <h4>第四步：分支四 WorkspaceWrite（解构 + 解引用）</h4>
+  <pre><code>SandboxPolicy::WorkspaceWrite {
+    writable_roots, exclude_tmpdir_env_var, exclude_slash_tmp, ..
+} =&gt; FileSystemSandboxPolicy::workspace_write(
+    writable_roots, *exclude_tmpdir_env_var, *exclude_slash_tmp,
+),</code></pre>
+  <p>这是 <code>match</code> 最能打的地方：<strong>左边花括号里列出的那几个名字，就是从这个变体里当场<em>解构</em>出来的字段</strong>——你写下 <code>writable_roots</code>，右边就能直接拿它用，不必先 <code>value.writable_roots</code> 取一道。末尾那个 <code>..</code> 还是老意思："剩下的字段（<code>network_access</code>）我不管。"</p>
+  <p>右边那两个 <code>*</code> 是<strong>解引用</strong>，和 C++ 的 <code>*ptr</code> 完全一个意思。为什么需要它？因为函数入参是 <code>value: &amp;SandboxPolicy</code>（一个引用），从引用里解构出来的字段<em>也都是引用</em>——<code>exclude_tmpdir_env_var</code> 的实际类型是 <code>&amp;bool</code> 而不是 <code>bool</code>。而 <code>workspace_write()</code> 要的是一个实打实的 <code>bool</code>，所以 <code>*</code> 一下把值拷出来（<code>bool</code> 就一个字节，拷贝毫无压力）。<br>
+  那 <code>writable_roots</code> 为什么<em>没</em>加 <code>*</code>？因为它是个 <code>Vec</code>，而 <code>workspace_write()</code> 那边接的正好就是引用——拷贝一整个 vector 才是浪费。<strong>这一处 <code>*</code> 的有无，正是 Rust 的日常：时刻得分清手上拿的到底是值还是引用。</strong></p>
+
+  <h4>第五步：网络那一半（另一个 From）</h4>
+  <pre><code>impl From&lt;&amp;SandboxPolicy&gt; for NetworkSandboxPolicy {
+    fn from(value: &amp;SandboxPolicy) -&gt; Self {
+        if value.has_full_network_access() { NetworkSandboxPolicy::Enabled }
+        else { NetworkSandboxPolicy::Restricted }
+    }
+}</code></pre>
+  <p>这个简单得多：<strong>四个变体压根不分</strong>，统一问一句"有没有全网权限"——有就 <code>Enabled</code>，没有就 <code>Restricted</code>（断网）。这里的 <code>if/else</code> 同样没有 <code>return</code>：Rust 的 <code>if</code> 是表达式，两个分支的值就是整个函数的返回值（≈ C++ 的三目运算符，但可以带完整语句块）。</p>
+
+  <h4>第六步：合起来看原文</h4>
+  <p>现在把这两个 <code>impl</code> 按源码原样贴一遍。四个语法点你都认识了，应该能一行行读下来：</p>
+
+  <pre><code>impl From&lt;&amp;SandboxPolicy&gt; for FileSystemSandboxPolicy {
+    fn from(value: &amp;SandboxPolicy) -&gt; Self {
+        match value {
+            SandboxPolicy::DangerFullAccess =&gt; FileSystemSandboxPolicy::unrestricted(),
+            SandboxPolicy::ExternalSandbox { .. } =&gt; FileSystemSandboxPolicy::external_sandbox(),
+            SandboxPolicy::ReadOnly { .. } =&gt; {
+                FileSystemSandboxPolicy::restricted(vec![FileSystemSandboxEntry {
+                    path: FileSystemPath::Special { value: FileSystemSpecialPath::Root },
+                    access: FileSystemAccessMode::Read,      // 根目录，只读
+                }])
+            }
+            SandboxPolicy::WorkspaceWrite {
+                writable_roots, exclude_tmpdir_env_var, exclude_slash_tmp, ..
+            } =&gt; FileSystemSandboxPolicy::workspace_write(
+                writable_roots, *exclude_tmpdir_env_var, *exclude_slash_tmp,
+            ),
+        }
+    }
+}
+
+impl From&lt;&amp;SandboxPolicy&gt; for NetworkSandboxPolicy {
+    fn from(value: &amp;SandboxPolicy) -&gt; Self {
+        if value.has_full_network_access() { NetworkSandboxPolicy::Enabled }
+        else { NetworkSandboxPolicy::Restricted }
+    }
+}</code></pre>
+  <span class="src">protocol/src/permissions.rs:1297-1331</span>
+
+  <p>把这个 <code>match</code> 翻译成一张对照表，两组名字就彻底对上了：</p>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>用户面 <code>SandboxPolicy</code>（4 个）</th><th>→ <code>FileSystemSandboxPolicy.kind</code>（3 个）</th><th>→ <code>NetworkSandboxPolicy</code>（2 个）</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>DangerFullAccess</code></td>
+          <td><code>Unrestricted</code>（<code>entries</code> 为空）</td>
+          <td rowspan="4">四个分支<strong>统一</strong>看 <code>has_full_network_access()</code>：<br>有全网权限 → <code>Enabled</code><br>否则 → <code>Restricted</code>（断网）</td>
+        </tr>
+        <tr>
+          <td><code>ReadOnly { .. }</code></td>
+          <td><code>Restricted</code>，<code>entries</code> = [ 根目录 <code>/</code> : 只读 ]</td>
+        </tr>
+        <tr>
+          <td><code>WorkspaceWrite { .. }</code></td>
+          <td><code>Restricted</code>，<code>entries</code> = 根目录只读 + 项目根可写 + <code>/tmp</code> + <code>TMPDIR</code> + 你列的 <code>writable_roots</code>，最后把 <code>.git</code> / <code>.agents</code> / <code>.codex</code> 挖回只读（<span class="src">permissions.rs:570-625</span>）</td>
+        </tr>
+        <tr>
+          <td><code>ExternalSandbox { .. }</code></td>
+          <td><code>ExternalSandbox</code>（<code>entries</code> 为空）</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>注意 <code>workspace_write()</code> 这个构造函数最后一行原文就是 <code>FileSystemSandboxPolicy::restricted(entries)</code>（<span class="src">permissions.rs:625</span>）——这就是"<code>WorkspaceWrite</code> 的 kind 也是 <code>Restricted</code>"的直接证据。<strong>记住这一条，下面那个函数立刻就通了。</strong></p>
+
+  <h3>拍板：这一次到底要不要真起一个平台沙箱</h3>
+
+  <p>好，现在两个类型都认识了，可以看真正拍板的那个函数了。它的参数正是刚才那两个类型（<strong>参数名叫 <code>file_system_policy</code>，下文提到的 <code>fs_policy</code> 就是它</strong>）：</p>
+
+  <pre><code>pub fn should_require_platform_sandbox(
+    file_system_policy: &amp;FileSystemSandboxPolicy,        // ← 上一节拆出来的文件系统那一半
+    network_policy: NetworkSandboxPolicy,                // ← 网络那一半
+    has_managed_network_requirements: bool,
+) -&gt; bool {
+    if has_managed_network_requirements {
+        return true;                                     // ① 托管网络 → 无论如何都要沙箱
+    }
+
+    if !network_policy.is_enabled() {                    // ② 要断网的情况
+        return !matches!(
+            file_system_policy.kind,
+            FileSystemSandboxKind::ExternalSandbox
+        );
+    }
+
+    match file_system_policy.kind {                      // ③ 有网的情况
+        FileSystemSandboxKind::Restricted =&gt; !file_system_policy.has_full_disk_write_access(),
+        FileSystemSandboxKind::Unrestricted | FileSystemSandboxKind::ExternalSandbox =&gt; false,
+    }
+}</code></pre>
+  <span class="src">sandboxing/src/policy_transforms.rs:509-529</span>
+
+  <p><strong>这段在干什么：</strong> 三条规则，逐条读——</p>
+  <ul>
+    <li><strong>① 托管网络（managed network）一票通过。</strong>"托管网络"指企业把所有出网流量强制导向一个受控代理。只要这个要求在，<strong>无论策略多宽松都必须起沙箱</strong>——因为不套沙箱，就没有任何手段保证流量真的走了代理。这是典型的 fail-closed（拿不准就往安全的方向倒）。</li>
+    <li><strong>② 想断网，就必须有沙箱</strong>——除非 <code>kind</code> 是 <code>ExternalSandbox</code>，那意思是"外面已经有人把我关起来了、网也是外面在管"，自己就不必再套一层。</li>
+    <li><strong>③ 有网的情况下</strong>，还有没有必要起沙箱，就只看文件系统了：
+      <ul>
+        <li><code>Unrestricted</code>（对应用户选了 <code>DangerFullAccess</code>）或 <code>ExternalSandbox</code> → <code>false</code>，不起。文件系统全开、网也全开，沙箱已经无事可做，起了纯属浪费。</li>
+        <li><code>Restricted</code>（对应用户选了 <code>ReadOnly</code> 或 <code>WorkspaceWrite</code>）→ 还要再问一句 <code>has_full_disk_write_access()</code>。为什么 <code>Restricted</code> 了还要问？因为 <code>Restricted</code> 只是说"具体限制看 <code>entries</code>"，而 <code>entries</code> 完全可能被配成"根目录可写、也没有任何收窄条目"——那实际上等于没限制。这个函数（<span class="src">permissions.rs:677-684</span>）就是去查这件事：<code>Restricted</code> 分支下，它要求"根目录有写权限"<strong>且</strong>"没有任何收窄条目"才算全盘可写。真全盘可写 → 取反成 <code>false</code> → 不起沙箱。</li>
+      </ul>
+    </li>
+  </ul>
+
+  <div class="note">
+    <strong>停一下，分清两个长得很像的词：<code>fail-closed</code> 和 <code>closed-by-default</code>。</strong>本页两个都会反复出现，一次说清，后面不再解释——<br><br>
+    <strong><code>closed-by-default</code>（默认全关）</strong>讲的是<em>策略本身怎么写</em>：一上来先把所有能力统统拒掉，再把确实必需的一条条开回来。它描述的是<strong>正常情况下的默认配置</strong>。下面那份 SBPL 基础策略开头的 <code>(deny default)</code>、以及 bwrap 的 <code>--tmpfs /</code>（先给一个空世界），都是这个意思。<br><br>
+    <strong><code>fail-closed</code>（出岔子就往安全那边倒）</strong>讲的是<em>拿不准或出故障时怎么办</em>：探测失败、遇到没实现的分支、无法确认某个保证成不成立——一律选更安全的那一边（宁可多套一层沙箱、宁可当场崩掉，也不放行）。它描述的是<strong>异常路径上的选择</strong>。刚才那条"托管网络一票通过、无论策略多宽松都必须起沙箱"就是它。<br><br>
+    一句话记牢：<strong>前者管"默认关不关"，后者管"出事时往哪边倒"。</strong>两者相关但不是一回事，也不是同一个词的两种译法。
+  </div>
+
+  <p>语法：<code>matches!(x, Pattern)</code> 是个宏，只问一句"<code>x</code> 是不是这个分支"，返回 <code>bool</code>——<em>只判断，不取里面的数据</em>（要数据就得用 <code>match</code> 解构）。<code>match</code> 就是上一节那个穷尽式 switch（漏了分支编译器直接报错，这点比 C++ 的 <code>switch</code> 严）。<code>A | B =&gt; ...</code> 是"这两个分支走同一段"。<code>=&gt;</code> 后面跟的是这个分支的<em>值</em>——整个 <code>match</code> 是个表达式，它的值就是函数的返回值。</p>
+
+  <h3>macOS：Seatbelt / sandbox-exec</h3>
+  <p>入口是 <code>create_seatbelt_command_args()</code>（<span class="src">seatbelt.rs:623</span>），它拼出来的最终 argv 长这样：</p>
+  <pre><code>/usr/bin/sandbox-exec -p &lt;完整SBPL策略&gt; -D READABLE_ROOT_0=&lt;path&gt; -D WRITABLE_ROOT_0=&lt;path&gt; ... -- &lt;原命令&gt;</code></pre>
+  <p><code>-p</code> 后面直接跟策略<em>正文</em>（不是文件路径），<code>-D</code> 是给策略里的占位符传参（策略文本里写 <code>(param "WRITABLE_ROOT_0")</code>，值从这里注入），<code>--</code> 之后才是要执行的真命令。注意可执行文件路径是<strong>硬编码</strong>的 <code>/usr/bin/sandbox-exec</code>（<span class="src">seatbelt.rs:30</span>），不查 <code>PATH</code>——因为如果查 PATH，攻击者只要在 PATH 前面放一个叫 <code>sandbox-exec</code> 的假货，沙箱就成了摆设。</p>
+
+  <p>策略文本由多段拼接而成（<span class="src">seatbelt.rs:741-752</span>）：</p>
+  <pre><code>let mut policy_sections = vec![
+    MACOS_SEATBELT_BASE_POLICY.to_string(),   // 静态基础策略，来自 seatbelt_base_policy.sbpl
+    file_read_policy,                          // 动态生成：可读根
+    file_write_policy,                         // 动态生成：可写根
+    deny_read_policy,                          // 动态生成：deny-read glob → 正则拒绝
+    network_policy,                            // 动态生成：网络
+];
+if include_platform_defaults { policy_sections.push(MACOS_RESTRICTED_READ_ONLY_PLATFORM_DEFAULTS); }</code></pre>
+  <p><strong>这段在干什么：</strong> 攒一个字符串数组，最后 join 成完整策略。<code>vec![...]</code> 就是构造 <code>std::vector</code> 的字面量语法；<code>let mut</code> 的 <code>mut</code> 是"这个变量可变"——Rust 里变量<strong>默认不可变</strong>（相当于处处都是 <code>const</code>），要改就得显式声明，这是它和 C++ 最扎眼的习惯差异之一。<code>MACOS_SEATBELT_BASE_POLICY</code> 是一段在<strong>编译期就嵌进二进制里的只读字符串常量</strong>（写作 <code>&amp;'static str</code>：一段借来看的字符数据，不归当前代码所有，也改不了它），<code>.to_string()</code> 则把它<em>拷</em>成一份自己持有、可以随便改的 <code>String</code>——因为下面要往这个数组里塞别的段落再拼起来。</p>
+
+  <h4>读懂 SBPL 之前，先认三个词</h4>
+
+  <p>基础策略文件 <code>seatbelt_base_policy.sbpl</code> 是 <strong>closed-by-default</strong> 的（先全关死，再逐条开洞），思路直接抄 Chrome 沙箱——文件开头的注释里就贴着 Chromium 源码的链接。</p>
+
+  <p>但在把策略原文贴出来之前，有三个词必须先交代清楚：<strong>S 表达式</strong>（这份文件的语法长相）、<strong>Mach</strong>（那几行 <code>mach-lookup</code> 到底在说什么）、<strong>vnode</strong>（那条 <code>/dev/null</code> 规则的精髓所在）。三个都不难，但只要有一个不认识，下面那份策略你就会一行都读不懂。</p>
+
+  <div class="note">
+    <strong>① S 表达式：Lisp 的括号是怎么回事</strong><br><br>
+    SBPL 借了 Lisp 的皮，写出来满屏都是括号。而 Lisp 的语法基本只有<strong>一条</strong>规则：<em>任何东西都写成一个用括号包起来的列表，列表的第一个元素是"要做什么"，后面的元素是它的参数。</em>这种"把操作符写在最前面"的写法叫<strong>前缀记法</strong>，这样的括号列表就叫 <strong>S 表达式</strong>（S-expression，symbolic expression，"符号表达式"）。<br><br>
+    对照着看就秒懂：你平时写 <code>f(a, b)</code>，Lisp 写 <code>(f a b)</code>；<code>1 + 2</code> 写成 <code>(+ 1 2)</code>；嵌套调用 <code>g(f(1), 2)</code> 写成 <code>(g (f 1) 2)</code>。就这么点事——<strong>括号的嵌套结构本身就是一棵语法树</strong>，写出来是什么形状，解析出来就是什么形状。好处是解析器可以做得极其简单，而这正是 Apple 拿它来写内核策略的原因：这份文本是要塞进<em>内核</em>去解释执行的，语法越笨越好。<br><br>
+    落到 SBPL 上，读法就是 <strong><code>(动作 类别 条件…)</code></strong>：<br>
+    <code>(allow file-read* (literal "/dev/ptmx"))</code> → "允许 / 读文件 / 具体是这条路径"。翻译成 C++ 风格就是 <code>allow(file_read_star, literal("/dev/ptmx"))</code>。<br>
+    <code>(deny default)</code> → "拒绝 / 一切"。<br><br>
+    最后一个小坑：名字后面的 <code>*</code> <em>不是</em>什么通配运算符，它就是名字的一部分——<code>file-read*</code> 是一族操作的合称，一把覆盖 <code>file-read-data</code>、<code>file-read-metadata</code> 等等。
+  </div>
+
+  <div class="note">
+    <strong>② Mach 是什么？为什么会有 <code>mach-lookup</code>？</strong><br>
+    macOS 的内核（XNU）是个混血：一半是 BSD（<code>open</code>、<code>read</code> 这些常见的 POSIX syscall 就出自这一半），另一半是 <strong>Mach</strong> 微内核（负责进程间通信、内存、调度）。<br><br>
+    在 Mach 这一半里，进程之间靠<strong>发消息</strong>沟通，消息发到一个叫 <strong>Mach port</strong> 的端点上。你可以把 Mach port 理解成"<em>一个能给某个服务发消息的句柄</em>"——概念上接近一个连到某服务的 fd。<br><br>
+    关键在于：<strong>macOS 上有大量"系统能力"不是以 syscall 提供的，而是以"守护进程 + Mach IPC"提供的。</strong>想用某个能力，你得先<em>按名字</em>把那个服务的 Mach port 查出来——这个查找动作就叫 <strong><code>mach-lookup</code></strong>，名字写作 <code>(global-name "com.apple.xxx")</code>，很像在一个全局服务注册表里按名字要一个 IPC 端点。<br><br>
+    所以 <code>(allow mach-lookup (global-name "com.apple.foo"))</code> 读作：<strong>"允许这个进程连上叫 com.apple.foo 的那个系统服务"</strong>，C++ 类比大致是"允许 <code>connect()</code> 到某个具名的本地服务"。<br><br>
+    而 <code>(deny default)</code> 一刀切下去，所有 mach-lookup 默认全被禁——于是进程连"我是谁、我家目录在哪"都问不出来了。这正是下面那份清单存在的原因。
+  </div>
+
+  <div class="note">
+    <strong>③ vnode：内核眼里的"文件对象"</strong><br><br>
+    下面的策略里会出现一条 <code>(vnode-type CHARACTER-DEVICE)</code>。<strong>vnode</strong>（virtual node，"虚拟节点"）是 BSD/Unix 内核 <strong>VFS 层</strong>（Virtual File System，虚拟文件系统层）里的核心结构体：<em>内核内存里代表"一个文件系统对象"的那个东西</em>。<br><br>
+    普通文件、目录、符号链接、字符设备、块设备、管道、socket——在内核看来<strong>全都是 vnode</strong>，只是每个 vnode 身上带的<strong>类型标签</strong>不同（<code>VREG</code> 普通文件 / <code>VDIR</code> 目录 / <code>VCHR</code> 字符设备 / <code>VLNK</code> 符号链接…）。<br><br>
+    <strong>打个比方</strong>：VFS 相当于一个抽象基类 <code>struct vnode</code>，上面挂着 <code>read() / write() / ioctl()</code> 一堆虚函数；ext4、APFS、devfs 各自是它的派生类，实现自己那一套。内核里所有对文件的操作都先落到这个抽象接口上，再分发到具体文件系统。<code>open()</code> 返回的那个 fd，内核那头最终指向的就是一个 vnode。<br><br>
+    所以 <code>(vnode-type CHARACTER-DEVICE)</code> 这个条件问的是：<strong>"这条路径最终解析到的那个内核对象，它的类型标签是不是'字符设备'？"</strong> 真正的 <code>/dev/null</code> 是字符设备，条件成立；要是有人把 <code>/dev/null</code> 换成一个普通文件，它的类型就成了 <code>REGULAR-FILE</code>，条件不成立，规则不生效。<strong>为什么非要卡这一下，下面表格里会讲——那是这份策略里最见功力的一条。</strong>
+  </div>
+
+  <h4>基础策略原文，以及每一条为什么在那儿</h4>
+
+  <pre><code>(version 1)
+(deny default)                         ; 默认全拒 —— 一切先关死，再逐条开
+
+(allow process-exec)                   ; 允许 exec，且子进程继承同一份策略
+(allow process-fork)
+(allow signal (target same-sandbox))   ; 只能给同沙箱内的进程发信号
+(allow process-info* (target same-sandbox))
+
+(allow file-write-data
+  (require-all (path "/dev/null") (vnode-type CHARACTER-DEVICE)))
+
+(allow sysctl-read
+  (sysctl-name "hw.ncpu") (sysctl-name "hw.memsize") (sysctl-name "kern.osversion") ...)
+(allow sysctl-write (sysctl-name "kern.grade_cputype"))   ; 注释：给 Java 用的，名字叫 write 其实是 read
+
+(allow iokit-open (iokit-registry-entry-class "RootDomainUserClient"))
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
+(allow mach-lookup (global-name "com.apple.PowerManagement.control"))
+
+(allow ipc-posix-sem)                  ; POSIX 信号量
+(allow ipc-posix-shm-read-data ipc-posix-shm-write-create ipc-posix-shm-write-unlink
+  (ipc-posix-name-regex #"^/__KMP_REGISTERED_LIB_[0-9]+$"))   ; 给 PyTorch / libomp 用
+
+(allow pseudo-tty)                     ; openpty()
+(allow file-read* file-write* file-ioctl (literal "/dev/ptmx"))
+(allow file-ioctl (regex #"^/dev/ttys[0-9]+"))
+
+(allow user-preference-read)
+(allow mach-lookup (global-name "com.apple.cfprefsd.daemon") (global-name "com.apple.cfprefsd.agent"))</code></pre>
+  <span class="src">codex-rs/sandboxing/src/seatbelt_base_policy.sbpl（为排版略去了 sysctl 名单里的大部分条目，原文有 40 多条）</span>
+
+  <div class="note">
+    <strong>这张清单该怎么读？</strong> <em>不需要逐条背下来</em>，也不需要变成 macOS 内核专家。它的价值在于让你亲眼看见 <strong>closed-by-default 的代价</strong>：<code>(deny default)</code> 一刀切下去之后，普通程序会以各种匪夷所思的方式挂掉，于是你得把每一个"无害但必需"的能力一条条捡回来。下面这张表把每条的<em>用途</em>和<em>不放行会死在哪</em>都写出来了——扫一遍，感受一下这份"血泪史"的质感就够了。
+  </div>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>规则</th><th>放行了什么</th><th>不放行会怎样</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><code>process-exec</code> / <code>process-fork</code></td>
+          <td>起子进程。而且<strong>子进程自动继承同一份策略</strong>——这是 Seatbelt 的关键性质，否则沙箱里 fork 一下就逃出去了。</td>
+          <td>沙箱里连 <code>ls</code> 都 exec 不出来。</td>
+        </tr>
+        <tr>
+          <td><code>signal (target same-sandbox)</code><br><code>process-info* (target same-sandbox)</code></td>
+          <td>发信号、查进程信息，但<strong>目标必须在同一个沙箱内</strong>。</td>
+          <td>不放行，沙箱里的进程连自己的子进程都管不了（等不到、杀不掉）。而 <code>same-sandbox</code> 这个限定就是防它反过来去戳<em>沙箱外</em>的进程——比如给 codex 主进程发信号、或者窥探它。</td>
+        </tr>
+        <tr>
+          <td><code>file-write-data</code> + <code>require-all</code>(<code>/dev/null</code>, 且必须是<code>CHARACTER-DEVICE</code>)</td>
+          <td>往 <code>/dev/null</code> 写。</td>
+          <td><code>cmd &gt; /dev/null</code> 这种最常见的写法直接挂。<strong><code>vnode-type</code> 那个条件是精髓</strong>：回想刚才讲的 vnode——它要求这条路径最终解析到的内核对象，其类型标签必须真的是"字符设备"。防的是这么一手：有人先把 <code>/dev/null</code> 换成一个<em>普通文件</em>（那它就是 <code>REGULAR-FILE</code> 而不是 <code>CHARACTER-DEVICE</code> 了），再借这条 allow 规则往这个"真实文件"里写东西。<strong>光看路径不够，还得看它到底是个什么东西。</strong></td>
+        </tr>
+        <tr>
+          <td><code>sysctl-read</code>（<code>hw.ncpu</code>、<code>hw.memsize</code>、<code>kern.osversion</code>… 40 多条）</td>
+          <td>读 CPU 核数、内存大小、OS 版本这类<strong>只读的机器信息</strong>。</td>
+          <td>几乎所有运行时（Node、Go、JVM）启动时都要读 <code>hw.ncpu</code> 来决定线程池大小。读不到就直接起不来——你连 <code>node -v</code> 都跑不了。</td>
+        </tr>
+        <tr>
+          <td><code>sysctl-write</code>（<code>kern.grade_cputype</code>）</td>
+          <td>一个<em>名字叫 write、实际是 read</em> 的 sysctl。</td>
+          <td>源码注释原文："Allow Java to read some CPU info. This is misclassified as a 'write' because userspace passes a memory buffer to the sysctl, but conceptually it is a read." ——为了让 JVM 能起来，被迫在一份 closed-by-default 的策略里放行一条 <code>sysctl-write</code>。这条最能说明"血泪史"三个字。</td>
+        </tr>
+        <tr>
+          <td><code>iokit-open</code>（<code>RootDomainUserClient</code>）</td>
+          <td><strong>IOKit</strong> 是 macOS 的驱动框架；<code>iokit-open</code> = 打开一个到内核驱动的用户态连接。<code>RootDomain</code> 指的是 <code>IOPMrootDomain</code>，也就是<strong>电源管理</strong>那个驱动。</td>
+          <td>各种运行时和框架会去查电源状态（在不在电池上、要不要阻止休眠）。连不上就可能报错或卡住。和下面那条 <code>PowerManagement.control</code> 是一套的。</td>
+        </tr>
+        <tr>
+          <td><code>mach-lookup</code>（<code>com.apple.system.<strong>opendirectoryd</strong>.libinfo</code>）</td>
+          <td>连上 <strong>opendirectoryd</strong>——macOS 的"目录服务"守护进程，掌管<strong>用户和组的信息</strong>。<code>libinfo</code> 是它对外的查询接口。</td>
+          <td><strong>这条最要命。</strong>macOS 上 <code>getpwuid()</code> / <code>getpwnam()</code>（"当前用户叫什么、家目录在哪、uid 对应谁"）<em>不是</em>去读 <code>/etc/passwd</code>，而是通过 Mach IPC 问 opendirectoryd。不放行的话，任何想知道 <code>$HOME</code> 或用户名的程序——shell、git、几乎所有工具链——当场就挂。源码注释原文就是 "needed to look up user info"，并附了 Chromium 的 bug 链接（crbug.com/792228），说明 Chrome 团队当年也踩过同一个坑。</td>
+        </tr>
+        <tr>
+          <td><code>ipc-posix-sem</code></td>
+          <td>POSIX 信号量。</td>
+          <td>注释原文："Needed for python multiprocessing on MacOS for the SemLock"——Python 的 <code>multiprocessing</code> 内部要用 <code>SemLock</code>，底层就是 POSIX 信号量。不放行，agent 跑个多进程 Python 脚本就崩。</td>
+        </tr>
+        <tr>
+          <td><code>ipc-posix-shm-*</code> 且名字匹配 <code>^/__KMP_REGISTERED_LIB_[0-9]+$</code></td>
+          <td>POSIX <strong>共享内存</strong>，但只允许这一个正则匹配到的名字。</td>
+          <td>注释原文："Needed for PyTorch/libomp on macOS to register OpenMP runtimes."——<code>KMP</code> 是 Intel OpenMP 运行时的前缀，它靠一段<em>具名共享内存</em>来登记"我已经被加载过了"。不放行，<code>import torch</code> 就可能挂。<strong>注意它的收窄手法</strong>：不是笼统放行共享内存，而是用正则死死卡住那一个名字。</td>
+        </tr>
+        <tr>
+          <td><code>pseudo-tty</code> + <code>/dev/ptmx</code> + <code>/dev/ttys[0-9]+</code> 的 ioctl</td>
+          <td>伪终端（pty）：<code>openpty()</code> 以及主从设备节点。</td>
+          <td>不放行 <code>openpty()</code> 会失败，交互式 shell 会误以为自己不在终端里，输出格式全变（颜色没了、分页行为变了）。最后那条单独放行 <code>file-ioctl</code> 的规则还有个细节：<strong>在进沙箱之前就已经建好的 pty，可能没带 sandbox extension（一种"授权凭证"），所以要专门给它开个 ioctl 口子</strong>，否则已存在的交互式 shell 会失灵。</td>
+        </tr>
+        <tr>
+          <td><code>user-preference-read</code> + <code>cfprefsd</code> 的 mach-lookup + <code>apple.cfprefs.*</code> 共享内存</td>
+          <td>读 macOS 的<strong>用户偏好设置</strong>（就是 <code>defaults</code> 命令和 CFPreferences 读的那些 plist）。<code>cfprefsd</code> 是提供这个服务的守护进程。</td>
+          <td>Apple 的各种框架一启动就会去读偏好设置（语言、区域、时区…）。读不到轻则行为异常，重则起不来。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>扫完这张表，你其实只要带走<strong>两个 pattern</strong>：</p>
+  <ul>
+    <li><strong>凡是"程序启动时想知道自己在什么环境里"的能力，都得放行</strong>——CPU 核数、内存、OS 版本、我是谁、家目录在哪、语言是什么、电源状态。这些看着无害，但少一样就有一大票程序起不来。</li>
+    <li><strong>凡是放行，都尽量带条件收窄</strong>——<code>same-sandbox</code>（只能戳自己人）、精确的 <code>global-name</code>（只能连这一个服务）、<code>vnode-type</code>（必须真的是字符设备）、正则锁死的共享内存名。这就是"最小权限"在一份真实策略里的样子。</li>
+  </ul>
+
+  <h4>动态生成的那几段</h4>
+  <p>基础策略是死的，剩下的按当次配置现拼（<span class="src">seatbelt.rs:640-727</span>）：</p>
+  <ul>
+    <li><strong>文件写</strong>：全盘可写就一句 <code>(allow file-write* (regex #"^/"))</code>；否则对每个可写根生成 <code>(subpath (param "WRITABLE_ROOT_i"))</code>，再用 <code>(require-not (subpath ...))</code> 把 <code>.git</code>、<code>.codex</code> 这些<strong>受保护子路径从可写区里挖回只读</strong>——理由和 CC 拒写 <code>settings.json</code> 一模一样：能改 <code>.git/config</code> 或 agent 自己的配置目录，就等于能提权。</li>
+    <li><strong>deny-read glob</strong>（<code>build_seatbelt_unreadable_glob_policy</code> @ <span class="src">:441</span>）：把 gitignore 风格的通配符（比如 <code>**/.env</code>）翻译成锚定正则，生成 <code>(deny file-read* (regex ...))</code>。有意思的是它<em>同时</em>生成 <code>(deny file-write-unlink (regex ...))</code>——不许删。为什么？因为"删一个文件"的成功/失败本身就是一比特信息泄露：你可以用 unlink 的返回码去探测某个被禁读的文件到底存不存在。堵读不堵删，等于留了个侧信道。</li>
+    <li><strong>网络</strong>（<code>dynamic_network_policy_for_network</code> @ <span class="src">:274</span>）：断网时<strong>一条 allow 都不加</strong>——靠开头那句 <code>(deny default)</code> 自然全拦（<span class="src">seatbelt.rs:333</span> 直接返回空串）。有网无代理则放行 <code>network-outbound</code> / <code>network-inbound</code>。代理模式只放本地代理端口和 DNS：
+      <pre><code>(allow network-outbound (remote ip "localhost:{port}"))
+(allow network-outbound (remote ip "*:53"))     ; 仅在允许本地绑定时</code></pre>
+      另有 <code>seatbelt_network_policy.sbpl</code> 补放 TLS 要用的几个 mach 服务（SecurityServer / ocspd / trustd，负责证书校验——现在你知道为什么这些也要 <code>mach-lookup</code> 了：证书校验在 macOS 上同样是问守护进程）和 DNS 配置读取——否则 HTTPS 会莫名其妙握手失败。unix socket 则是 <code>AllowAll</code> 或按子路径白名单（<code>unix_socket_policy</code> @ <span class="src">:225</span>）。</li>
+  </ul>
+
+  <h3>Linux：bubblewrap + seccomp BPF，两层叠加</h3>
+
+  <figure>
+    <svg viewBox="0 0 780 220" role="img" aria-label="Codex Linux 沙箱双层结构">
+      <rect class="box" x="40" y="18" width="700" height="156" rx="8"/>
+      <text class="lbl" x="390" y="42" text-anchor="middle">codex-linux-sandbox 子进程（arg0 re-exec）= 文件系统层 + syscall 层 叠加</text>
+
+      <rect class="box-cx" x="64" y="60" width="316" height="98" rx="6"/>
+      <text class="lbl-cx" x="222" y="82" text-anchor="middle">① bubblewrap — 管文件系统</text>
+      <text class="cap" x="222" y="104" text-anchor="middle">--tmpfs / 从空起步，白名单 --ro-bind</text>
+      <text class="cap" x="222" y="122" text-anchor="middle">可写根 --bind；.git/.codex 挖回只读</text>
+      <text class="cap" x="222" y="140" text-anchor="middle">--unshare-user / --unshare-pid / --unshare-net</text>
+
+      <rect class="box-cx" x="400" y="60" width="316" height="98" rx="6"/>
+      <text class="lbl-cx" x="558" y="82" text-anchor="middle">② seccomp BPF — 管网络 / syscall</text>
+      <text class="cap" x="558" y="104" text-anchor="middle">默认 Allow，命中规则返回 EPERM</text>
+      <text class="cap" x="558" y="122" text-anchor="middle">断网禁 connect / bind / listen / sendto…</text>
+      <text class="cap" x="558" y="140" text-anchor="middle">ptrace · process_vm_* · io_uring 恒禁</text>
+
+      <rect class="box-hi" x="64" y="180" width="652" height="30" rx="6"/>
+      <text class="cap" x="390" y="199" text-anchor="middle">前置：PR_SET_NO_NEW_PRIVS（seccomp 生效条件）· 仅 x86_64 / aarch64 实现</text>
+    </svg>
+    <figcaption>Linux 沙箱是一个独立子进程：文件系统交给 bwrap，网络与危险 syscall 交给 seccomp</figcaption>
+  </figure>
+
+  <p>Linux 这边的沙箱不是"在当前进程里设点什么"，而是<strong>另起一个子进程</strong>。有意思的是这个子进程不是单独的二进制文件——codex 会用一个特殊的 <code>argv[0]</code> 重新执行<em>自己</em>：</p>
+  <pre><code>codex-linux-sandbox --sandbox-policy-cwd &lt;cwd&gt; --command-cwd &lt;cwd&gt; \
+  --permission-profile &lt;JSON&gt; [--use-legacy-landlock] [--allow-network-for-proxy] -- &lt;原命令&gt;</code></pre>
+  <span class="src">常量 CODEX_LINUX_SANDBOX_ARG0 = "codex-linux-sandbox" @ landlock.rs:6；argv 组装 @ manager.rs:397</span>
+
+  <p><strong>这是什么套路：</strong> C 里 <code>execve()</code> 的第二个参数 <code>argv</code> 和第一个参数"可执行文件路径"是分开传的，也就是说<strong><code>argv[0]</code> 可以和真实文件名不一致</strong>。程序启动后自己看一眼 <code>argv[0]</code>，就知道该扮演哪个角色——BusyBox 那个"一个二进制假装成上百个命令"的经典把戏就是这么玩的。Codex 用它来实现"沙箱执行器"这个身份：主进程发现自己的 <code>argv[0]</code> 是 <code>codex-linux-sandbox</code>，就跳到沙箱代码路径，装好 bwrap + seccomp，再 exec 真正的用户命令。好处是不用多分发一个二进制。（还记得 CC 那份配置里的 <code>ripgrep.argv0</code> 吗？同一个套路。）</p>
+
+  <h4>(a) bubblewrap —— 文件系统这一层</h4>
+  <pre><code>args.push("--new-session");        // 新会话，防 TTY 注入
+args.push("--die-with-parent");    // 父进程死了，子进程一起死
+args.extend(filesystem_args);      // 见下一段
+args.push("--unshare-user");       // 新 user namespace（这样非 root 也能建挂载点）
+args.push("--unshare-pid");        // 新 PID namespace（看不见外面的进程）
+if network_mode.should_unshare_network() { args.push("--unshare-net"); }  // 断网 = 拆网络 ns
+if mount_proc { args.push("--proc"); args.push("/proc"); }
+if cwd 是符号链接别名 { args.push("--chdir"); args.push(canonical_cwd); }</code></pre>
+  <span class="src">linux-sandbox/src/bwrap.rs:296-342（create_bwrap_flags）</span>
+
+  <p><strong>这段在干什么：</strong> 往一个字符串数组里 push bwrap 的命令行参数——本质就是在拼一条 shell 命令。逐个说 flag 的用意：</p>
+  <ul>
+    <li><code>--new-session</code>：调 <code>setsid()</code>。不这么做的话，沙箱里的进程和你的终端共用一个 TTY，它可以用 <code>TIOCSTI</code> ioctl <strong>往你的终端输入缓冲区里塞字符</strong>——等于替你敲键盘。这是个真实存在过的逃逸手法。</li>
+    <li><code>--die-with-parent</code>：设 <code>PR_SET_PDEATHSIG</code>。防止 agent 退出后沙箱里还留着孤儿进程在跑。</li>
+    <li><code>--unshare-user</code>：建一个新的 user namespace，让当前用户在里面"假装"是 root。<strong>这就是前面讲 bind mount 时埋的伏笔</strong>：造挂载点是 root 才有的权限，而有了 user namespace，普通用户在自己的小世界里也能挂——<strong>不需要真的给 codex 提权</strong>。这是现代无特权容器的基础，也正是 WSL1 做不到的事。<br>
+      顺手解释一下这里绕开的是什么：Linux 并没有把 root 的权力当成一个不可分割的整体，而是<strong>切成了几十项独立的"能力"（capability）</strong>，可以单独发给某个程序，不必给它完整的 root。其中管"挂载文件系统"的那一项叫 <code>CAP_SYS_ADMIN</code>——它是这几十项里最大的一个大杂烩（挂载、改 namespace、一堆系统管理动作全归它），拿到它基本等于半个 root。<strong>所以"不必给 <code>CAP_SYS_ADMIN</code> 也能挂载"这件事分量很重</strong>：否则为了跑沙箱，你反倒得先给这个进程一份接近 root 的权限，那就本末倒置了。</li>
+    <li><code>--unshare-net</code>：断网的第一层——不是"拦住网络调用"，而是<strong>让这个进程眼里根本没有网卡</strong>。</li>
+  </ul>
+
+  <p>挂载部分：</p>
+  <pre><code>let args = if fs_policy.has_full_disk_read_access() {
+    vec!["--ro-bind", "/", "/", "--dev", "/dev"]          // 全盘只读 + 一个最小化的 /dev
+} else {
+    // 从一个空文件系统起步，只把白名单挂进来
+    let mut args = vec!["--tmpfs", "/", "--dev", "/dev"];
+    // LINUX_PLATFORM_DEFAULT_READ_ROOTS = /bin /sbin /usr /etc /lib /lib64 /nix/store /run/current-system/sw
+    for root in readable_roots { args.push("--ro-bind"); args.push(root); args.push(root); }
+    args
+};
+// 可写根随后再用 --bind 以可写方式挂上；.git/.codex 再用 --ro-bind 挖回只读</code></pre>
+  <span class="src">bwrap.rs:440-512（create_filesystem_args）</span>
+
+  <p><strong>这段在干什么：</strong> 两条路。要么"把整个根目录以只读方式 bind 进来"（<code>--ro-bind / /</code>），要么走 closed-by-default 那条路：<code>--tmpfs /</code> 先把根目录换成一个空的内存文件系统（沙箱里 <code>ls /</code> 什么都看不到），然后把该看见的目录一个个 <code>--ro-bind</code> 挂进来。<strong>这正是本页开头讲 bind mount 时说的"先给一个空世界，再往里挂东西"</strong>——<code>/home/you/.ssh</code> 没被挂进去，它在那个世界里就压根不存在。（这里的 <code>fs_policy</code> 就是前面那个 <code>FileSystemSandboxPolicy</code>；<code>has_full_disk_read_access()</code> 和之前见过的 <code>has_full_disk_write_access()</code> 是一对，<span class="src">permissions.rs:666</span>。）</p>
+
+  <p>语法上注意 <code>let args = if ... { A } else { B };</code>：Rust 的 <code>if</code> 是<strong>表达式</strong>，两个分支的值就是整个 <code>if</code> 的值，直接赋给变量——相当于 C++ 的三目运算符，但可以带完整的语句块。那个 <code>LINUX_PLATFORM_DEFAULT_READ_ROOTS</code> 常量里还带着 <code>/nix/store</code>，说明作者认真考虑过 NixOS 用户。</p>
+
+  <p>还有个性能优化：如果策略是"全盘可写、也没有要禁读的 glob"，那 bwrap 干脆<strong>整个跳过</strong>（<span class="src">bwrap.rs:245</span>）——除非还需要网络隔离，这时会走一条只做 <code>--bind / /</code> + 各种 <code>--unshare-*</code> 的精简路径（<code>create_bwrap_flags_full_filesystem</code> @ <span class="src">:267</span>）。</p>
+
+  <h4>(b) seccomp BPF —— 网络和危险 syscall 这一层</h4>
+  <p>bwrap 管得住文件，管不住 syscall。所以还要在<strong>即将执行用户命令的那个线程上</strong>装一层 seccomp 过滤器（<code>install_network_seccomp_filter_on_current_thread</code>，<span class="src">linux-sandbox/src/landlock.rs:169</span>）。装之前必须先调 <code>PR_SET_NO_NEW_PRIVS</code>（<span class="src">:121</span>）——这是内核的硬性要求，含义是"我和我所有的子孙进程，此后永远不能通过 setuid 之类的方式获得更多权限"。没有这个承诺，内核不让非特权进程装 seccomp（否则你可以用过滤器去欺骗一个 setuid 程序）。</p>
+
+  <p>过滤器的<strong>默认动作是 Allow，命中规则才返回 <code>EPERM</code></strong>（<span class="src">:250-253</span>；<code>EPERM</code> 就是 errno 里那个 "Operation not permitted"）——注意这里是黑名单而非白名单，和文件系统那层的思路相反。原因很现实：syscall 白名单会把绝大多数正常程序直接干死（编译器、包管理器要用的 syscall 太杂了），维护成本极高。</p>
+  <div class="note">
+    <strong>又一次"名字对不上号"，先停下来对齐。</strong><br>
+    下面的代码里会出现两个<strong>模式</strong>名：<code>Restricted</code> 和 <code>ProxyRouted</code>。而前面讲策略类型时我们明明说过，<code>NetworkSandboxPolicy</code> <em>就两种</em>：<code>Restricted</code> / <code>Enabled</code>——冒出来的这个 <code>ProxyRouted</code> 是从哪儿来的？<br><br>
+    答案是：<strong>它们是两个层次上的东西，只是 <code>Restricted</code> 这个词撞了名。</strong><br>
+    <code>NetworkSandboxPolicy</code> 是<em>策略层</em>的类型，它只回答一个问题："这次准不准出网？"所以只需要两个值。<br>
+    而 seccomp 是<em>执行层</em>，它要面对的情况有<strong>三种</strong>（因为"准出网"还得再分成"直接出"和"必须走托管代理"），于是它在自己这一层另有一组模式名。两者的对应关系是：<br><br>
+    <div class="tw">
+      <table>
+        <thead><tr><th>策略层 <code>NetworkSandboxPolicy</code></th><th>有没有托管代理</th><th>seccomp 这一层怎么做</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><code>Restricted</code>（断网）</td>
+            <td>—</td>
+            <td><strong>装</strong> seccomp，用<strong>断网那套名单</strong>（源码里就叫 <code>Restricted</code>，<span class="src">landlock.rs:187-216</span>）：能通往外面的 syscall 全部 <code>EPERM</code>，<code>socket()</code> 只准 <code>AF_UNIX</code>。</td>
+          </tr>
+          <tr>
+            <td><code>Enabled</code>（有网）</td>
+            <td>有</td>
+            <td><strong>照样装</strong> seccomp，但换成<strong>走代理那套名单</strong>（<code>ProxyRouted</code>，<span class="src">landlock.rs:218-247</span>）：规则几乎反过来，见下文。</td>
+          </tr>
+          <tr>
+            <td><code>Enabled</code>（有网）</td>
+            <td>没有</td>
+            <td><strong>不装</strong> seccomp——网本来就是全开的，没什么可拦。</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    这张表就是本节末尾那个装载条件 <code>!network.is_enabled() || allow_network_for_proxy</code>（<span class="src">landlock.rs:96-117</span>）的展开形式。<strong>记住这个三选一，下面两段代码就都通了。</strong>
+  </div>
+
+  <pre><code>// 无条件禁掉（两种模式都禁）：
+deny_syscall(ptrace); deny_syscall(process_vm_readv); deny_syscall(process_vm_writev);
+deny_syscall(io_uring_setup); deny_syscall(io_uring_enter); deny_syscall(io_uring_register);
+
+// Restricted 模式（纯断网）额外禁网络相关 syscall：
+deny: connect, accept, accept4, bind, listen, getpeername, getsockname,
+      shutdown, sendto, sendmmsg, recvmmsg, getsockopt, setsockopt
+// recvfrom 故意放行 —— 否则 cargo clippy 那种 socketpair + 子进程的用法会挂
+// socket() / socketpair() 只允许 domain == AF_UNIX，其它一律 EPERM</code></pre>
+  <span class="src">linux-sandbox/src/landlock.rs:169 / :187-216</span>
+
+  <p><strong>这份名单每一条都有讲究：</strong></p>
+  <ul>
+    <li><code>ptrace</code> / <code>process_vm_readv</code> / <code>process_vm_writev</code>：这三个能<strong>读写别的进程的内存</strong>。不禁掉的话，沙箱里的进程可以直接把 codex 主进程（它在沙箱外！）的内存改掉，或者把 API key 读出来。恒禁，没得商量。</li>
+    <li><code>io_uring_*</code>：io_uring 是 Linux 的高性能异步 IO 接口，它的可怕之处在于——<strong>提交进去的操作由内核线程执行，绕过常规的 syscall 入口，因此也绕过 seccomp 过滤器</strong>。也就是说，只要放行 io_uring，整个 seccomp 层就形同虚设。恒禁。</li>
+    <li>断网那一串：连 <code>getsockopt</code>/<code>setsockopt</code> 都禁了，可见是往严了配。</li>
+    <li><code>recvfrom</code> <strong>故意</strong>不禁：注释写得很实在——不放行的话 <code>cargo clippy</code> 就跑不起来（它内部用 socketpair 和子进程通信）。这是一个赤裸裸的安全与可用性的权衡，而且作者把理由写进了代码。</li>
+    <li><code>socket()</code> 只允许 <code>AF_UNIX</code>：unix domain socket 是本机进程间通信，不出网。所以断网不等于禁掉所有 socket，只是禁掉<em>能通往外面</em>的那些地址族。</li>
+  </ul>
+
+  <p>以上是上面那张表的<strong>第一行</strong>（断网 → <code>Restricted</code> 名单）。<strong>第二行</strong>——<code>ProxyRouted</code>（<span class="src">landlock.rs:218-247</span>，有网、但流量必须走托管代理时）——规则几乎<em>正好反过来</em>：<code>socket()</code> 这次<strong>只允许 <code>AF_INET</code> / <code>AF_INET6</code></strong>（因为进程要连的正是本地那个 TCP 代理桥，那是一个货真价实的 IP socket，禁了就连代理都连不上），而 <code>socketpair()</code> 反倒<strong>只允许 <code>AF_UNIX</code></strong>。同一个 seccomp 层，两套名单，服务两种完全不同的目标：一个是"一根网线都别想有"，一个是"只准从这一根指定的网线出去"。</p>
+
+  <p>还有个前提：架构上只实现了 <code>x86_64</code> 和 <code>aarch64</code>，其它架构直接 <code>unimplemented!()</code>（<span class="src">landlock.rs:254-260</span>）——这个宏会让程序当场 panic 而不是悄悄放行。<strong>宁可崩，不可假装有沙箱</strong>：又一次 <code>fail-closed</code>（还记得前面说的吗——拿不准的时候，往安全那边倒）。</p>
+
+  <p><strong>最后把装载条件坐实</strong>（<span class="src">landlock.rs:96-117</span>）：<code>!network.is_enabled() || allow_network_for_proxy</code>。翻译过来，就是上面那张表的三行——断网时必装（第一行）；走托管代理时<em>即使策略给了全网权限也必装</em>（第二行，有专门的测试盯着这条：<code>managed_network_enforces_seccomp_even_for_full_network_policy</code>）；只有"有网、也没有代理"这一种情况才不装（第三行，本来就没什么可拦的）。</p>
+
+  <div class="note">
+    <strong>顺带一提 Landlock，以及 LSM 是个啥。</strong><br>
+    先解释缩写：<strong>LSM = Linux Security Module，Linux 安全模块</strong>。这是 Linux 内核里的一套<em>挂钩点框架</em>——内核在一堆关键操作的必经之路上（打开文件、执行程序、发信号、建 socket…）预留了钩子，安全模块可以挂上去，在操作真正发生前做一次裁决："这个进程能不能干这件事？"你可能听过的 <strong>SELinux</strong> 和 <strong>AppArmor</strong> 就是 LSM。打个比方：像是内核在每个敏感操作前面插了一圈可注册的拦截回调。<br><br>
+    <strong>Landlock</strong> 是 Linux 5.13（2021 年）引入的一个比较新的 LSM，它的特别之处是<strong>无特权进程也能给自己上锁</strong>——传统 LSM 都得 root 事先配好全局策略，而 Landlock 允许一个普通进程说"从现在起，我自己只能访问这几个目录"，然后再也收不回去。这正是沙箱想要的能力。<br><br>
+    Codex 里确实有一份 Landlock 实现，配的规则是"全盘可读；可写只给 <code>writable_roots</code> 再加一个 <code>/dev/null</code>"（源码里那组文件访问规则叫 <code>AccessFs</code>）。有两个写在代码里的名词顺便交代掉：<br>
+    · <code>ABI::V5</code> —— <strong>ABI = Application Binary Interface（二进制接口）</strong>，指内核对外暴露的那套调用约定；Landlock 这套接口是一版一版加功能的，<code>V5</code> 就是<strong>第 5 版</strong>的意思（版本越高，能管住的东西越多）。<br>
+    · <code>BestEffort</code>（尽力而为）—— 一个兼容级别：<strong>这台机器的内核支持到第几版，就用到第几版</strong>；老内核不认新功能也不报错，只是少管几样。这样同一份代码在新老内核上都能跑，而不是在老内核上直接启动失败。<br><br>
+    但它的文档注释明说 <em>"this is currently unused because filesystem sandboxing is performed via bubblewrap. It is kept for reference and potential fallback use."</em>——文件系统这块最终交给了 bubblewrap，Landlock 只作为 fallback 保留，仅在传了 <code>--use-legacy-landlock</code> 时启用（<span class="src">linux-sandbox/src/landlock.rs:131-137</span>）。<br><br>
+    所以你读代码时会看到 <code>landlock.rs</code> 这个文件名里其实装着 <em>seccomp</em> 的逻辑——历史包袱，<strong>别被文件名骗了</strong>。
+  </div>
+
+  <h3>网络到底怎么断的（三种机制叠加）</h3>
+  <p>这是 Codex 最值得学的一处：断网不靠单点，而是纵深防御。</p>
+  <div class="tw">
+    <table>
+      <thead><tr><th>层</th><th>做法</th><th>位置</th></tr></thead>
+      <tbody>
+        <tr><td>Linux 命名空间</td><td><code>--unshare-net</code> 拆掉网络 namespace，沙箱内根本没网卡</td><td>bwrap.rs:325</td></tr>
+        <tr><td>Linux seccomp</td><td>就算不知怎么拿到了 socket，<code>connect/bind/…</code> 也会被 EPERM 顶回去</td><td>landlock.rs:187</td></tr>
+        <tr><td>macOS Seatbelt</td><td><code>(deny default)</code> 打底 + 一条 <code>network-outbound</code> 都不加，内核层拒绝</td><td>seatbelt.rs:333</td></tr>
+        <tr><td>代理模式</td><td>三个平台都只放行 loopback 上的代理端口，把流量导给受控代理（<code>ManagedNetworkSandboxContext</code>）</td><td>—</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>前两层是<strong>冗余</strong>的：单靠 namespace，万一某条路径漏配了 <code>--unshare-net</code> 就全裸；单靠 seccomp，syscall 名单一旦遗漏（比如某个新增的 socket 系统调用）就有缺口。两层同时在，才需要两个洞同时存在才能出网。</p>
+
+  <h4>那个"受控代理"到底是什么东西</h4>
+
+  <p>上面表格最后一行反复提到"把流量导给<strong>受控代理</strong>"，这里把它讲完整——它是"断网"之外的第三种姿态：<strong>不是不给上网，而是只准从一个指定的口子上网。</strong></p>
+
+  <p>做法是：宿主机上（<strong>沙箱外</strong>）跑一个代理进程，监听在 loopback 的某个端口上；沙箱内的进程<strong>唯一能连通的地方就是这个端口</strong>（macOS 的 SBPL 只放行 <code>(remote ip "localhost:{port}")</code>，Linux 的 seccomp 换上 <code>ProxyRouted</code> 那套名单）。所有出网请求都得先送到代理手上，由<strong>它</strong>按域名白名单决定放行还是拒绝，再代为发出去。沙箱内的进程既绕不开它，也改不了它——因为它压根不在沙箱里。</p>
+
+  <p><strong>这个代理是谁写的？Codex 自己。</strong> 它是这个 workspace 里的又一个 crate，名字就叫 <code>network-proxy</code>（会话里那份"托管网络"的上下文 <code>ManagedNetworkSandboxContext</code> 就是把代理地址、白名单这些信息传下去的载体）。<span class="src">codex-rs/network-proxy/</span></p>
+
+  <p><strong>和 CC 对照着看，这正是同一个位置上的两种取舍</strong>：CC 那边用的是 <code>socat</code>——一个"把 A 口的字节倒到 B 口"的现成通用小工具（所以它的依赖检查里要求你 <code>apt install socat</code>），真正做域名校验的代理逻辑藏在那个外部 npm 包里；Codex 则连代理本身都写进了仓库，不依赖任何外部命令行工具。<strong>文末对照表里那句"代理走自建的 <code>network-proxy</code> crate，不用 socat"，说的就是这件事。</strong></p>
+
+  <h3>沙箱内的自检环境变量</h3>
+  <pre><code>pub const CODEX_SANDBOX_NETWORK_DISABLED_ENV_VAR: &amp;str = "CODEX_SANDBOX_NETWORK_DISABLED";
+pub const CODEX_SANDBOX_ENV_VAR: &amp;str = "CODEX_SANDBOX";  // macOS 上值为 "seatbelt"</code></pre>
+  <span class="src">core/src/spawn.rs:20-25</span>
+  <p><strong>这段在干什么：</strong> 声明两个环境变量的名字（<code>&amp;str</code> 就是刚才说的那种"借来看的只读字符串"；<code>pub const</code> = 一个对外公开的编译期常量——<code>pub</code> 就是前面说的"对外公开"，等同于 TS 的 <code>export</code>）。Codex 会把它们注入到沙箱子进程的环境里，这样<strong>沙箱内的程序可以自己查"我是不是被关着？网是不是断了？"</strong>——Codex 自己的测试套件就靠读这两个变量来跳过需要联网的用例。这是个小而聪明的设计：沙箱不是隐形的，它主动告诉里面的人"你在盒子里"，省得程序莫名其妙地失败一堆重试。CC 侧没有等价物（如果外部包做了这件事，本仓库也看不到）。</p>
+
+  <h3>降级、探测与告警</h3>
+  <ul>
+    <li><strong>WSL1</strong>：bubblewrap 需要 user namespace，WSL1 建不了，于是直接给一个明确的错误类型 <code>Wsl1UnsupportedForBubblewrap</code>（<code>ensure_linux_bubblewrap_is_supported</code>，<span class="src">manager.rs:663</span>；提示文案 <code>WSL1_BWRAP_WARNING</code> @ <span class="src">bwrap.rs:25</span>）。</li>
+    <li><strong>bwrap 没装</strong>：<code>MISSING_BWRAP_WARNING</code>（<span class="src">bwrap.rs:16</span>）提示安装，同时<strong>回落到自带的 bundled bwrap</strong>（<code>bundled_bwrap.rs</code>）——Codex 二进制里打包了一份 bwrap，装不装得上都能跑。</li>
+    <li><strong>PATH 投毒</strong>：<code>find_system_bwrap_in_path()</code>（<span class="src">bwrap.rs:168</span>）会在 PATH 里找 <code>bwrap</code>，但<strong>排除任何落在当前工作目录下的</strong>——因为 cwd 正是沙箱内进程能写的地方，让它把自己写的假 bwrap 拿去当沙箱用，就闭环了。</li>
+  </ul>
+
+  <h4>最有意思的一条降级：user namespace 到底能不能用？</h4>
+
+  <p>有些发行版和企业镜像会<strong>把 user namespace 这个功能整个关掉</strong>（它历史上出过不少提权漏洞，所以有些管理员干脆禁用）。一旦被禁，bwrap 就起不来，沙箱也就无从谈起。</p>
+
+  <p>问题是：<strong>这件事没法靠读配置文件猜</strong>（各发行版的开关位置、语义都不一样）。所以 Codex 的做法很朴素——<strong>直接实跑一次探针</strong>（<code>system_bwrap_has_user_namespace_access()</code>，<span class="src">bwrap.rs:74</span>），真的执行一遍这条命令：</p>
+
+  <pre><code>bwrap --unshare-user --unshare-net --ro-bind / / /bin/true</code></pre>
+
+  <p>这条命令本身<em>什么也不干</em>：<code>/bin/true</code> 启动即退出、返回 0。它存在的唯一目的，就是<strong>拿真实环境试一次"我到底能不能建出 user namespace"</strong>。能起来，说明沙箱可用；起不来，说明这台机器封了这条路。<strong>与其猜，不如试。</strong></p>
+
+  <p>但探针是跑在启动路径上的——用户正盯着屏幕等 codex 起来。所以这个探测动作<em>自己</em>不能变成新的麻烦。围着它的那几个常量，每一个都在挡一种具体的翻车方式：</p>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>常量 / 数值</th><th>它在挡什么翻车</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><code>SYSTEM_BWRAP_PROBE_TIMEOUT = 500ms</code><br><span class="src">bwrap.rs:36</span></td>
+          <td>万一 bwrap 卡住不返回（比如某个安全模块把它的系统调用吊在那儿不给结果），探针就会永远等下去，codex 直接卡死在启动画面。500ms 一到就放弃，把结果当作"不可用"处理。<strong>宁可判错，也不能把用户卡住。</strong></td>
+        </tr>
+        <tr>
+          <td>轮询间隔 <code>50ms</code></td>
+          <td>不阻塞死等，而是每 50ms 瞄一眼子进程退了没有。这样既能第一时间收尾（不至于探针 5ms 就结束了、你却傻等满 500ms），又不会 busy-wait 把一个 CPU 核烧满。500 / 50，最多瞄 10 次。</td>
+        </tr>
+        <tr>
+          <td>stderr 最多收 <code>64 * 1024</code> 字节（64KB）</td>
+          <td>探针失败时得读它的报错来判断原因。但<strong>读一个不受控子进程的输出，必须设上限</strong>——否则对方只要疯狂吐日志，就能把 codex 的内存撑爆（这是个通用教训，不止沙箱场景适用）。装一段报错信息，64KB 绰绰有余。</td>
+        </tr>
+        <tr>
+          <td><code>USER_NAMESPACE_FAILURES</code><br>（4 条已知的报错模式）</td>
+          <td><strong>为什么要去匹配字符串？</strong>因为 bwrap 失败时只会甩给你一个非零退出码，它<em>不会</em>告诉你"是因为 user namespace 被禁了"。想给用户一句人话，就只能拿它的 stderr 去比对这 4 种已知的报错说法；一旦命中，就明确告诉用户"你的系统禁用了 user namespace"，而不是丢一句无从下手的 <code>bwrap failed</code>。<strong>这是拿启发式换错误信息的质量</strong>——和下面 <code>is_likely_sandbox_denied</code> 靠 stderr 关键字去猜"这是不是沙箱拒的"，是同一种无奈。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>沙箱和审批怎么接线：先跑，被拒了再升级问人</h3>
+  <p>这就是问题③在 Codex 这边的答案。它的沙箱和审批系统同样是连在一起的（"接线" = 谁调用谁、谁触发谁），但<strong>方向和 CC 正好反过来</strong>——CC 是"进了沙箱就<em>不用</em>问人"，Codex 是"<em>先</em>默认关进沙箱，只有沙箱把它拒了，<em>才</em>回头问人"。</p>
+
+  <p>先看什么情况下需要审批（<code>default_exec_approval_requirement</code>，<span class="src">core/src/tools/sandboxing.rs:199</span>）：<code>Never</code> → 不问；<code>OnRequest</code>/<code>Granular</code> → 只有文件系统受限时才可能问；<code>UnlessTrusted</code> → 总是问。</p>
+
+  <p>真正的重试逻辑在 <code>ToolOrchestrator</code>（Codex 里负责"跑一次工具调用"的调度器；工具调用循环本身见 <a href="../concepts/02-agent-loop.html">组件02 · agent loop</a>）。它的文件头注释一句话讲完了设计意图——"retry with an escalated sandbox strategy on denial"（<span class="src">core/src/tools/orchestrator.rs:4-6</span>）：</p>
+  <ol>
+    <li>第一次<strong>带着沙箱</strong>跑。</li>
+    <li>如果结果是 <code>SandboxErr::Denied</code>——注意这个判定是<strong>启发式</strong>的（<code>is_likely_sandbox_denied</code>，<span class="src">denial.rs:6</span>）：看 stderr 里有没有 <code>operation not permitted</code> / <code>permission denied</code> / <code>read-only file system</code> / <code>seccomp</code> / <code>sandbox</code> / <code>landlock</code> / <code>failed to write file</code> 这些字样，或者 Linux 上退出码是不是 <code>128 + SIGSYS</code>（进程被 seccomp 用 SIGSYS 杀掉时，shell 报的退出码就是这个）。之所以只能靠猜，是因为内核并不会告诉你"这个 EPERM 是沙箱给的"——被拒的进程自己也不知道。</li>
+    <li><code>OnRequest</code> / <code>Never</code> 模式下<strong>不重试</strong>，直接把错误还给模型（<span class="src">orchestrator.rs:333</span>）；其它模式则弹出审批 → 用户点同意 → <strong>不带沙箱重跑一遍</strong>（<code>retry_attempt</code>，<span class="src">orchestrator.rs:415-461</span>）。</li>
+    <li>如果 <code>bypass_sandbox=true</code>（这条命令被 execpolicy——Codex 那套静态命令白名单引擎——判定为完全可信），第一次就直接跳过沙箱（<span class="src">sandboxing.rs:257</span>）。</li>
+  </ol>
+
+  <p>这套流程的妙处在于：<strong>沙箱的"拒绝"不是终点，而是一个触发人类介入的信号。</strong>模型不需要预判"这条命令要不要网络"，它只管跑；跑不通了，系统自动把这件事升级成一个具体的、有上下文的审批请求（"这条命令被沙箱拒了，要不要放它出去跑？"）——比事前空口问"你允许它联网吗"信息量大得多。</p>
+
+  <h3>把沙箱规则讲给模型听</h3>
+  <p>最后一环容易被忽略：模型得<em>知道</em>自己在沙箱里，否则它会一遍遍地重试注定失败的命令。Codex 的做法是把沙箱说明注入 <strong>system prompt</strong>（每次请求最前面那段"设定"文本，模型看得到但用户看不到；<a href="../foundations/f2-how-llm-is-called.html">前置2</a> 里讲过 system / user / assistant 三种角色）。三份模板按当前模式挑一份：</p>
+  <pre><code>read_only.md:          The sandbox only permits reading files. Network access is {{network_access}}.
+
+workspace_write.md:    permits reading files, and editing files in `cwd` and `writable_roots`.
+                       Editing files in other directories requires approval.
+                       Network access is {{network_access}}.
+
+danger_full_access.md: No filesystem sandboxing - all commands are permitted.</code></pre>
+  <span class="src">codex-rs/.../prompts/templates/permissions/sandbox_mode/*.md</span>
+  <p><code>{{network_access}}</code> 是模板占位符，运行时替换成 enabled/disabled。这几行字看着不起眼，但它让"沙箱"从一个纯粹的外部约束，变成了模型能纳入自己规划的<em>已知条件</em>——它会主动说"这一步需要联网，我得请你批准"，而不是撞墙十次再放弃。</p>
+
+  <h2>回到开头的三个问题</h2>
+
+  <p>素材攒够了。现在把开头那三问的答案摆出来——每一条你都已经在前面看过它的代码了。</p>
+
+  <div class="key">
+    <span class="l">三问三答</span>
+    <strong>① 沙箱的代码放在哪？</strong> ClaudeCode 把沙箱真身封进外部 npm 包 <code>@anthropic-ai/sandbox-runtime</code>，仓库里只留<em>决策层</em>（<code>shouldUseSandbox.ts</code>：要不要沙箱）和<em>适配层</em>（<code>sandbox-adapter.ts</code>：沙箱允许什么）——你能读到它怎么<em>决定</em>，读不到它怎么<em>实现</em>。Codex 把 SBPL 策略、seccomp 规则、bwrap 命令行全部原生实现在同一个 Cargo workspace 里，逐行可读、逐行可测。<br><br>
+    <strong>② 默认开还是默认关？</strong> 正好相反。CC：<code>settings.sandbox.enabled</code> <strong>默认 <code>false</code></strong>，开箱即用没有沙箱，主防线是权限系统。Codex：<code>SandboxMode</code> <strong>默认 <code>ReadOnly</code></strong>，开箱即用就是只读 + 断网。<br><br>
+    <strong>③ 沙箱和审批怎么接线？</strong> 也正好相反。CC 把沙箱当审批的<strong>替代品</strong>——进了沙箱就免弹窗（<code>autoAllowBashIfSandboxed</code> 默认 <code>true</code>），用沙箱去<em>换掉</em>打扰。Codex 把沙箱当审批的<strong>前置</strong>——默认沙箱跑，被内核拒了才升级问人，问完再免沙箱重试一遍。
+  </div>
+
+  <figure>
+    <svg viewBox="0 0 780 230" role="img" aria-label="两个项目沙箱与审批的耦合方向">
+      <defs>
+        <marker id="q8ar2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+      <g class="arrow">
+        <path d="M210 65 L248 65" marker-end="url(#q8ar2)"/>
+        <path d="M430 65 L468 65" marker-end="url(#q8ar2)"/>
+        <path d="M160 171 L190 171" marker-end="url(#q8ar2)"/>
+        <path d="M342 171 L372 171" marker-end="url(#q8ar2)"/>
+        <path d="M484 171 L514 171" marker-end="url(#q8ar2)"/>
+      </g>
+
+      <text class="lbl-cc" x="40" y="70">CC</text>
+      <rect class="box-cc" x="90" y="44" width="120" height="42" rx="6"/>
+      <text class="lbl-cc" x="150" y="70" text-anchor="middle">命令进沙箱</text>
+      <rect class="box-cc" x="250" y="44" width="180" height="42" rx="6"/>
+      <text class="lbl-cc" x="340" y="70" text-anchor="middle">autoAllow · 默认 true</text>
+      <rect class="box-hi" x="470" y="44" width="150" height="42" rx="6"/>
+      <text class="lbl-hi" x="545" y="70" text-anchor="middle">免弹窗自动放行</text>
+      <text class="cap" x="355" y="110" text-anchor="middle">沙箱 = 审批的替代：命令被 OS 关住 → 不必再问用户</text>
+
+      <text class="lbl-cx" x="30" y="176">CX</text>
+      <rect class="box-cx" x="60" y="150" width="100" height="42" rx="6"/>
+      <text class="lbl-cx" x="110" y="176" text-anchor="middle">默认沙箱跑</text>
+      <rect class="box-cx" x="192" y="150" width="150" height="42" rx="6"/>
+      <text class="lbl-cx" x="267" y="176" text-anchor="middle">SandboxErr::Denied</text>
+      <rect class="box-hi" x="374" y="150" width="110" height="42" rx="6"/>
+      <text class="lbl-hi" x="429" y="176" text-anchor="middle">升级问用户</text>
+      <rect class="box-cx" x="516" y="150" width="170" height="42" rx="6"/>
+      <text class="lbl-cx" x="601" y="176" text-anchor="middle">同意 → 免沙箱重试</text>
+      <text class="cap" x="373" y="216" text-anchor="middle">沙箱 = 审批的前置：默认沙箱，被拒才升级到人</text>
+    </svg>
+    <figcaption>同一对组件（沙箱 × 审批），CC 让沙箱替人省事，Codex 让沙箱把人挡在后面</figcaption>
+  </figure>
+
+  <h2>直接对照</h2>
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>维度</th><th>ClaudeCode</th><th>Codex</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>代码归属</td><td>沙箱真身在 npm 包 <code>@anthropic-ai/sandbox-runtime</code>，仓库里只有适配层</td><td>全在仓库内（<code>sandboxing/</code> + <code>linux-sandbox/</code>），逐行可读</td></tr>
+        <tr><td>技术栈</td><td>Linux: bwrap + <strong>socat</strong> + seccomp；mac: sandbox-exec</td><td>Linux: bwrap + seccomp（代理走自建的 network-proxy crate，不用 socat）；mac: sandbox-exec</td></tr>
+        <tr><td>拦截层次</td><td>命令<strong>字符串</strong>级包裹（<code>wrapWithSandbox</code> 返回一个新命令串，再交给普通 spawn）</td><td>进程 spawn 边界（自己组 argv + arg0 re-exec；mac 上直接 <code>sandbox-exec --</code>）</td></tr>
+        <tr><td>默认姿态</td><td>沙箱<strong>默认关</strong>（<code>sandbox.enabled=false</code>）；一旦打开就"沙箱 = 自动放行"</td><td>沙箱<strong>默认开</strong>（<code>SandboxMode::ReadOnly</code>，且默认断网）；审批默认 <code>OnRequest</code></td></tr>
+        <tr><td>沙箱 × 权限</td><td>沙箱是审批的<strong>替代</strong>：进沙箱 → <code>autoAllowBashIfSandboxed</code>（默认 true）→ 免弹窗</td><td>沙箱是审批的<strong>前置</strong>：默认沙箱，被拒才升级问人、免沙箱重试</td></tr>
+        <tr><td>策略类型</td><td>一份 <code>SandboxRuntimeConfig</code>（<code>network</code> + <code>filesystem</code> 两块）交给外部包</td><td>用户面 / 协议面 <code>SandboxPolicy</code>（4 变体）→ 运行时拆成 <code>FileSystemSandboxPolicy</code>（3 种 kind）+ <code>NetworkSandboxPolicy</code>（2 种）</td></tr>
+        <tr><td>网络断法</td><td>交给外部包（socat 代理 + seccomp 拦 unix socket）</td><td><code>--unshare-net</code> + seccomp <code>connect/bind</code> EPERM + Seatbelt <code>deny default</code>，三层叠加，代码可见</td></tr>
+        <tr><td>可见的 syscall 名单</td><td>看不到（在包里）</td><td>明确：<code>ptrace</code>/<code>process_vm_*</code>/<code>io_uring</code> 恒禁；断网禁 <code>connect/accept/bind/listen/sendto…</code>；<code>recvfrom</code> 故意留</td></tr>
+        <tr><td>平台支持</td><td>macOS / Linux / WSL2（WSL1 不支持）</td><td>macOS / Linux / Windows（RestrictedToken，需显式开）/ WSL2</td></tr>
+        <tr><td>降级</td><td>静默回落成明文执行（可选 <code>failIfUnavailable</code> 硬失败）；显式开启却不可用时打印原因</td><td>不支持的平台返 <code>None</code> 明文跑；WSL1 / 缺 bwrap 有明确错误类型 + bundled bwrap 回落；user namespace 实跑探针</td></tr>
+        <tr><td>自检 env</td><td>无（外部包内部处理）</td><td><code>CODEX_SANDBOX</code> / <code>CODEX_SANDBOX_NETWORK_DISABLED</code> 暴露给沙箱内的进程</td></tr>
+        <tr><td>防逃逸细节</td><td>裸 git 仓库投毒 scrub；拒写 <code>settings.json</code> / <code>.claude/skills</code></td><td><code>.git</code>/<code>.codex</code>/<code>.agents</code> 挖回只读；<code>sandbox-exec</code> 路径硬编码；排除 cwd 下的 bwrap</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode</span> 为什么这样</h4>
+      <p>把沙箱抽成独立 npm 包，好处是可以单独发版、被别的产品复用（那个包还顺手内嵌了 ripgrep，用 <code>argv0='rg'</code> 分发），代价是本仓库里读不到底层。默认<strong>不</strong>沙箱，主防线是"规则匹配 + LLM 分类器 + 弹窗"这三层权限系统，沙箱只是可选增强；而一旦你打开它，它就用来<strong>换掉</strong>审批摩擦。优化目标是"少打扰、渐进增强"。</p>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex</span> 为什么这样</h4>
+      <p>一切塞进同一个 Cargo workspace（前面说过：顶层一个 <code>Cargo.toml</code> 统管上百个 crate，一条 <code>cargo test</code> 全跑），好处是可审计、可测——光 <code>seatbelt_tests.rs</code> 就 52KB，还有整整一个 <code>bwrap_tests.rs</code>；代价是 crate 数量爆炸。默认<strong>就</strong>沙箱（只读 + 断网），把沙箱当<strong>主防线</strong>，审批则是沙箱不够用时的升级出口（被拒 → 问用户 → 免沙箱重试）。优化目标是"默认安全，不够用了再放宽"。</p>
+    </div>
+  </div>
+
+  <h2>可以内化什么</h2>
+  <ul>
+    <li><strong>内核机制是共识，工程封装才是选择。</strong> "怎么把一条命令关进笼子"这一步，两家的答案几乎重合：Seatbelt / bwrap + seccomp、closed-by-default、把 <code>.git</code> 和配置文件挖成只读防提权。真正需要你做决定的是外围——代码放哪、默认开不开、和审批怎么接线。</li>
+    <li><strong>沙箱和审批是一对可以任意接线的组件。</strong> 同样两块积木，CC 让沙箱<em>替</em>人（进沙箱 = 免问），Codex 让沙箱<em>挡</em>在人前面（被拒才问）。选哪个方向，取决于你想优化"打扰更少"还是"默认更安全"。</li>
+    <li><strong>白名单式的"造世界"，比权限位更彻底。</strong> bind mount 那一套（<code>--tmpfs /</code> 起步，只把该看的目录挂进来）的要害不是"不让你读"，而是"那个文件在你的世界里根本不存在"。能做到"感知不到"，就别只做到"读不了"。</li>
+    <li><strong>降级路径本身就是安全边界。</strong> 沙箱建不起来时悄悄回落成明文执行，会让用户以为有防护、其实裸奔（CC 注释里管这叫 "security footgun"，issue <code>#34044</code>）。要么显式告警，要么 <code>failIfUnavailable</code> 硬失败；Codex 则用实跑探针 + 明确错误类型 + 自带 bwrap 三管齐下。</li>
+    <li><strong>能力不确定时，与其猜，不如跑一次探针——但要给探针上护栏。</strong> Codex 判断 user namespace 可不可用，是真的执行一遍 <code>bwrap ... /bin/true</code>。同时超时 500ms、stderr 收 64KB 封顶——<em>探测动作本身不能变成新的故障点</em>。</li>
+    <li><strong>断网要纵深，不能只靠一层。</strong> Codex 三层叠加（namespace 拆网卡 + seccomp 拦 <code>connect</code> + Seatbelt <code>deny default</code>），并且把"托管网络"做成即使 <code>DangerFullAccess</code> 也强制生效的项。单靠 namespace 或单靠 seccomp，都有被绕过的面。</li>
+    <li><strong>closed-by-default 的账单，是一张长长的白名单。</strong> 那份 SBPL 基础策略里的每一条 <code>allow</code>，背后都是一个"不放行就有程序当场挂掉"的故事——Python 的信号量、PyTorch 的共享内存、JVM 那条名不副实的 <code>sysctl-write</code>、macOS 上连"我是谁"都得 IPC 去问 opendirectoryd。想做默认全关，就要做好逐条捡回来的准备；而每次捡，都要顺手把条件收窄到最小（<code>vnode-type</code> 那一条就是范例：光对上路径不算数，还得对上它到底是个什么东西）。</li>
+    <li><strong>强制项要放在所有调用者的必经之路上。</strong> CC 的 <code>allowManagedDomainsOnly</code> 不是塞进某条路径，而是套在 REPL 和 SDK 共用的那层回调外面——只有这样，才不会有人从另一个入口绕过去。</li>
+    <li><strong>"便利过滤"不是"安全边界"——要在代码里把话讲明白。</strong> CC 的 <code>excludedCommands</code> 注释明说自己只是便利功能。任何靠解析命令字符串做的判断都会被绕过，把这条边界写在注释里，才不会有人误把它当防线。</li>
+    <li><strong>把约束告诉模型，它会配合你。</strong> Codex 把沙箱规则写进 system prompt，模型于是知道该在什么时候主动请求升级，而不是撞墙重试。沙箱不该是隐形的。</li>
+  </ul>
+
+  <div class="rel">
+    <h4>相关</h4>
+    <ul>
+    <li><a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · TS / Rust 语法速览</a></li>
+    <li><a href="../foundations/f4-two-architectures.html">前置4 · 两个项目的架构地图</a></li>
+    <li><a href="../concepts/04-policy-sandbox.html">04 · Policy & Sandbox</a></li>
+    <li><a href="../deep-dives/q7-process-control.html">Q7 · 过程管控</a></li>
+    </ul>
+  </div>
+
+  <div class="foot">
+    源码分析基于 <a href="https://github.com/Rito-w/ClaudeCode">Rito-w/ClaudeCode</a> 与 <a href="https://github.com/openai/codex">openai/codex</a>。
+  </div>
+
+</div>
+</body>
+</html>

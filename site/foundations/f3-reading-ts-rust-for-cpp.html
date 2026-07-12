@@ -1,0 +1,2258 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>前置3 · 读这两个项目要认的 TS / Rust 语法速览 · WTFisHarness</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<div class="wrap">
+
+  <nav class="nav">
+    <a href="../index.html" class="home">WTFisHarness</a>
+    <a href="../index.html#foundations">前置知识</a>
+    <a href="../index.html#concepts">九大组件</a>
+    <a href="../index.html#deep">专项深挖</a>
+    <a href="../graph.html">关系图</a>
+    <span class="spacer"></span>
+    <a href="https://github.com/Rito-w/ClaudeCode">ClaudeCode</a>
+    <a href="https://github.com/openai/codex">Codex</a>
+  </nav>
+
+  <div class="crumb">前置知识 / f3 · 读这两个项目要认的 TS / Rust 语法</div>
+
+  <h1>读这两个项目要认的 TS / Rust 语法速览</h1>
+  <p class="lede">
+    这不是一页教程，是一张 <strong>cheat sheet</strong>——同事顺手甩过来的那种。
+    全站要拆的两个项目，一个是 TypeScript 写的 <span class="tag tag-cc">ClaudeCode</span>，一个是 Rust 写的 <span class="tag tag-cx">Codex</span>。
+    不需要会这两门语言，只需要<strong>看得懂</strong>。而"看得懂"所需的东西，比想象中少得多：大概十来个语法点，其中绝大多数只是把老概念换了个写法。
+    这页把它们一次列全，每个都配一段作用相同的 C++ 写法当参照物——同一件事换个写法长什么样，摆在一起看一眼就有数了。<strong>不用背。</strong>后面读源码时撞见不认识的符号，回来这页 Ctrl+F 一下就走。
+  </p>
+
+  <div class="note">
+    <strong>这页怎么用。</strong><br>
+    ① 现在<strong>通读一遍</strong>，混个脸熟——只要产生"哦，原来 <code>?</code> 就是那个意思"的印象，就够了，别停下来死记。<br>
+    ② 之后读到 <a href="../concepts/02-agent-loop.html">九大组件</a> 或 <a href="../index.html#deep">专项深挖</a> 里的源码，卡在某个符号上，回来查。<br>
+    ③ 赶时间的话，直接拉到页尾那张 <a href="#cheat">C++ / TS / Rust 三列速查表</a>，那是本页的压缩包。<br>
+    ④ 本页出现的 agent、harness、tool_use 这些词，如果眼生，先扫一眼
+    <a href="../foundations/f1-what-is-agent-harness.html">前置1 · 什么是 agent、什么是 harness</a> 和
+    <a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 怎么被调用</a>；不看也行，本页每次用到都会当场再解释一句。<br>
+    ⑤ 本页会反复用到一个说法：<strong>「看长相，不看血统」</strong>——一个类型算不算某个接口，看的是它<em>有没有那些方法</em>，而不是它<em>继承了谁</em>。
+    这个想法在 TS 和 Rust 里各出现好几次，下面 <a href="#concept">专门有一小段两分钟讲清它</a>，讲完再往下走。
+  </div>
+
+  <h2>先划定范围：只需要学一个很小的子集</h2>
+
+  <p>
+    TypeScript 和 Rust 都是大语言。TS 有 declaration merging、条件类型、mapped types 这些能把人绕晕的类型体操；
+    Rust 有所有权、宏、<code>Pin</code>、<code>unsafe</code>——真要系统学，各自都是几个月的事。
+  </p>
+
+  <p>
+    但我们的目标不是"会写"，是"能读懂一个 harness 的源码"。
+    （<strong>harness</strong>：给 LLM 装上手脚和规矩的那层程序——模型只会"想和说"，harness 才让它真的能读文件、跑命令。详见
+    <a href="../foundations/f1-what-is-agent-harness.html">前置1</a>。）
+    这个目标下，真正会天天撞见的语法就那么十几个：
+  </p>
+
+  <figure>
+    <svg viewBox="0 0 820 380" role="img" aria-label="语言全集、所需最小子集、以及四个只露一次脸的小符号">
+      <rect class="box" x="20" y="20" width="780" height="340" rx="10"/>
+      <text class="lbl" x="42" y="48">TypeScript / Rust 的全部语言特性</text>
+      <text class="cap" x="42" y="72">TS：条件类型 · mapped types · declaration merging · decorator · 类型体操……</text>
+      <text class="cap" x="42" y="92">Rust：unsafe · variance · 自己写宏 · 自己标生命周期 · 手写 Future · async trait 的各种花活……</text>
+      <text class="cap" x="42" y="118">↑ 这些，读这两个项目真的用不到。看到了跳过去，不影响理解主线。</text>
+
+      <rect class="box-hi" x="60" y="140" width="700" height="122" rx="8"/>
+      <text class="lbl-hi" x="82" y="168">真正需要的最小子集（本页的主体）</text>
+      <text class="lbl" x="82" y="198">TS：类型注解 · interface/type · 箭头函数 · .map/.filter · Promise/async/await ·</text>
+      <text class="lbl" x="82" y="220">　　　★ async function* 生成器 · ?. · ?? · 解构</text>
+      <text class="lbl" x="82" y="248">Rust：enum/变体 · Result · Option · ? · match · trait/impl · Arc/Mutex · 闭包 · Vec/&amp; · await/spawn</text>
+
+      <rect class="box-cx" x="60" y="278" width="700" height="66" rx="8"/>
+      <text class="lbl-cx" x="82" y="304">＋ 四个"只露一次脸"的小符号：::&lt;T&gt; · format!(…) · '_ · Box::pin</text>
+      <text class="cap" x="82" y="328">它们各自属于上面那圈大山，但在本页压轴的那份真实源码里各出现了一次。Rust 第 8 节当场讲清，不用提前学。</text>
+    </svg>
+    <figcaption>图 1 · 本页教橙框（主体）＋绿框（四个小符号）。最外圈那些，读代码时遇到就跳过，不影响看懂 harness 在干什么。</figcaption>
+  </figure>
+
+  <div class="key">
+    <span class="l">一句话定调</span>
+    这十几个语法点里，<strong>只有一个是真正的新东西</strong>：TS 的 <code>async function*</code>（异步生成器）——一个能跑到一半停住、把值吐出去、再从原地接着跑的函数。
+    其余的都只是<strong>老概念换了个写法</strong>：<code>Result</code> 是一个"要么装成功、要么装错误"的返回值，<code>Arc</code> 是带引用计数的共享指针，<code>trait</code> 就是抽象基类。
+    所以这页的重头戏只有一处：<a href="#gen">把生成器讲透</a>。因为 ClaudeCode 的<strong>整条主循环就是一个生成器</strong>，那玩意儿不懂，后面全都看不懂。<br><br>
+    （严格说还有半个：Rust 的 <code>Pin</code>，别处也很难找到对应物。但它只会以<strong>一个固定套路</strong>出现——<code>Box::pin(…)</code>，
+    认脸就行，<a href="#four">第 Rust-8 节</a>会讲清它到底在防什么。）
+  </div>
+
+  <h2>TypeScript 侧 <span class="tag tag-cc">ClaudeCode</span></h2>
+
+  <p>
+    先建立一个总的心理定位：<strong>TypeScript 就是 JavaScript 加了一层编译期类型检查。</strong>
+    最重要的是理解这层类型的<strong>性质</strong>——
+  </p>
+
+  <div class="key">
+    <span class="l">最关键的一条认知</span>
+    <strong>TS 的类型在运行时是不存在的。</strong>它们只在编译期被检查——干这件事的是 <code>tsc</code>（<em>TypeScript Compiler</em> 的缩写，TS 的官方编译器，地位相当于 C++ 那边的 g++ / clang++）——
+    检查完，类型就被<strong>全部擦掉</strong>，产物是纯 JavaScript。
+    这跟 C++ 完全相反：C++ 里 <code>std::vector&lt;int&gt;</code> 和 <code>std::vector&lt;float&gt;</code> 是两份真实存在、布局不同的代码；
+    TS 里 <code>Foo&lt;A&gt;</code> 和 <code>Foo&lt;B&gt;</code> 运行时是同一个东西。<br><br>
+    <strong>为什么这条很要命：</strong>LLM 返回回来的是一坨 JSON，TS 的类型系统<em>管不着</em>它对不对。
+    所以 ClaudeCode 里到处都是 <code>zod</code>（一个运行时校验库）——它在补类型系统留下的运行时空缺。
+    这也是为什么工具的参数要单独写一份 <strong>schema</strong>（一份机器可读的说明书，规定"这个 JSON 该长什么样"，模型照着它生成调用请求；见
+    <a href="../foundations/f2-how-llm-is-called.html">前置2</a>），而不像 C++ 那样直接反序列化到一个 struct 里就完事。
+  </div>
+
+  <h3>1. 类型写在后面：<code>名字: 类型</code></h3>
+
+  <p>
+    C++ 那种"类型 名字"的顺序，到了 TS 里反过来了，写成"名字: 类型"。读的时候把冒号念成"是一个"就顺了。函数的返回类型也挪到了参数表后面：
+  </p>
+
+  <div class="vs">
+    <div class="cc">
+      <h4>TypeScript</h4>
+<pre><code>let name: string = "bash"
+let n: number = 42
+let ok: boolean = true
+
+function add(a: number, b: number): number {
+  return a + b
+}
+
+// 数组：两种写法等价
+let xs: string[] = []
+let ys: Array&lt;string&gt; = []</code></pre>
+    </div>
+    <div>
+      <h4>C++ 对照</h4>
+<pre><code>std::string name = "bash";
+double n = 42;          // number 就是 double
+bool ok = true;
+
+int add(int a, int b) {
+  return a + b;
+}
+
+// 数组
+std::vector&lt;std::string&gt; xs;
+std::vector&lt;std::string&gt; ys;</code></pre>
+    </div>
+  </div>
+
+  <p>
+    几个小坑，知道就行：TS 只有一个数字类型 <code>number</code>（IEEE 双精度浮点，没有 int/long 之分）；
+    <code>string</code> 是不可变的；<code>unknown</code> 约等于"任意类型，但必须先检查再用"，而 <code>any</code> 是"关掉类型检查"
+    （代码里看到 <code>any</code>，基本等于作者在说"这块我认输了"）。
+  </p>
+
+  <div class="note" id="concept">
+    <strong>插播：一个反复要用的说法——「看长相，不看血统」（两分钟）</strong><br>
+    这页后面有好几处会用到同一个想法：TS 的 <code>interface</code>、<code>extends</code>，Rust 的 <code>trait</code>、<code>T: Foo</code>。
+    表面上是四个不同的语法，骨子里是同一件事。现在把这件事说清，后面就不用重复解释。<br><br>
+
+    <strong>问题是这样的：怎么判断"某个类型能不能被当成 X 用"？</strong><br>
+    一条路是<strong>看血统</strong>：必须显式声明"我继承自 X"，编译器才认。这是抽象基类的做法——
+    <code>class Bash : public ITool</code>，<em>不认爹就不算数</em>。<br>
+    另一条路是<strong>看长相</strong>：不管继承了谁，只要身上<em>有 X 要求的那些方法和字段</em>，就算是 X。<br><br>
+
+    <strong>第二条路其实一点都不新鲜，只是平时没人给它起名字。</strong><br>
+    Python 里把一个对象传进函数，从来没人问它继承自谁：函数体里要调 <code>.read()</code>，那么<em>只要这个对象身上有 <code>read</code> 这个方法</em>，就跑得通。
+    传一个真的文件对象行，传一个自己随手写的、碰巧也有 <code>read</code> 方法的类，一样行。
+    <strong>长得对，就算数。</strong><br>
+    （<em>下面这句是旁白，跳过完全不影响：</em>C++ 的模板函数走的也是这条路。一个"什么容器都能吃"的模板函数，<strong>从来没要求传进来的类型继承任何基类</strong>；
+    它只是在函数体里对这个参数做了些事——遍历它、比大小——传进来的东西能扛住这些事，就编得过。<strong>还是那句：长得对，就算数。</strong>）<br><br>
+
+    <strong>这种老写法的毛病：那份"到底得长成什么样"的要求，只写在作者脑子里。</strong>
+    传错了类型，编译器不会痛快地说一句"这个类型不能被遍历"，而是吐出一大坨看不懂的报错；
+    Python 那边更干脆——编译期什么都不说，跑到那一行才炸。<br><br>
+
+    <strong>TS 和 Rust 干的事，就是把这份要求明写出来，让编译器能检查、能报人话：</strong>
+    <ul>
+      <li>TS 写成 <code>&lt;Input extends AnyObject&gt;</code> —— "Input 必须至少长得像 AnyObject"；</li>
+      <li>Rust 写成 <code>&lt;T: ToolExecutor&gt;</code> —— "T 必须有 ToolExecutor 要求的那些方法"。</li>
+    </ul>
+    （<em>题外话，跳过完全不影响：C++20 后来也把这件事补上了，还起了个名字叫 <code>concept</code>——就是给一个通用函数的类型参数写一条明面上的约束："得长成这样"，而不是"得继承谁"。在那之前，这份要求只能写在注释和文档里，编译器管不着。</em>）<br><br>
+
+    <strong>一句话带走：后面每次说"看长相不看血统"，指的都是——判断标准是"有没有这些方法"，而不是"认了哪个爹"；而且编译器会真的替人检查长得对不对。</strong>
+  </div>
+
+  <h3>2. <code>interface</code> / <code>type</code> ≈ 结构体 + 抽象接口</h3>
+
+  <p>
+    TS 里描述"一个对象长什么样"有两个关键字：<code>interface</code> 和 <code>type</code>。
+    在我们要读的代码里，它俩<strong>基本可以当成同一个东西</strong>（差别是 interface 能被后续声明合并、type 能写联合类型，读代码时不必在意）。
+    心智模型：<strong>它就是一个 struct 声明——但它同时也是抽象基类。</strong>
+  </p>
+
+  <p>
+    为什么说"同时也是抽象基类"？因为 TS 是<strong>结构化类型</strong>（structural typing）：
+    C++ 里一个类要"是" <code>ITool</code>，必须显式写 <code>class Bash : public ITool</code>——<em>认爹</em>；
+    TS 里只要这个对象<em>碰巧</em>有 interface 要求的那些字段和方法，它<strong>就是</strong>那个类型，不用声明任何继承关系——<em>看脸</em>。
+    这正是上面那条 <a href="#concept">看长相不看血统</a>：长得对就算数，编译器负责检查长得对不对。
+  </p>
+
+  <p>
+    来看真的。ClaudeCode 里每个工具（Bash、Read、Edit……）都得满足同一个 <code>Tool</code> 类型。
+    这就是那份"工具的接口契约"。注意它是用 <code>type</code> 写的，但完全可以当抽象基类来读。
+  </p>
+
+  <div class="note">
+    <strong>下面那段是真实源码，一行没删，所以第一眼会有点密。先把骨架摆出来——带着下面这三句话去看，就不会被晃到。</strong><br><br>
+
+    ① <strong>开头那三行尖括号，第一遍直接跳过。</strong>那是三个"<em>留着以后填的类型空位</em>"，紧接着有一整个小节专门拆它们。<br>
+    ② <strong>字段名后面的问号 ＝ 这个字段可以不给</strong>（可选字段）。一眼扫过去一片问号，是正常的，不是漏看了什么。<br>
+    ③ <strong>中间那个 <code>call(…)</code> 才是主角</strong>：真正干活的方法。其余那些 <code>is…()</code> 都是些小问句——能不能用、是不是只读、并发安不安全。<br><br>
+
+    <strong>剥掉全部装饰，它的骨架就这么点东西：</strong>
+<pre><code>type Tool = {
+  inputSchema: …           // 我吃什么参数（一份 schema）
+  call(…): …               // 我怎么干活   ← 主角，其余都是配角
+  description(…): …        // 这次调用怎么描述给人看
+  isEnabled(): boolean     // 我现在能不能用
+  isReadOnly(…): boolean   // 我会不会动磁盘
+  // …还有几个同一路数的小问句
+}</code></pre>
+    骨架看完了，再看真身。<strong>看不全没关系</strong>——扫一遍留个印象就行，代码下面会逐条拆开讲。
+  </div>
+
+<pre><code>export type Tool&lt;
+  Input extends AnyObject = AnyObject,
+  Output = unknown,
+  P extends ToolProgressData = ToolProgressData,
+&gt; = {
+  aliases?: string[]                 // ← 名字后的问号 = 这个字段可以不给（可选）
+  searchHint?: string
+  call(                              // ← 真正干活的方法
+    args: z.infer&lt;Input&gt;,
+    context: ToolUseContext,
+    canUseTool: CanUseToolFn,
+    parentMessage: AssistantMessage,
+    onProgress?: ToolCallProgress&lt;P&gt;,
+  ): Promise&lt;ToolResult&lt;Output&gt;&gt;    // ← 返回「将来会有结果」的东西，下面讲
+  description(input: z.infer&lt;Input&gt;, options: { /* … */ }): Promise&lt;string&gt;
+  readonly inputSchema: Input        // ← readonly ≈ const 成员
+  isConcurrencySafe(input: z.infer&lt;Input&gt;): boolean
+  isEnabled(): boolean
+  isReadOnly(input: z.infer&lt;Input&gt;): boolean
+  isDestructive?(input: z.infer&lt;Input&gt;): boolean
+  interruptBehavior?(): 'cancel' | 'block'   // ← 联合类型：只能是这俩字符串之一
+}</code></pre>
+  <span class="src">claudecode-src/src/Tool.ts:362</span>
+
+  <h4>先看开头那三行尖括号：三个泛型参数，各管一段</h4>
+
+  <p>
+    开头这一坨——<code>&lt;Input extends AnyObject = AnyObject, Output = unknown, P extends ToolProgressData = ToolProgressData&gt;</code>——
+    是这个类型的<strong>类型参数表</strong>：意思是"<em>这个 <code>Tool</code> 里留了三个空位，等用的时候再往里填具体类型</em>"。
+    每个空位身上最多挂两样东西：一条<strong>"必须长成什么样"的要求</strong>，和一个<strong>默认值</strong>。就这么两样，认清了三行就全通了。
+  </p>
+
+  <p>
+    （<em>下面这段 C++ 是个对照，跳过完全不影响：</em>C++ 里开头那行 <code>template&lt;class T, …&gt;</code> 干的是同一件事——也是先把空位列出来，等用的时候再填。）
+  </p>
+
+<pre><code>// 大意：
+template&lt;
+  class Input  = AnyObject,         // 有约束（必须是个对象形状）；有默认值
+  class Output = void,              // 无约束；有默认值
+  class P      = ToolProgressData   // 有约束（必须长成进度数据的样子）；有默认值
+&gt;
+struct Tool { /* … */ };
+// 注：那两条「必须长成什么样」的约束，C++ 的老写法只能写在注释里，
+//     编译器管不着；TS 的 extends 让编译器能真的替人检查它。</code></pre>
+
+  <p>
+    <strong>先说清两个通用的语法零件</strong>（这两个零件在三个参数上反复出现，认清它俩，三行就全通了）：
+  </p>
+
+  <ul>
+    <li>
+      <code>X extends Y</code> —— 这里的 <code>extends</code> <strong>不是继承</strong>，是<strong>约束</strong>：
+      "X 这个类型必须至少长得像 Y"。它就是 <a href="#concept">看长相不看血统</a> 那条要求在 TS 里的写法。
+      <em>没写 extends，就是没约束</em>（爱传啥传啥）。
+    </li>
+    <li>
+      <code>= Z</code> —— <strong>默认值</strong>，只不过默认的是一个<em>类型</em>：调用方不指定，就用 Z。
+      （<code>template&lt;class T = int&gt;</code> 是一回事。）所以代码里到处直接写 <code>Tool</code>（一个尖括号都不带）也能编过，就是因为三个参数全有默认值。
+    </li>
+  </ul>
+
+  <p><strong>然后三个参数逐个过。关键是看它们各自在下面的函数体里被用在了哪儿</strong>——这才是它们存在的理由：</p>
+
+  <div class="tw">
+  <table>
+    <thead>
+      <tr><th>泛型参数</th><th>它代表什么</th><th>在上面的代码里用在哪</th><th>为什么这么约束</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>Input extends AnyObject = AnyObject</code></td>
+        <td>这个工具<strong>接受的参数</strong>的那份 zod schema（比如 Bash 工具要 <code>{command: string}</code>）</td>
+        <td><code>inputSchema: Input</code>、以及所有 <code>z.infer&lt;Input&gt;</code></td>
+        <td><strong>有约束</strong>：模型传参数是靠一个 JSON <em>对象</em>，所以 Input 至少得是个对象形状——不能是个裸数字</td>
+      </tr>
+      <tr>
+        <td><code>Output = unknown</code></td>
+        <td>这个工具<strong>产出的结果</strong>的类型（Bash 吐 stdout，Read 吐文件内容，Grep 吐匹配行……）</td>
+        <td>只用在返回类型里：<code>Promise&lt;ToolResult&lt;Output&gt;&gt;</code></td>
+        <td><strong>没有约束</strong>——因为每个工具的输出五花八门，压根提不出一条共同要求。默认值 <code>unknown</code> ≈ "啥都行，但用之前必须先检查"（比 <code>any</code> 安全，<code>any</code> 是直接关掉检查）</td>
+      </tr>
+      <tr>
+        <td><code>P extends ToolProgressData = ToolProgressData</code></td>
+        <td>这个工具<strong>干到一半时往外汇报的进度</strong>长什么样（比如 Bash 边跑边吐 stdout 的那些片段）</td>
+        <td>只用在那个可选回调上：<code>onProgress?: ToolCallProgress&lt;P&gt;</code></td>
+        <td><strong>有约束</strong>：进度事件得长成 UI 认识的样子，才渲染得出来。<code>P</code> 这个名字短得没道理，纯粹是作者懒——它就是 Progress</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>
+    <strong>一句话记住这三个参数：</strong>一个工具＝<em>吃什么</em>（<code>Input</code>）＋<em>吐什么</em>（<code>Output</code>）＋<em>干活途中怎么汇报</em>（<code>P</code>）。
+    换任何一门语言来设计同一套东西，多半都会落到同样这三个空位上，然后给后两个配上默认值。
+  </p>
+
+  <p>再拆几个可能眼生的<strong>符号</strong>：</p>
+
+  <ul>
+    <li><code>aliases?: string[]</code> —— 名字后面那个<strong>问号表示"可选字段"</strong>，可以整个不写。C++ 里得写成 <code>std::optional&lt;std::vector&lt;std::string&gt;&gt;</code>。（注意 <code>isDestructive?(…)</code> 那个问号也一样：整个<em>方法</em>可以不实现。）</li>
+    <li><code>'cancel' | 'block'</code> —— <strong>字面量联合类型</strong>：这个值只能是这两个字符串之一，写错了编译不过。C++ 里这种事一般交给 <code>enum class</code>。这种"用字符串当枚举"的写法在 TS 里极其常见，见到别慌。</li>
+    <li><code>z.infer&lt;Input&gt;</code> —— zod 的类型推导。人话：<em>"这个工具的参数类型，从它自己声明的那份 schema 里自动算出来"</em>。只要知道它最后是个普通对象类型就行。这也解释了 <code>Input</code> 为什么要被约束成对象：<code>z.infer</code> 得能从它身上算出一个对象类型来。</li>
+  </ul>
+
+  <p>
+    这张接口卡后面 <a href="../concepts/03-tool-registry.html">03 · 工具注册表</a> 会整章拆
+    （<strong>工具注册表</strong>：harness 里存着"我有哪些工具、每个怎么执行"的那张表）。
+    这里只要认出它的<strong>形状</strong>：一份契约，谁想当工具，谁就得长成这样。
+  </p>
+
+  <h3>3. 箭头函数 <code>(x) =&gt; x + 1</code> ≈ lambda</h3>
+
+  <p>这个几乎不用解释，看一眼就会：</p>
+
+  <div class="vs">
+    <div class="cc">
+      <h4>TypeScript</h4>
+<pre><code>const f = (x: number) =&gt; x + 1     // 单表达式，隐式 return
+const g = (x: number) =&gt; {         // 带花括号就要显式 return
+  console.log(x)
+  return x + 1
+}
+tools.filter(t =&gt; t.enabled)       // 只有一个参数时括号可省</code></pre>
+    </div>
+    <div>
+      <h4>C++ 对照</h4>
+<pre><code>auto f = [](int x) { return x + 1; };
+auto g = [](int x) {
+  std::cout &lt;&lt; x;
+  return x + 1;
+};
+// 下面那行 filter 是什么，紧接着讲</code></pre>
+    </div>
+  </div>
+
+  <p>
+    唯一值得点一句的差别：<strong>JS 的箭头函数没有捕获列表</strong>，它默认按引用捕获外层作用域里的一切（闭包）。
+    C++ 的 lambda 要在方括号里写清是按值 <code>[=]</code> 还是按引用 <code>[&amp;]</code>；TS 里没有这个选择——代价是得自己小心，别捕获到不该捕获的可变变量。
+  </p>
+
+  <h3>4. 数组的三板斧：<code>.map</code> / <code>.filter</code> / <code>.find</code></h3>
+
+  <p>
+    箭头函数在 TS 代码里最主要的用武之地，就是数组的这几个方法。它们是 <strong>JS 语言内置的</strong>（不是什么第三方库），
+    所以在 ClaudeCode 里每隔几行就会见到一次。一句话就能说清每一个：
+  </p>
+
+  <ul>
+    <li><code>xs.map(f)</code> —— 把每个元素喂给 <code>f</code>，收集返回值，得到一个<strong>新数组</strong>。（≈ <code>std::transform</code>，但不用先备好目标容器。）<em>注意：跟 <code>std::map</code> 那个字典毫无关系</em>，这里的 map 是"映射/逐个变换"的意思。</li>
+    <li><code>xs.filter(pred)</code> —— 留下 <code>pred</code> 返回 <code>true</code> 的元素，得到一个<strong>新数组</strong>。（≈ <code>std::copy_if</code>。）</li>
+    <li><code>xs.find(pred)</code> / <code>xs.some(pred)</code> / <code>xs.forEach(f)</code> —— 找第一个满足条件的 / 有没有任意一个满足 / 挨个过一遍。（≈ <code>std::find_if</code> / <code>std::any_of</code> / <code>std::for_each</code>。）</li>
+  </ul>
+
+  <p>
+    关键点：这些方法<strong>都不改原数组</strong>，而是返回一个新的。所以可以一路点下去（链式调用）——这就是下面这段的读法。
+  </p>
+
+  <p>真实用法，就三行，从工具列表里挑出"输出不设大小上限"的那些工具名：</p>
+
+<pre><code>toolUseContext.options.tools                            // 本次会话可用的工具列表（一个数组）
+  .filter(t =&gt; !Number.isFinite(t.maxResultSizeChars))  // 只留下「上限不是一个有限数」的那些
+  .map(t =&gt; t.name)                                     // 再把每个工具换成它的名字 → 得到一个字符串数组</code></pre>
+  <span class="src">claudecode-src/src/query.ts:391</span>
+
+  <p>
+    唯一需要额外解释的是 <code>Number.isFinite(x)</code>：它问的是"<em>x 是不是一个有限的数</em>"。
+    <code>Infinity</code>（无穷大）、<code>NaN</code>、以及<strong>压根没赋值的 <code>undefined</code></strong>，统统返回 <code>false</code>。
+    所以 <code>!Number.isFinite(t.maxResultSizeChars)</code> 的意思是：<em>这个工具要么没设输出上限（字段是 undefined），要么把上限设成了无穷大</em>。
+    整段读下来就是：<strong>挑出所有"输出不限量"的工具，取它们的名字。</strong>
+    换成 C++，这就是一个 for 循环加 <code>push_back</code> 的事——一模一样。
+  </p>
+
+  <h3>5. <code>Promise&lt;T&gt;</code>：一张"将来会有值"的凭据；<code>async</code> / <code>await</code></h3>
+
+  <p>
+    <code>Promise&lt;T&gt;</code> 是"一张<strong>将来</strong>会兑现成 <code>T</code> 的凭据"：
+    现在还没有值，手里先拿到一个占位符，事儿办完了里面才有东西（或者装着一个错误）。
+    <strong>凭据本身是立刻拿到手的</strong>——可以先揣着去干别的，等真需要那个值的时候再来兑现。
+    （<em>顺手一提，不认识也完全不影响往下读：</em>C++ 标准库里那个 <code>std::future&lt;T&gt;</code> 就是这个东西。上面这两句话就是它的全部。）
+  </p>
+
+  <p><code>async</code> 和 <code>await</code> 是架在它上面的语法糖：</p>
+
+  <ul>
+    <li><strong>函数标了 <code>async</code>，它的返回值就自动被包进 <code>Promise</code></strong>。写 <code>async function f(): Promise&lt;string&gt;</code>，函数体里 <code>return "hi"</code>，调用方拿到的是 <code>Promise&lt;string&gt;</code>。</li>
+    <li><strong><code>await p</code> 是"把 Promise 拆开、取出里面的值"</strong>，在此之前当前函数<em>暂停</em>。</li>
+  </ul>
+
+  <div class="note">
+    <strong>一个必须澄清的误解：<code>await</code> 不是阻塞。</strong><br>
+    一般说"等一个结果"，指的是<strong>把当前线程卡在这儿死等</strong>，什么都不干，直到结果到达。
+    JS 里的 <code>await</code> 完全不是这样：它<strong>把当前函数挂起、把线程还给事件循环</strong>去干别的活，等结果到了再从断点继续。
+    Node.js 的主线程<strong>只有一个</strong>——要是 <code>await</code> 真阻塞线程，整个进程就僵住了。<br>
+    这个区别在读 harness 代码时很要命：会看到"同时跑好几个工具"的代码，但它们<strong>不是多线程</strong>，是<strong>协作式并发</strong>。<br><br>
+
+    <strong>「协作式并发」就地解释一句，因为后面还会用到它：</strong>
+    <em>一个线程上轮流跑好几件事。每件事跑到要等的地方（<code>await</code>），就<strong>主动</strong>把线程让出去，别的事接着跑；等自己的结果到了，再排队回来从断点续上。</em><br>
+    "协作"两个字就落在那个<strong>主动</strong>上：什么时候让出线程，是代码自己说了算（只在 <code>await</code> 那儿让），不是操作系统半路把线程抢走。
+    所以这是<strong>交替着跑</strong>，不是<strong>同时在跑</strong>——自始至终只有一个线程在动。<br><br>
+
+    正因为只有一个线程，两段代码<em>永远不可能真的同时改同一个变量</em>。所以 ClaudeCode 里<strong>一把锁都没有</strong>——
+    压根不存在<strong>数据竞争</strong>（＝两个线程同时读写同一份数据，谁先谁后全看运气，结果时对时错的那类 bug）。
+    （Codex 那边就完全是另一回事了，见下面的 <code>Arc&lt;Mutex&lt;T&gt;&gt;</code>。）
+  </div>
+
+<pre><code>// 一次工具调用，本质上就是这一行：
+const result: ToolResult&lt;Output&gt; = await tool.call(args, context, /* … */)
+//             ↑ await 把 Promise&lt;ToolResult&gt; 拆开，直接拿到 ToolResult</code></pre>
+
+  <h3 id="gen">6. ★ 生成器 <code>async function*</code> + <code>yield</code>（本页唯一的新东西，务必读懂）</h3>
+
+  <p>到这儿了。整页最重要的一节。</p>
+
+  <p>
+    先说<strong>它解决什么问题</strong>。设想要写一个 agent 的主循环
+    （<strong>agent</strong>：能自己决定下一步、循环干活直到任务完成的程序，见 <a href="../foundations/f1-what-is-agent-harness.html">前置1</a>）。
+    这个循环干的事是：
+  </p>
+
+  <ol>
+    <li><strong>拼上下文</strong> → <strong>调模型</strong>；</li>
+    <li>模型一个字一个字往外吐；</li>
+    <li>模型说"我要用 Bash 工具"——这叫一次 <strong>tool_use</strong> 请求。注意，模型自己<em>执行不了</em>任何东西，它只能<em>请求</em>别人替它执行（见 <a href="../foundations/f2-how-llm-is-called.html">前置2</a>）；</li>
+    <li>harness 去真的执行，把结果（<strong>tool_result</strong>）塞回对话里；</li>
+    <li>再调模型 → …… 直到模型说"我说完了"。</li>
+  </ol>
+
+  <div class="note">
+    <strong>顺手把"上下文"这个词说死，后面（包括图 2）到处都在用它。</strong><br>
+    <strong>上下文（context）＝ 这一次调模型时，一股脑发过去的那一整摞东西。</strong>
+    具体就是：一段 system prompt（"你是个编程助手，规矩如下……"）＋ <strong>到目前为止的全部对话历史</strong>（用户说的每句话、模型说的每句话、每次工具调用和它的结果）＋ 一份可用工具清单。<br><br>
+
+    <strong>为什么每轮都要把历史整个重发一遍？</strong>因为——这条是 <a href="../foundations/f2-how-llm-is-called.html">前置2</a> 里最反直觉的一条——
+    <strong>模型没有记忆</strong>。服务端什么都不存。聊天软件看起来"记得"上一句说过什么？
+    不，是客户端每次都把之前的全部对话重新打包发过去了。模型每一轮都是<em>失忆着醒来，读完整本聊天记录，说一句话，然后再次失忆</em>。<br><br>
+
+    所以"<strong>拼上下文</strong>"这个动作，说白了就是：<em>把 system prompt、历史消息、工具清单，组装成一个待发送的数组</em>。
+    最省事的类比：这就跟发 HTTP 请求之前，把一个 struct 序列化成 JSON body 是一回事
+    （<strong>序列化</strong>＝把内存里的对象变成一串能在网线上传输的字节/文本）。
+    没有半点玄学。<span class="src">详见 前置2 · messages 数组 / 模型没有记忆</span>
+  </div>
+
+  <p>
+    好，回到生成器要解决的问题。上面那个循环，麻烦在于：它<strong>跑的过程中不断有东西要往外送</strong>——
+    模型每吐一个字要立刻显示在终端上，每次工具开始/结束要更新 UI，还得随时能被用户按 Esc 打断。
+    不能等整个循环跑完再返回一个结果（那用户得对着黑屏干等半分钟）。
+  </p>
+
+  <p>
+    常规办法是<strong>回调</strong>：给循环函数多传一个参数，这个参数<em>本身是一个函数</em>（叫它 <code>onMessage</code>），
+    循环里每产生一条消息，就调它一次，把消息推出去。
+    能用，但很难受——控制流被劈成两半，调用方的逻辑散落在回调里；想"中途停下别跑了"，还得再发明一套返回值约定。
+  </p>
+
+  <p><strong>生成器就是把这件事翻过来做的。</strong>一句话定义：</p>
+
+  <div class="key">
+    <span class="l">生成器 = 能暂停的函数</span>
+    普通函数一旦被调用，就一路跑到 <code>return</code> 为止，中间不交出控制权。<br>
+    <strong>生成器函数</strong>（<code>function*</code>，注意那个星号）每执行到一句 <code>yield x</code>，就<strong>把 x 交给调用者，然后原地冻住</strong>——
+    局部变量、执行到第几行、循环跑到第几轮，<strong>状态全部保留</strong>。
+    等调用者说"继续"，它<strong>从冻住的那一行接着往下跑</strong>，而不是重新进入函数。<br><br>
+    <code>async function*</code> 就是"异步版的生成器"：它在 yield 之外还能 <code>await</code>（比如等一个 HTTP 响应）。
+    消费它要用 <code>for await (const x of gen())</code>。
+  </div>
+
+  <p>
+    最贴切的参照物是 <strong>Python 的 <code>yield</code></strong>——机制完全一样：函数跑到 <code>yield</code> 那行把值交出去、原地停住，下次被要值时从那行继续。
+    <code>async function*</code> 就是"这个函数在停住之外，还能等异步操作"。
+    （C++ 里长期没有原生的对应物，要到 C++23 的 <code>std::generator</code> 才补上；<em>这个名字认不认识都无所谓，不影响下面任何一行。</em>）
+    上面那段黑体字就是它的完整定义，够用了。
+  </p>
+
+  <p>先看个玩具例子，把机制看清楚：</p>
+
+  <div class="vs">
+    <div class="cc">
+      <h4>TypeScript 生成器</h4>
+<pre><code>async function* count() {
+  console.log("A")
+  yield 1          // ← 吐出 1，冻在这一行
+  console.log("B")
+  yield 2          // ← 吐出 2，又冻住
+  console.log("C")
+  return "done"    // ← 整个循环的「最终返回值」
+}
+
+for await (const n of count()) {
+  console.log("got", n)
+}
+
+// 打印顺序：A / got 1 / B / got 2 / C
+// 注意 A、B、C 是「按需」执行的，
+// 不是一口气跑完再把两个数吐出来。</code></pre>
+    </div>
+    <div>
+      <h4>回调写法（C++ 示意）</h4>
+<pre><code>std::string count(
+    std::function&lt;void(int)&gt; sink) {
+  std::cout &lt;&lt; "A";
+  sink(1);            // 把值「推」给调用者
+  std::cout &lt;&lt; "B";
+  sink(2);
+  std::cout &lt;&lt; "C";
+  return "done";
+}
+
+count([](int n) {
+  std::cout &lt;&lt; "got " &lt;&lt; n;
+});
+
+// 效果一样，但控制权是「推」出去的：
+// count 始终霸占着栈，调用者的逻辑被
+// 塞进了 lambda 里。生成器则是「拉」：
+// 节奏始终握在调用者手上。</code></pre>
+    </div>
+  </div>
+
+  <p>
+    <strong>推 vs 拉，这个区别是本质的。</strong>回调是生产者推、消费者被动接；生成器是消费者主动拉、节奏在消费者手上——
+    想停就 <code>break</code>（生成器直接被丢弃，连带它内部正在 <code>await</code> 的东西一起取消），想慢慢消费就慢慢消费。
+    对一个"随时可能被用户 Esc 打断"的 agent 循环来说，这正是想要的性质。
+  </p>
+
+  <figure>
+    <svg viewBox="0 0 820 350" role="img" aria-label="生成器与调用者之间来回交接控制权">
+      <defs>
+        <marker id="a1" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto">
+          <path class="ahead" d="M0,0 L9,4.5 L0,9 z"/>
+        </marker>
+      </defs>
+
+      <rect class="box" x="30" y="18" width="250" height="40" rx="6"/>
+      <text class="lbl" x="50" y="43">调用者　for await (… of query())</text>
+      <text class="cap" x="50" y="76">QueryEngine.ts:675</text>
+
+      <rect class="box-cc" x="520" y="18" width="270" height="40" rx="6"/>
+      <text class="lbl-cc" x="540" y="43">生成器　async function* query()</text>
+      <text class="cap" x="540" y="76">query.ts:219</text>
+
+      <line class="arrow dashed" x1="155" y1="90" x2="155" y2="330"/>
+      <line class="arrow dashed" x1="655" y1="90" x2="655" y2="330"/>
+
+      <line class="arrow" x1="155" y1="118" x2="645" y2="118" marker-end="url(#a1)"/>
+      <text class="cap" x="175" y="111">① 循环开始 → 生成器从头跑：把历史消息拼成一次请求，调模型（内部 await HTTP）</text>
+
+      <line class="arrow" x1="655" y1="162" x2="165" y2="162" marker-end="url(#a1)"/>
+      <text class="cap" x="175" y="155">② yield 一条 assistant 消息 —— 函数就此冻住，状态全保留</text>
+
+      <line class="arrow" x1="155" y1="206" x2="645" y2="206" marker-end="url(#a1)"/>
+      <text class="cap" x="175" y="199">③ 调用者渲染完，拉下一个 → 生成器从冻住那行继续：执行工具</text>
+
+      <line class="arrow" x1="655" y1="250" x2="165" y2="250" marker-end="url(#a1)"/>
+      <text class="cap" x="175" y="243">④ yield 工具结果消息 …… 如此往复，每一轮都是一次交接</text>
+
+      <line class="arrow" x1="655" y1="300" x2="165" y2="300" marker-end="url(#a1)"/>
+      <text class="lbl-hi" x="175" y="286">⑤ 模型说完了 → return terminal</text>
+      <text class="cap" x="175" y="320">for await 循环自然结束。这就是「终止」。</text>
+    </svg>
+    <figcaption>图 2 · 生成器不是"跑完再返回"，而是跟调用者<strong>来回交接控制权</strong>。每个 yield 都是一次交接，函数状态原地冻结。（①里的"把历史消息拼成一次请求"就是上面说的<strong>拼上下文</strong>。）</figcaption>
+  </figure>
+
+  <p>现在看真家伙。<strong>ClaudeCode 的整条主循环，就是一个 <code>async function*</code></strong>：</p>
+
+<pre><code>export async function* query(
+  params: QueryParams,
+): AsyncGenerator&lt;
+  | StreamEvent            // ← 这一大坨是「yield 出去的东西可能是哪些类型」
+  | RequestStartEvent      //   竖线是联合类型：是这几种之一
+  | Message
+  | TombstoneMessage
+  | ToolUseSummaryMessage,
+  Terminal                 // ← 这是「最终 return 的类型」
+&gt; {
+  const consumedCommandUuids: string[] = []
+  const terminal = yield* queryLoop(params, consumedCommandUuids)
+  //                ↑↑↑↑↑ 见下文
+  for (const uuid of consumedCommandUuids) {
+    notifyCommandLifecycle(uuid, 'completed')
+  }
+  return terminal
+}</code></pre>
+  <span class="src">claudecode-src/src/query.ts:219</span>
+
+  <p>三处要点：</p>
+
+  <ul>
+    <li>
+      <strong><code>AsyncGenerator&lt;Y, R&gt;</code> 有两个类型参数</strong>：<code>Y</code> 是"每次 yield 吐出来的东西"，<code>R</code> 是"最后 return 的东西"。
+      这里 <code>Y</code> 是一堆消息/事件类型的联合，<code>R</code> 是 <code>Terminal</code>——循环为什么结束（说完了？被打断了？超预算了？）。
+      "一个函数既有流式输出、又有一个最终返回值"，这在多数语言里没有原生表达，这正是生成器好用的地方。
+    </li>
+    <li>
+      <strong><code>yield*</code>（带星号）是委托</strong>：把另一个生成器<em>整个接过来</em>——它 yield 什么，我就跟着 yield 什么，一路透传给我的调用者；
+      它 <code>return</code> 的值，则变成 <code>yield*</code> 这个表达式的值（所以 <code>terminal</code> 拿到的是 <code>queryLoop</code> 的最终返回值）。
+      心智模型：<em>把子函数的输出流直接焊到我的输出流上</em>。
+    </li>
+    <li>
+      <code>const consumedCommandUuids: string[] = []</code> 这行顺带展示了生成器的威力：这个<strong>局部变量横跨整场多轮循环存活</strong>，
+      在 <code>yield*</code> 挂起期间也不会丢。换成回调来写，这些状态就得提到外面变成成员变量。
+    </li>
+  </ul>
+
+  <p>消费端长这样——注意 <code>for await</code>，这就是图 2 里"调用者"那一侧：</p>
+
+<pre><code>for await (const message of query({
+  messages,
+  systemPrompt,
+  userContext,
+  canUseTool: wrappedCanUseTool,
+  toolUseContext: processUserInputContext,
+  fallbackModel,
+  querySource: 'sdk',
+  maxTurns,
+  taskBudget,
+})) {
+  if (
+    message.type === 'assistant' ||
+    message.type === 'user' ||
+    (message.type === 'system' &amp;&amp; message.subtype === 'compact_boundary')
+  ) {
+    // …把消息记进历史、渲染到界面…
+  }
+}</code></pre>
+  <span class="src">claudecode-src/src/QueryEngine.ts:675</span>
+
+  <p>
+    这段的<strong>语法</strong>看点是那个 <code>if</code>：生成器每吐一条消息，消费端就问一句"<em>这是哪一种？</em>"，
+    然后只把感兴趣的那几种记下来。<code>===</code> 是 JS 的严格相等（<em>不做隐式类型转换</em>的那个 <code>==</code>，写代码时永远用 <code>===</code>）。
+  </p>
+
+  <div class="note">
+    <strong>这个 <code>if</code> 背后其实是 TS 的一个招牌本事：类型收窄（narrowing）。</strong><br>
+    <code>message</code> 的类型是个<strong>联合类型</strong>（assistant 消息 | user 消息 | system 消息 | …），
+    每一种消息都带一个 <code>type</code> 字段当标签。<strong>一旦 <code>if</code> 判过 <code>message.type === 'system'</code>，
+    在这个 if 的花括号里，TS 就自动认定 message 是 system 消息</strong>，于是才能安全地去点 <code>.subtype</code>——
+    别的消息种类根本没有这个字段，在 if 外面点它是编译错误。<br><br>
+    这种"带一个标签字段的联合"，行话叫<strong>判别式联合</strong>（discriminated union）；<code>type</code> 就是那个判别标签。<br>
+    换成手写，就是一个再朴素不过的 struct：<strong>一个字段记着"我现在是哪一种"，另外的字段装着各种情况下的具体内容</strong>——
+    用之前先看那个标签字段，再决定去取哪个成员。<br>
+    <strong>区别在于</strong>：手写版本判完标签之后，<em>还得自己再写一行，把对应的那个成员取出来</em>；
+    TS 里这一步<strong>编译器直接做掉了</strong>——判断完，<code>message</code> 这个变量在花括号里<em>就已经是</em>那个更具体的类型了。省一步，很舒服。<br><br>
+    （<em>下面这句是旁白，认不认识都不影响往下读：</em>C++17 的标准库里有个现成的 <code>std::variant&lt;A, B&gt;</code>，就是"这个盒子里装着 A 或者 B 之一"，
+    判完之后用 <code>std::get</code> 把里面的值取出来。上面那两句话就是它的全部。）
+  </div>
+
+  <div class="note">
+    <strong>那 <code>compact_boundary</code> 又是什么鬼？（这词跟语法无关，但不解释一句，它会一直在脑子里挂着）</strong><br><br>
+
+    先接上 <a href="../foundations/f2-how-llm-is-called.html">前置2</a> 里的两个词：<br>
+    <strong>token</strong>：模型眼里的最小文字单位，大约相当于半个英文单词或一个汉字。模型读的、吐的，都按 token 计。<br>
+    <strong>context window（上下文窗口）</strong>：模型一次能读进去的 token <strong>数量上限</strong>，是个<em>定长的桶</em>（比如 20 万 token）。
+    <em>硬上限，超一个字节都不行。</em><br><br>
+
+    现在问题来了。上面刚说过，<strong>每一轮都要把全部历史重新发一遍</strong>。
+    那么一场长任务跑下来——读了十个文件、跑了二十条命令，每条命令的输出都原样躺在历史里——
+    <strong>这个桶迟早会满。</strong>满了之后，模型就不是"变笨"，而是直接<em>报错拒绝</em>。<br><br>
+
+    harness 的对策叫 <strong>compaction（压缩 / 压紧）</strong>：<br>
+    当历史快撑爆桶的时候，harness 把<em>前面一大段旧对话</em>拿出来，<strong>让模型自己给这段对话写一份摘要</strong>
+    （"用户想重构 auth 模块，我已经改完了 A、B 两个文件，还差 C……"），
+    然后<strong>用这份几百字的摘要，顶掉那几万 token 的原文</strong>。桶一下就空出来了，任务能接着往下跑。<br>
+    ——这就是在 Claude Code 里偶尔看到的那句 "Conversation compacted"（源码里那句常量原文就是它
+    <span class="src">claudecode-src/src/utils/messages.ts:4530</span>）。<br><br>
+
+    <strong>而 <code>compact_boundary</code>，就是"压缩发生在这里"的那块界碑。</strong>
+    它是一条 <code>type: 'system'</code> 的消息，被<em>插在历史里</em>，标记出"分界点在此：这条之前的东西已经被摘要顶掉了"。
+    它的 schema 里写得很清楚：<br>
+<pre><code>export const SDKCompactBoundaryMessageSchema = lazySchema(() =&gt;
+  z.object({
+    type: z.literal('system'),
+    subtype: z.literal('compact_boundary'),
+    compact_metadata: z.object({
+      trigger: z.enum(['manual', 'auto']),   // 手动敲 /compact 触发的，还是桶快满了自动触发的
+      pre_tokens: z.number(),                // 压缩之前，这段历史占了多少 token
+      // …
+    }),
+  }),
+)</code></pre>
+    <span class="src">claudecode-src/src/entrypoints/sdk/coreSchemas.ts:1506</span><br>
+
+    <strong>所以那个 <code>if</code> 为什么要特意把它捞出来？</strong>因为这条界碑<em>必须</em>被记进历史、也必须渲染出来给人看——
+    否则用户会莫名其妙地发现"模型好像忘了我十分钟前说的话"，却不知道中间发生过一次压缩。<br><br>
+
+    <strong>放心，这一节不用真的懂压缩怎么做。</strong>那是一整章的内容：
+    <a href="../concepts/05-context-state.html">05 · 上下文与状态</a>，
+    以及扒它压缩提示词的 <a href="../deep-dives/q4-compaction-prompt.html">深挖 q4 · 压缩提示词</a>。
+    在这儿，只要知道<strong>"compact_boundary ＝ 历史被压缩过的那个分界点"</strong>，然后回到上面那段代码——
+    它的教学价值本来就只是那个 <code>===</code> 判断和类型收窄而已。
+  </div>
+
+  <div class="key">
+    <span class="l">记住这四行就够了</span>
+    看到 <code>async function*</code>：这个函数<strong>会边跑边往外吐东西</strong>，而且<strong>能在吐的中间暂停</strong>。<br>
+    看到 <code>yield x</code>：往外吐一个 x，然后<strong>冻住，等调用者</strong>。<br>
+    看到 <code>yield* g()</code>：把 g 的输出<strong>整个转发</strong>出去，并接住 g 的最终返回值。<br>
+    看到 <code>for await (const x of g())</code>：<strong>一件一件地拉</strong> g 吐出来的东西。<br>
+    ClaudeCode 的 agent 主循环，就是这四行的组合。 <a href="../concepts/02-agent-loop.html">→ 02 · Agent 主循环</a>
+  </div>
+
+  <h3>7. 可选链 <code>?.</code> 和空合并 <code>??</code></h3>
+
+  <p>这两个是纯粹的省事符号，一秒钟就能学会：</p>
+
+  <ul>
+    <li><code>a?.b</code> —— "如果 <code>a</code> 是 <code>null</code>/<code>undefined</code>，整个表达式直接是 <code>undefined</code>，别去访问 <code>.b</code>（不会崩）；否则取 <code>a.b</code>"。约等于把 <code>p ? p-&gt;b : ...</code> 那个判空写法缩成一个符号。</li>
+    <li><code>a ?? b</code> —— "<code>a</code> 是 <code>null</code>/<code>undefined</code> 就用 <code>b</code>，否则用 <code>a</code>"。就是"<em>没值就退回到一个默认值</em>"（<code>std::optional</code> 的 <code>value_or</code> 干的正是这件事）。</li>
+  </ul>
+
+  <p>两个真实例子，都在主循环里：</p>
+
+<pre><code>// ① msg 可能是 undefined。?. 让这一行不必先写 if (msg)
+return msg?.type === 'assistant' &amp;&amp; msg.apiError === 'max_output_tokens'</code></pre>
+  <span class="src">claudecode-src/src/query.ts:178</span>
+
+<pre><code>// ② 没传 deps（测试时会注入假的）就用生产环境的真依赖
+const deps = params.deps ?? productionDeps()</code></pre>
+  <span class="src">claudecode-src/src/query.ts:263</span>
+
+  <p>
+    第二个例子顺便展示了 harness 代码里一个很常见的套路：<strong>依赖注入</strong>——把"真会发 HTTP、真会动磁盘"的东西集中在一个 <code>deps</code> 对象里，
+    测试时整个换成假的。C++ 里对应的做法是一个纯虚基类加一份 mock 实现，思路完全一样。
+  </p>
+
+  <h3>8. 解构 <code>const { x, y } = obj</code></h3>
+
+  <p>
+    一句话：<strong>"把对象里的几个字段，一次性拆成同名的局部变量"</strong>——省掉一行行 <code>const a = obj.a</code> 的流水账。
+    它<strong>按名字取</strong>（不是按位置），而且可以只取需要的那几个。
+    （<em>C++17 的结构化绑定 <code>auto [x, y] = pair;</code> 是它的近亲，只不过那个是按位置取。</em>）
+  </p>
+
+<pre><code>const {
+  systemPrompt,
+  userContext,
+  systemContext,
+  canUseTool,
+  fallbackModel,
+  querySource,
+  maxTurns,
+  skipCacheWrite,
+} = params
+// 等价于 const systemPrompt = params.systemPrompt; const userContext = params.userContext; …</code></pre>
+  <span class="src">claudecode-src/src/query.ts:252</span>
+
+  <p>
+    反过来，构造对象时的 <code>{ messages, systemPrompt }</code> 是简写，等于 <code>{ messages: messages, systemPrompt: systemPrompt }</code>。
+    还有 <code>...</code>（展开）：<code>{ ...old, model: 'x' }</code> = "复制 old 的所有字段，再把 model 覆盖成 'x'"——
+    这个在 harness 里满地都是，因为大家都在做<strong>不可变更新</strong>（造个新对象，而不是改老的那个）。
+  </p>
+
+  <h2>Rust 侧 <span class="tag tag-cx">Codex</span></h2>
+
+  <p>
+    换到 Rust。Rust 跟 C++ 是同一路数的语言：<strong>在乎内存布局、在乎零开销抽象、在乎"这个值到底归谁"</strong>。
+    所以下面很多东西，在 C++ 里都能找到一个对应物——不是巧合，是同一个问题的两种解法。
+  </p>
+
+  <p>
+    只讲读 Codex 需要的那些。<strong>所有权、借用这两座大山，只用一段话带过</strong>——
+    因为<em>读</em>代码时它们基本不构成障碍（只有<em>写</em>的时候才会被编译器教做人）。
+  </p>
+
+  <div class="note">
+    <strong>所有权 / 借用 / mut，一段话版。</strong><br>
+    Rust 规定：每个值有且只有一个<strong>所有者</strong>，所有者离开作用域，值就被销毁——跟 C++ 里对象出了作用域自动调析构函数是同一回事：
+    <em>谁拥有它，谁负责在离开作用域时把它清理干净</em>。只不过 Rust 把这条写进了语言规则，由编译器强制执行，而不是靠程序员自觉。<br>
+    <code>&amp;T</code> 是<strong>不可变借用</strong>（≈ <code>const T&amp;</code>），<code>&amp;mut T</code> 是<strong>可变借用</strong>（≈ <code>T&amp;</code>）。
+    编译器强制一条规则：<strong>同一时刻，要么有好几个只读引用，要么只有一个可写引用——两者不能并存。</strong><br>
+    这一条规则，一口气堵掉了两类经典 bug。各用一句话说清：<br>
+    <strong>① 一边遍历、一边往里加。</strong>手里正拿着一个指向容器里某个元素的引用（或者一个正在遍历的位置），
+    同时又往这个容器里插了个新元素——容器一扩容就换了块内存，手里那个引用指着的还是<em>老地址</em>，那块内存已经作废了，再用它读出来的是什么全看运气。
+    （这个坑在 C++ 容器代码里有个行话名字，叫"<strong>迭代器失效</strong>"——名字不重要，上面那句话就是它的全部。）<br>
+    <strong>② 数据竞争</strong>（前面讲 <code>await</code> 时说过：两个线程同时读写同一份数据，谁先谁后全看运气，结果时对时错）。<br>
+    两类 bug 长得不一样，根子却是同一条：<em>一边有人在改，另一边还有人攥着旧引用在看</em>。Rust 直接让这种局面<strong>编译不过</strong>。<br>
+    <strong>默认不可变</strong>：<code>let x = 5;</code> 之后 <code>x</code> 就<em>不能改</em>了，想改必须写 <code>let mut x = 5;</code>。
+    相当于把 <code>const</code> 设成了默认，想要"可变"反而得开口要。所以代码里那些 <code>mut</code>，读的时候心里念"这个是要改的"。<br>
+    再加一对：<code>String</code> 是<strong>拥有</strong>的字符串（≈ <code>std::string</code>），<code>&amp;str</code> 是<strong>借来</strong>的字符串视图（≈ <code>std::string_view</code>）。
+    代码里满地的 <code>.to_string()</code>、<code>.clone()</code>，就是在说"我需要一份自己拥有的拷贝"。<br>
+    <strong>读代码时，看到 <code>&amp;</code> 心里念"引用"，看到 <code>mut</code> 念"可改"，看到 <code>.clone()</code> 念"拷一份"，然后往下读。真的够了。</strong>
+  </div>
+
+  <div class="note">
+    <strong>再顺手认一个前缀：<code>pub</code> / <code>pub(crate)</code> / <code>pub(super)</code>。</strong><br>
+    先把它认掉，因为它会趴在下面<strong>几乎每一段真实代码</strong>的开头（trait 定义、Session 结构体、压轴那份源码），
+    而它其实<em>跟代码干什么毫无关系</em>——不认得的话，第一眼会以为漏学了什么。<br><br>
+
+    这几个词管的是<strong>可见性</strong>：这段东西<em>允许被谁看见、被谁用</em>。跟类里的 <code>public</code> / <code>private</code> 是同一件事，
+    只是 Rust 把这件事做到了<strong>模块</strong>的粒度上。（<strong>模块</strong> ≈ 一个源文件或一个目录；
+    <strong>crate</strong> ≈ 一个库或一个可执行程序，是 Rust 的一个编译单元，大致相当于一个"包"。）<br><br>
+
+    <strong>关键的默认值：不写任何前缀 ＝ 私有</strong>——只有自己所在的那个模块看得见。想让外面用，必须<em>明确开口</em>：
+    <ul>
+      <li><code>pub</code> —— 完全公开，谁都能用（≈ <code>public</code>）。</li>
+      <li><code>pub(crate)</code> —— 只在<strong>本 crate 内部</strong>公开：项目里别的模块能用，别人 import 这个包时看不见。</li>
+      <li><code>pub(super)</code> —— 只对<strong>上一层模块</strong>（父模块）公开，圈子更小。</li>
+    </ul>
+
+    <strong>读代码时怎么办：看到 <code>pub…</code>，心里念一句"这个是给外面用的"，然后跳过。</strong>
+    它只决定"谁能引用它"，<em>一点都不影响这段代码做的事</em>。
+    只有在关心"这个类型能不能被别的包直接拿去用"的时候，才需要回头分辨是哪一档。
+  </div>
+
+  <h3>1. Rust 的 <code>enum</code> 和它的「变体」；<code>Result&lt;T,E&gt;</code>：要么成功要么错误；<code>Option&lt;T&gt;</code>：可能有可能没有</h3>
+
+  <p>
+    这一节要先立一个词，<strong>因为本页后面（包括压轴那一百行源码）会一直用它，它却是最容易被跳过的一个</strong>：<strong>变体</strong>。
+  </p>
+
+  <div class="key">
+    <span class="l">先说死一个词：什么叫「变体」(variant)</span>
+    <strong>Rust 的 <code>enum</code> 不是 C++ 的 <code>enum</code>。</strong>别被同名骗了。<br>
+    C++ 的 <code>enum class Color { Red, Green }</code> 说到底是<em>一堆起了名字的整数常量</em>，每个取值<strong>不能携带任何数据</strong>。<br>
+    Rust 的 <code>enum</code> 是<strong>带标签的联合体</strong>（tagged union）：它列出若干种"可能的形态"，<strong>每一种形态还能各自随身带一包数据</strong>。<br><br>
+    <strong>而"其中的一种形态"，就叫这个 enum 的一个<em>变体</em>（variant）。</strong><br><br>
+    <strong>换成 C++ 要拼出同一个效果，得凑两样东西。</strong><br>
+    一样是 <code>enum class</code>：<em>每种可能性都有个名字（Red、Green），但一个字节的数据都带不了</em>。<br>
+    另一样是"一个盒子，里面装着好几种情况之一"：<em>能带数据了，可那几种情况又没有名字</em>——判完之后还得自己动手，把里面的值再取出来。<br>
+    <strong>Rust 的 enum 把这两样合成了一个：既给每种可能性起了名字，又允许它随身带数据。</strong>
+    ——这就是为什么它在 Rust 里是个主力武器，而 C++ 的 enum 只是张常量表。<br><br>
+    （<em>旁白，认不认识都不影响往下读：</em>上面说的第二样东西，C++17 标准库里有个现成的，叫 <code>std::variant</code>。）
+  </div>
+
+  <p>
+    立完这个词，<code>Result</code> 和 <code>Option</code> 就是<strong>两个再普通不过的 enum 而已</strong>。
+    它们不是关键字，就是标准库里定义的两个类型，定义短得可以直接贴出来：
+  </p>
+
+  <div class="vs">
+    <div class="cx">
+      <h4>Rust：它俩的真身就这么点东西</h4>
+<pre><code>enum Result&lt;T, E&gt; {
+    Ok(T),          // ← 变体一：成功，随身带一个 T
+    Err(E),         // ← 变体二：失败，随身带一个 E
+}
+
+enum Option&lt;T&gt; {
+    Some(T),        // ← 变体一：有值，带一个 T
+    None,           // ← 变体二：没值，什么都不带
+}
+
+// 「Ok / Err / Some / None」
+//  这四个东西，就叫「变体」。
+//  记住这个词，后面一直用。</code></pre>
+    </div>
+    <div>
+      <h4>C++ 对照：手写出来就是个 struct</h4>
+<pre><code>// Result&lt;T,E&gt; 手写版：一个「结果盒子」
+struct ParseResult {
+  bool ok;            // 我现在是哪一种？
+  Args value;         // ok 为真时，看这个
+  ParseError error;   // ok 为假时，看这个
+};
+// 用之前必须先看 ok —— 这就是 Result 的
+// 全部精神，没有别的了。
+
+// Option&lt;T&gt; 手写版 = 一个「可能是空的」值：
+//   一个可能为 nullptr 的指针，
+//   或者 std::optional&lt;T&gt;。
+
+// 差别在名字：Rust 的变体自带名字
+//   （Ok / Err / Some / None），
+// 手写版里「我是哪一种」只是个 bool 或 tag。</code></pre>
+    </div>
+  </div>
+
+  <p>
+    有了这个背景，两句话就讲完了：
+  </p>
+
+  <ul>
+    <li>
+      <strong><code>Result&lt;T, E&gt;</code> 是一个"要么装着成功结果、要么装着错误"的返回值。</strong>
+      拿到它的人<strong>必须先检查是哪一种</strong>，不能直接当结果用。<br>
+      <strong>Rust 没有异常</strong>——一个可能失败的函数，返回类型就直接写成 <code>Result&lt;T, E&gt;</code>，
+      调用方拿到手的要么是 <code>Ok(值)</code> 变体，要么是 <code>Err(错误)</code> 变体，<strong>躲不掉，必须处理</strong>。
+      （<em>顺手一提，跳过不影响：</em>C++23 起标准库里有个现成的 <code>std::expected&lt;T,E&gt;</code>，是同一个思路。上面这两句话就是它的全部。）
+    </li>
+    <li>
+      <strong><code>Option&lt;T&gt;</code> 是"可能有一个 T，也可能什么都没有"。</strong>
+      <strong>Rust 没有空指针</strong>——"这个东西可能没有"必须用 <code>Option&lt;T&gt;</code> 明写在类型里，于是也躲不掉：
+      不可能"忘了判空"，因为连解引用的语法都拿不到，得先把值从 <code>Some</code> 里掏出来。
+      （标准库里的 <code>std::optional&lt;T&gt;</code> 是同一个东西。）
+    </li>
+  </ul>
+
+  <div class="vs">
+    <div class="cx">
+      <h4>Rust</h4>
+<pre><code>fn parse(s: &amp;str) -&gt; Result&lt;Args, ParseError&gt;
+
+match parse(input) {
+    Ok(args) =&gt; use_it(args),      // 匹配「Ok 变体」，顺手把里面的 args 掏出来
+    Err(e)   =&gt; eprintln!("boom: {e}"),
+}
+
+fn find(name: &amp;str) -&gt; Option&lt;&amp;Tool&gt;
+// 返回 Some(tool) 变体 或 None 变体</code></pre>
+    </div>
+    <div>
+      <h4>C++ 对照</h4>
+<pre><code>// 老办法：返回值报成败，结果从出参里带出来
+bool parse(const std::string&amp; s,
+           Args* out, ParseError* err);
+
+Args args;
+ParseError err;
+if (parse(input, &amp;args, &amp;err)) use_it(args);
+else  std::cerr &lt;&lt; "boom: " &lt;&lt; err;
+// ↑ 少写这个 if，就带着一坨垃圾数据往下跑了。
+//   Rust 的 match 不给这个机会。
+
+const Tool* find(const char* name);
+// 返回一个指针，找不到就 nullptr
+// （Rust 里没有 nullptr 这个选项）</code></pre>
+    </div>
+  </div>
+
+  <p>
+    （左边那个 <code>eprintln!</code> 后面的感叹号先别管，它<strong>不是逻辑非</strong>，是"这是个宏"的标记——
+    <a href="#four">第 8 节</a>会讲。现在把它当成"打到 stderr 的 printf"读就行。）
+  </p>
+
+  <p>
+    <strong>为什么这个在 harness 里格外关键？</strong>因为工具执行失败是<strong>家常便饭</strong>——命令返回非零、文件不存在、用户拒绝授权。
+    而 agent 的核心设计恰恰是：<em>这些失败不能让程序崩，而要<strong>变成一段文字塞回给模型</strong>，让它自己看着办</em>。
+    所以 Codex 里几乎每个函数签名末尾都挂着 <code>-&gt; Result&lt;_, FunctionCallError&gt;</code>。
+  </p>
+
+  <p>
+    而 <code>FunctionCallError</code> 这个 enum 的<strong>变体</strong>之一——刚立过这个词：<em>变体＝这个 enum 的其中一种形态，还能随身带数据</em>——
+    <strong>名字直白得可爱</strong>：
+  </p>
+
+<pre><code>FunctionCallError::RespondToModel(String)
+//                 ↑ 一个变体的名字         ↑ 这个变体随身带的数据：一句话
+//
+// 整个念出来就是：「这次失败的处理方式是 —— 把这句话回给模型。」</code></pre>
+
+  <p>
+    看懂了吗：<strong>错误类型的一个变体，名字就叫"回话给模型"</strong>。
+    这不是随便起的名字，这是<em>把 agent 的错误处理哲学直接刻进了类型系统里</em>——
+    失败不是崩溃，失败是<strong>一句要说给模型听的话</strong>。（<a href="../concepts/06-error-recovery.html">→ 06 · 错误与恢复</a>）
+    这一点在本页压轴那份源码里会得到完整印证。
+  </p>
+
+  <h3>2. <code>?</code> 运算符：Rust 里最省事的一个符号</h3>
+
+  <p>
+    有了 <code>Result</code>，就会冒出一大堆这种流水账：调一个可能失败的函数，成功就往下走，失败就把错误原样往上抛。
+    在 C++ 里得手写：
+  </p>
+
+<pre><code>ParseResult r = parse_args(arguments);       // 还是上面那个「结果盒子」
+if (!r.ok) return fail(r.error);             // 每次都得来这么一句：失败就原样往上抛
+Args args = r.value;                         // 走到这儿，才敢用里面的值</code></pre>
+
+  <p>Rust 把这三行压成了一个字符：<strong>在表达式后面加个 <code>?</code></strong>。</p>
+
+  <div class="key">
+    <span class="l">? 的完整语义</span>
+    <code>let args = parse_args(&amp;arguments)?;</code><br>
+    读作：<em>"调用它。如果结果是 <code>Ok(v)</code> 变体，把 v 取出来赋给 args，继续往下执行；如果是 <code>Err(e)</code> 变体，
+    <strong>立刻从当前函数 return Err(e)</strong>，后面的代码一行都不跑。"</em><br>
+    所以 <code>?</code> 是一个<strong>提前返回</strong>的控制流符号，不是什么运算。
+    它<strong>只能用在返回 <code>Result</code>（或 <code>Option</code>）的函数里</strong>——毕竟它要 return 一个错误出去。
+  </div>
+
+  <figure>
+    <svg viewBox="0 0 820 250" role="img" aria-label="问号运算符的两条控制流">
+      <defs>
+        <marker id="a2" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto">
+          <path class="ahead" d="M0,0 L9,4.5 L0,9 z"/>
+        </marker>
+      </defs>
+
+      <text class="cap" x="40" y="32">一个 ? ，等于手写的那句 if (!r.ok) return fail(r.error);</text>
+
+      <rect class="box-cx" x="40" y="95" width="255" height="56" rx="6"/>
+      <text class="lbl-cx" x="58" y="120">let args =</text>
+      <text class="lbl-cx" x="58" y="141">    parse_args(&amp;arguments)?;</text>
+
+      <path class="arrow" d="M295,112 L425,72" marker-end="url(#a2)"/>
+      <text class="cap" x="310" y="62">成功 Ok(v)</text>
+
+      <path class="arrow" d="M295,136 L425,186" marker-end="url(#a2)"/>
+      <text class="cap" x="310" y="200">失败 Err(e)</text>
+
+      <rect class="box" x="435" y="48" width="345" height="56" rx="6"/>
+      <text class="lbl" x="455" y="72">args = v，函数继续往下执行</text>
+      <text class="cap" x="455" y="93">跟没这个问号一样，正常走</text>
+
+      <rect class="box-hi" x="435" y="163" width="345" height="56" rx="6"/>
+      <text class="lbl-hi" x="455" y="187">立刻 return Err(e)</text>
+      <text class="cap" x="455" y="208">这行之后的代码，一行都不执行</text>
+    </svg>
+    <figcaption>图 3 · <code>?</code> 就是"成功取值 / 失败就地返回"。读代码时看到问号，心里默念一句：这行可能直接跳出函数。</figcaption>
+  </figure>
+
+  <h3>3. <code>match</code> ≈ switch，但能解构、且必须穷尽</h3>
+
+  <p><code>match</code> 长得像 <code>switch</code>，但强两个档次：</p>
+
+  <ul>
+    <li><strong>能解构</strong>：匹配的同时把<em>变体里装的数据</em>掏出来、绑成变量。<code>Some(tool) =&gt; …</code> 里的 <code>tool</code> 就是从 <code>Some</code> 这个变体里掏出来的那个值。</li>
+    <li><strong>必须穷尽</strong>：enum 的<strong>每一个变体</strong>都得写到（或者用 <code>_</code> 兜底），漏一个<strong>编译不过</strong>。C++ 的 switch 漏一个 enum 值，最多给个警告。</li>
+  </ul>
+
+  <p>
+    "必须穷尽"这条规矩，什么时候救命？<strong>就是给一个 enum 加了个新变体的时候。</strong><br>
+    C++ 里得全局搜一遍所有 switch，然后祈祷没漏。<br>
+    Rust 里什么都不用搜：<strong>凡是该跟着改、但没改的 match，编译器会一个一个报出来</strong>，不改完不让过。一个都溜不掉。
+  </p>
+
+  <p>
+    换成 C++，最接近的写法是：先用 <code>switch</code> 看那个"我现在是哪一种"的标签字段，再手动去取对应的成员——比 <code>match</code> 啰嗦，
+    而且<strong>漏掉一种情况，编译器也不会拦</strong>，顶多给个警告。
+    （<em>又一个可以跳过的旁白，认不认识都不影响往下读：</em>上一节提过的那个"装着好几种情况之一"的盒子（<code>std::variant</code>），
+    配上一个叫 <code>std::visit</code> 的函数，也能做到"它现在实际装着哪一种，就自动挑对应的那段代码来跑"，省掉手写标签判断；
+    但它同样管不住"少写一种情况"。）<br>
+    看真实代码——工具注册表里"按名字找工具"那一段。<strong>这段是全文照抄，一行没省</strong>（下面马上要用到这一点）：
+  </p>
+
+<pre><code>let tool = match self.tool(&amp;tool_name) {
+    Some(tool) =&gt; tool,        // 找到了：把 Some 变体里装的东西掏出来，绑给 tool
+    None =&gt; {                  // 没找到：走另一条路
+        let message = unsupported_tool_call_message(&amp;invocation.payload, &amp;tool_name);
+        let log_payload = invocation.payload.log_payload();
+        otel.tool_result_with_tags(          // 记一笔 telemetry（遥测/埋点日志）
+            tool_name_flat.as_ref(),
+            &amp;call_id_owned,
+            log_payload.as_ref(),
+            Duration::ZERO,
+            /*success*/ false,
+            &amp;message,
+            &amp;base_tool_result_tags,
+            /*extra_trace_fields*/ &amp;[],
+        );
+        let err = FunctionCallError::RespondToModel(message);   // ← 又是它：「把这句话回给模型」
+        dispatch_trace.record_failed(&amp;err);
+        return Err(err);       // ★★★ 关键的一行：直接从整个函数返回，不再往下走
+    }
+};</code></pre>
+  <span class="src">codex-src/codex-rs/core/src/tools/registry.rs:442-461</span>
+
+  <div class="note">
+    <strong>既然是全文照抄，中间那几个零碎符号就顺手扫掉——它们跟主线无关，认一眼就走，不必记。</strong><br><br>
+    <code>otel.tool_result_with_tags(…)</code> —— <strong>otel</strong> 是 OpenTelemetry 的简称，一个通用的<strong>埋点 / 监控</strong>库。
+    这一整段调用只干一件事：<em>往监控日志里记一笔"这次工具调用失败了"</em>。把它整个删掉，程序的逻辑一点都不变。<br>
+    <code>.as_ref()</code> —— "<strong>把手里这个值借出去</strong>"：不拷贝，只交出一个指向它的引用。
+    这里就是把几个字符串按引用递给上面那个日志函数，省掉几次拷贝而已。<br>
+    <code>Duration::ZERO</code> —— 一个"<strong>时长为零</strong>"的常量。日志函数有一个参数是"这次工具跑了多久"，
+    而这次工具<em>压根没跑起来</em>，所以填零。<br>
+    <code>&amp;[]</code> —— 一个<strong>空数组</strong>（准确说是空切片：一段长度为 0 的只读视图）。意思是"没有额外字段要记"。<br>
+    <code>/*success*/ false</code> —— 这是 C++ 里也常见的<strong>参数名注释</strong>：调用处光看一个孤零零的 <code>false</code> 不知道它是什么，就在旁边注一句。<br><br>
+    <strong>把这一整段调用当成一行"记个日志"读过去就行</strong>，重点在它下面那两行——那才是这段代码的灵魂。
+  </div>
+
+  <p>
+    先读<strong>意思</strong>：模型说要调一个叫 <code>tool_name</code> 的工具，注册表去查有没有这号人物。
+    查到了（<code>Some</code> 变体）就把工具拿出来，往下执行；查不到（<code>None</code> 变体）就<strong>不崩、不 panic</strong>，
+    而是造一句"没有这个工具"的话，<strong>回给模型</strong>（还是那个 <code>RespondToModel</code> 变体），顺手记一笔埋点，然后直接返回。
+  </p>
+
+  <p>
+    再读<strong>语法</strong>。这里有个很值得停一下的点：
+  </p>
+
+  <p>
+    注意这个写法：<code>match</code> 是<strong>表达式</strong>，它整体的值被赋给了 <code>let tool</code>。
+    Rust 里 <code>if</code>、<code>match</code>、甚至 <code>{ }</code> 块本身都是表达式（块的值 = 最后一行那个<strong>不带分号</strong>的东西）。
+    所以经常会看到函数最后一行是个光秃秃的 <code>Ok(result)</code>——<strong>没有 <code>return</code>，也没有分号</strong>，那就是返回值。
+  </p>
+
+  <h4>等一下——这段代码好像类型对不上？（一个<em>应该</em>产生的疑问）</h4>
+
+  <p>
+    读得够仔细的话，这会儿脑子里应该在响警报。把这个警报说出来：
+  </p>
+
+  <div class="note">
+    <strong>"<code>match</code> 是表达式，整体的值赋给了 <code>tool</code>。那两个分支的类型就<em>必须一致</em>啊。</strong><br>
+    <code>Some(tool) =&gt; tool</code> 这一支，产出的是一个工具对象。<strong>可 <code>None</code> 那一支产出了什么？</strong>
+    它记了个日志、造了个错误，然后 <code>return</code> 了——<strong>它压根没产出任何工具！</strong><br>
+    一个分支给出工具，另一个分支什么都不给。这怎么可能通过类型检查？是不是漏看了什么？
+  </div>
+
+  <p>
+    <strong>没漏看。这个直觉是对的，而答案很漂亮。</strong>关键在最后那一行：<code>return Err(err);</code>
+  </p>
+
+  <div class="key">
+    <span class="l">发散类型：<code>!</code>（读作 never）</span>
+    在 Rust 里，<code>return</code> 本身<strong>也是一个表达式</strong>，它的类型是 <code>!</code>，念作 <strong>never</strong>，中文叫<strong>发散类型</strong>。<br>
+    含义是：<em>"执行到这里就<strong>不回来了</strong>，这个位置<strong>永远不会真的产生一个值</strong>。"</em><br><br>
+    而一个"永远不会产生值"的东西，可以<strong>冒充任何类型</strong>——<code>!</code> 能自动变成 <code>i32</code>、变成 <code>&amp;dyn Tool</code>、变成任何东西。
+    <strong>为什么这么干是安全的？因为它永远不会真的被用上。</strong>既然那个值根本不会诞生，让它"名义上"是什么类型，都不会出事。
+    编译器于是心安理得地放行：两个分支类型一致 ✅。<br><br>
+    <strong>会产生 <code>!</code> 的东西就这几个，认脸即可：</strong>
+    <code>return</code>、<code>break</code>、<code>continue</code>、<code>panic!(…)</code>、<code>std::process::exit(…)</code>、以及无限 <code>loop {}</code>。
+  </div>
+
+  <p>
+    <strong>C++ 里其实有一个一模一样的东西，只是从来没被起过名字：<code>throw</code>。</strong>
+  </p>
+
+<pre><code>// C++：下面这行是合法的 —— 为什么？
+int x = cond ? 42 : throw std::runtime_error("boom");
+//              ↑int      ↑ 这玩意儿是什么类型？它根本不产生值！
+//
+// 标准的说法：throw 表达式「不产生值」，所以它能适配三目运算符的任意一边。
+// —— 这就是 Rust 的 ! 。C++ 只是没给它起名字，Rust 把它提升成了类型系统里一个正式的类型。
+
+[[noreturn]] void fail(const char* msg);   // 同一个精神：告诉编译器「这函数不回来」
+                                           // Rust 里，它的返回类型就直接写成 -&gt; !</code></pre>
+
+  <p>
+    （<em>最后那行的 <code>[[noreturn]]</code> 纯属旁注，认不认识都不影响往下读</em>：它是写在函数声明前面的一个标记，
+    唯一作用是告诉编译器"这个函数不会正常返回"（它要么抛异常、要么直接退出进程），别再警告"函数走到底没 return"。
+    道理上面那个三目运算符的例子已经讲完了，这行只是同一个意思的另一种写法。）
+  </p>
+
+  <p>
+    所以回头看那段 <code>match</code>，正确的读法是：
+  </p>
+
+  <ul>
+    <li><code>Some(tool) =&gt; tool</code> —— 类型是"一个工具"。<strong>只有这一支真的在给 <code>tool</code> 供货。</strong></li>
+    <li><code>None =&gt; { …; return Err(err); }</code> —— 这个块的类型是 <code>!</code>（因为它以 <code>return</code> 结尾）。
+      它<strong>不参与决定 match 的类型</strong>，它只是<em>掉头就走</em>了。</li>
+    <li>于是整个 <code>match</code> 的类型 = "一个工具"，赋给 <code>tool</code>，完美自洽。</li>
+  </ul>
+
+  <div class="key">
+    <span class="l">「必须类型一致」的完整版规则</span>
+    <strong>match 的所有分支必须类型一致——但<em>发散</em>的分支（以 <code>return</code> / <code>break</code> / <code>continue</code> / <code>panic!</code> 结尾的）不算数，它们能适配任何类型。</strong><br><br>
+    <strong>读代码时的实操：看到某个 match 分支里有 <code>return</code>，直接把这一支从"类型一致"的账里划掉</strong>——
+    它是一条"到此为止"的逃生通道，不是一个候选值。<br>
+    这个套路在 Rust 里<strong>极其常见</strong>：<em>"正常情况取到值，异常情况直接 return 走人"</em>。
+    在本页压轴的那一百行源码里，马上会<strong>再见到它一次</strong>（<code>_ =&gt; { return Err(…) }</code>）——到时候一眼就能认出来。<br><br>
+    顺带一提：上一节那个 <code>?</code> 运算符，<strong>本质上就是这个套路的语法糖</strong>——
+    <code>foo()?</code> 展开出来差不多就是 <code>match foo() { Ok(v) =&gt; v, Err(e) =&gt; return Err(e.into()) }</code>。
+    看，同一个形状：一支取值，一支发散。<strong>这下 <code>?</code> 为什么长那样，也彻底明白了。</strong>
+  </div>
+
+  <h3>4. <code>trait</code> ≈ 抽象基类；<code>impl Trait for Type</code> = 给类型实现接口</h3>
+
+  <p>
+    <code>trait</code> 是"一组方法签名的集合"——就是<strong>抽象基类</strong>（纯虚函数那种）。
+    它还有第二种用法：当它出现在泛型约束的位置（<code>T: Foo</code>）时，意思是"T 必须长成 Foo 要求的样子"——
+    就是前面说的 <a href="#concept">看长相不看血统</a>。
+    <strong>一个 trait，两种用法</strong>——当基类用（<code>dyn Trait</code>：<em>运行时</em>才知道手里是哪个实现），或者当约束用（<code>T: Trait</code>：<em>编译期</em>就定死是哪个实现）。
+    这两条路各自有一个名字，<strong>本页后面都会再用到，现在花两分钟一次说清</strong>：
+  </p>
+
+  <div class="note" id="vtable">
+    <strong>两个词，就地说死：「虚表」和「单态化」。</strong><br><br>
+
+    <strong>① 虚表（vtable）——「运行时才知道该调谁」的实现办法。</strong><br>
+    手里有一个指针，指着某个对象，但<em>到底是哪种具体类型，编译时不知道</em>（可能是 Bash 工具，也可能是 Read 工具）。
+    调它的 <code>handle()</code>，怎么调到对的那一份代码？<br>
+    办法是：<strong>给每一种具体类型，各准备一排函数指针</strong>——第 1 格放它的 <code>tool_name</code> 实现，第 2 格放它的 <code>spec</code> 实现，第 3 格放它的 <code>handle</code> 实现，顺序固定。
+    <strong>这一排函数指针，就叫这个类型的「虚表」。</strong>对象身上带着一个指向自己那张表的地址；调方法时，<em>先顺着它找到表，再按固定格子取出函数指针，跳过去执行</em>。
+    这就叫<strong>动态派发</strong>（运行时才决定跳哪儿）。<br>
+    C++ 里带 <code>virtual</code> 的类，编译器背地里干的正是这件事；Rust 的 <code>dyn Trait</code> 是同一件事，只是把它摆到了明面上。<br>
+    <em>记一个后果，第 8 节 (d) 会用到它：虚表里存的是<strong>函数指针</strong>，而函数指针的签名（参数、返回值的类型和大小）<strong>必须提前定死</strong>——所以虚方法的返回类型，不能"每个实现各返回一个不一样的类型"。</em><br><br>
+
+    <strong>② 单态化（monomorphization）——「编译期就定死」的实现办法。</strong><br>
+    另一条路是：编译器<strong>为用到的每一种具体类型，各生成一份专属的代码</strong>。
+    传 Bash 工具进去，就生成一份"只认 Bash 工具"的机器码；传 Read 工具进去，再生成一份"只认 Read 工具"的。
+    运行时不查任何表，直接调——<strong>零开销</strong>，代价是编译出来的二进制变大（同一段逻辑复制了好几份）。<br>
+    <strong>这个"每种类型各生成一份代码"的动作，就叫单态化。</strong>
+    C++ 模板走的正是这条路：<code>std::vector&lt;int&gt;</code> 和 <code>std::vector&lt;float&gt;</code> 编出来是<em>两份真实存在、互不相干的代码</em>。
+    Rust 的 <code>T: Trait</code> 和 <code>impl Trait</code> 也是这条路。<br>
+    （对照一下前面说过的 TS：TS 的类型编译完<strong>全部擦掉</strong>，运行时 <code>Foo&lt;A&gt;</code> 和 <code>Foo&lt;B&gt;</code> 就是同一个东西——它<em>既不查虚表，也不单态化</em>，因为它压根不需要知道类型。）<br><br>
+
+    <strong>一句话对账：虚表＝运行时查一下再跳（一份代码，慢一点点，灵活）；单态化＝编译期各印一份（多份代码，零开销，写死）。</strong>
+  </div>
+
+  <p>
+    回到 <code>trait</code> 本身。跟 C++ 的一个显著区别：Rust 把"定义接口"和"某个类型实现了这个接口"<strong>分开写</strong>：
+  </p>
+
+  <div class="vs">
+    <div class="cx">
+      <h4>Rust</h4>
+<pre><code>trait ToolExecutor {          // ① 定义接口
+    fn tool_name(&amp;self) -&gt; ToolName;
+    fn spec(&amp;self) -&gt; ToolSpec;
+    fn handle(&amp;self, inv: Invocation) -&gt; Fut;
+}
+
+struct PlanHandler;           // ② 一个（空的）类型
+
+impl ToolExecutor for PlanHandler {   // ③ 给它实现接口
+    fn tool_name(&amp;self) -&gt; ToolName {
+        ToolName::plain("update_plan")
+    }
+    // …
+}</code></pre>
+    </div>
+    <div>
+      <h4>C++ 对照</h4>
+<pre><code>class ToolExecutor {          // ① 抽象基类
+ public:
+  virtual ToolName tool_name() const = 0;
+  virtual ToolSpec spec() const = 0;
+  virtual Fut handle(Invocation) = 0;
+};
+
+class PlanHandler : public ToolExecutor {  // ②③ 一起写了
+ public:
+  ToolName tool_name() const override {
+    return ToolName::plain("update_plan");
+  }
+  // …
+};</code></pre>
+    </div>
+  </div>
+
+  <p>
+    <code>&amp;self</code> 就是 C++ 的 <code>const this</code>（<code>&amp;mut self</code> 则是非 const 的 <code>this</code>）。
+    最大的实际差别：<strong>Rust 可以给<em>别人写的</em>类型，实现<em>自己定义的</em> trait</strong>，不用改人家的源码。
+    C++ 里做不到——要么去改人家的类，要么绕一大圈。
+  </p>
+
+  <div class="key">
+    <span class="l">两种 impl，长得像，别搞混</span>
+    <code>impl</code> 这个关键字有<strong>两种</strong>用法。区别只在<strong>后面跟不跟 <code>for</code></strong>，但干的事完全是两回事：<br><br>
+
+    <strong>① <code>impl 某个Trait for 某个Type</code>（<em>带</em> <code>for</code>）</strong> —— <em>给这个类型实现某个接口</em>。
+    花括号里只能放那个 trait 要求的方法，少一个都编译不过（有默认实现的除外）。就是上面那段 <code>impl ToolExecutor for PlanHandler</code>。<br><br>
+
+    <strong>② <code>impl 某个Type</code>（<em>不带</em> <code>for</code>，后面直接跟类型名）</strong> —— <em>给这个类型加<strong>它自己的</strong>方法</em>，
+    不实现任何接口，想加几个加几个。<br>
+    这就是<strong>在类外定义成员函数</strong>：<code>void PlanHandler::handle_call() { … }</code>。
+    只不过 Rust 把一个类型的方法<strong>全部</strong>写进 <code>impl</code> 块里——<code>struct</code> 的花括号里<em>只放字段，一个方法都不放</em>。<br><br>
+
+    所以一个类型经常同时挂着好几个 <code>impl</code> 块：一个放它自己的方法，另外几个各实现一个 trait。
+    压轴那份源码里的 <code>PlanHandler</code> 正是这样——<code>impl ToolExecutor for PlanHandler</code>（实现"工具"这个接口）
+    ＋ <code>impl PlanHandler</code>（它自己的方法 <code>handle_call</code>）。<strong>到时候会再点一次，这里先混个脸熟。</strong>
+  </div>
+
+  <p>还有两个写法要认识，它们正好对应<a href="#vtable">刚才那两条路</a>——"运行时查虚表"还是"编译期各印一份"：</p>
+
+  <ul>
+    <li><code>&amp;dyn Trait</code> / <code>Box&lt;dyn Trait&gt;</code> —— <strong>动态派发</strong>，运行时<a href="#vtable">查虚表</a>（就是那排函数指针）。就是 C++ 的<strong>基类指针</strong>（<code>ToolExecutor*</code> / <code>unique_ptr&lt;ToolExecutor&gt;</code>）。工具注册表里存的正是这个，因为要把一堆不同类型的工具塞进同一个 <code>Vec</code>。</li>
+    <li><code>impl Trait</code>（不带 <code>dyn</code>） —— <strong>静态派发</strong>：编译期就知道是哪个具体类型，于是<a href="#vtable">单态化</a>——直接为这个类型印一份专属代码，运行时不查表，零开销。（C++ 模板走的是同一条路。）</li>
+  </ul>
+
+  <p>真实的 trait 定义，Codex 所有本地工具的公共契约（跟 TS 那边的 <code>Tool</code> 类型是同一样东西的 Rust 版）：</p>
+
+<pre><code>pub trait ToolExecutor&lt;Invocation&gt;: Send + Sync {
+    /// The concrete tool name handled by this runtime instance.
+    fn tool_name(&amp;self) -&gt; ToolName;
+
+    fn spec(&amp;self) -&gt; ToolSpec;                 // 发给模型的那份工具说明书（schema）
+
+    fn exposure(&amp;self) -&gt; ToolExposure {        // ← 带默认实现的方法
+        ToolExposure::Direct
+    }
+
+    fn supports_parallel_tool_calls(&amp;self) -&gt; bool {
+        false
+    }
+
+    fn handle(&amp;self, invocation: Invocation) -&gt; ToolExecutorFuture&lt;'_&gt;;   // ← 真正干活的
+}</code></pre>
+  <span class="src">codex-src/codex-rs/tools/src/tool_executor.rs:49</span>
+
+  <p>逐个拆可能眼生的地方：</p>
+
+  <ul>
+    <li>
+      <code>pub</code> —— 开头这个前缀是<strong>可见性</strong>（上面那条注讲过）："这个 trait 是公开的，别的模块、别的包都能用它"。
+      <em>念一句"给外面用的"，跳过。</em>
+    </li>
+    <li>
+      <code>///</code> —— 三条斜杠是<strong>文档注释</strong>（会被工具抽取成 API 文档）。当成普通注释读就行，跟 <code>//</code> 没区别。
+    </li>
+    <li>
+      <code>: Send + Sync</code> —— trait 名字后面这个冒号是<strong>约束</strong>（又是 <a href="#concept">看长相</a> 那套）：
+      "凡是想实现这个 trait 的类型，必须同时满足 <code>Send</code> 和 <code>Sync</code> 这两条"。<br>
+      这两个词听起来很近，其实说的是<strong>两件不同的事</strong>，分清楚很值：<br>
+      <strong><code>Send</code> ＝ 这个值可以<em>整个搬到另一个线程上去</em></strong>：A 线程造出来的东西，交给 B 线程，从此归 B 用，A 不再碰它。<em>一个值，同一时刻只有一个线程在用</em>——是<strong>搬家</strong>。<br>
+      <strong><code>Sync</code> ＝ 这个值可以<em>被好几个线程同时看着</em></strong>：A、B 两个线程各拿一个 <code>&amp;T</code> 引用，指着<strong>同一份</strong>数据，同时读它。<em>一个值，同一时刻好几个线程在用</em>——是<strong>共用</strong>。<br>
+      为什么非得分成两条？因为有的东西<strong>搬得动，却不能共用</strong>：一个普通的计数器，整个交给另一个线程去独占着用，没问题；可要是两个线程同时改它，那就是数据竞争。<br>
+      工具这东西两样都要：既要能被扔进后台任务里去跑（<code>Send</code>），又要能被好几个任务同时持有（<code>Sync</code>）。<br>
+      这两条编译器会自动替人检查——而在 C++ 里，"这个类能不能跨线程用"只能写在注释里，靠大家自觉。
+    </li>
+    <li>
+      带函数体的那两个方法（<code>exposure</code>、<code>supports_parallel_tool_calls</code>）是<strong>默认实现</strong>：实现者不写就用这个。
+      ≈ C++ 里<em>非纯</em>的虚函数（<code>virtual f() { return X; }</code>）。
+    </li>
+    <li>
+      <code>spec()</code> 返回的 <code>ToolSpec</code>，就是发给模型看的那份工具说明书（schema）。模型正是照着它生成 <code>tool_use</code> 请求的
+      （<a href="../foundations/f2-how-llm-is-called.html">前置2</a> 讲过：模型并不能真执行工具，它只能<em>请求</em>执行，真执行的是 harness）。
+    </li>
+    <li>
+      <code>ToolExecutorFuture&lt;'_&gt;</code> 里那个<strong>撇号加下划线</strong>，是<strong>生命周期标注</strong>。
+      现在只需要知道它跟 <code>&amp;T</code> 是<strong>同一家族的东西</strong>——它是长在引用身上的一张编译期标签。
+      <a href="#life">第 8 节 (c)</a> 会把它讲清楚，那时再回来看这一行，会觉得它很无聊（真的）。
+    </li>
+  </ul>
+
+  <h3>5. <code>Arc&lt;T&gt;</code>：带引用计数的共享指针；<code>Mutex&lt;T&gt;</code>：把锁套在数据外面</h3>
+
+  <p>
+    <code>Arc&lt;T&gt;</code> = <strong>A</strong>tomically <strong>R</strong>eference <strong>C</strong>ounted。
+    它是一个<strong>带引用计数的共享指针</strong>：多个地方可以同时持有同一份数据，
+    <code>Arc::clone(&amp;x)</code> 让计数 +1（<em>拷的是指针，不是数据</em>），最后一个 <code>Arc</code> 用完了、计数归零，数据才被释放。
+    （<em>顺手一提，跳过不影响：</em>C++ 标准库里那个 <code>std::shared_ptr&lt;T&gt;</code> 就是这个东西。上面那句话就是它的全部。）
+    另外还有个 <code>Rc&lt;T&gt;</code> 是非原子版（计数加减不走原子操作），只能单线程用，更快——C++ 没做这个区分。
+  </p>
+
+  <p><code>Mutex&lt;T&gt;</code> 就有意思了。通常锁和数据是<strong>两个独立的东西</strong>：</p>
+
+  <div class="vs">
+    <div>
+      <h4>C++：锁和数据分开放，靠自觉</h4>
+<pre><code>std::mutex mu;
+SessionState state;   // ← 谁都能直接碰它
+
+// 正确写法：
+{
+  std::lock_guard&lt;std::mutex&gt; g(mu);
+  state.foo = 1;
+}
+
+// 但这么写编译器也不会拦：
+state.foo = 2;   // ← 忘了加锁。编译通过，
+                 //   运行时随机爆炸。</code></pre>
+    </div>
+    <div class="cx">
+      <h4>Rust：锁<strong>拥有</strong>数据，绕不过去</h4>
+<pre><code>state: Mutex&lt;SessionState&gt;   // ← 数据被关在锁里面
+
+// 想碰数据，唯一的路是先拿锁：
+let mut s = self.state.lock().await;
+s.foo = 1;
+// s 离开作用域自动解锁（跟 lock_guard 一样）
+
+// 「忘了加锁」这种写法根本不存在 ——
+// 不拿锁，就拿不到 SessionState 的引用。</code></pre>
+    </div>
+  </div>
+
+  <p>
+    这个设计非常 Rust：<strong>把"必须先加锁"从一条纪律，变成一件编译器强制的事</strong>。
+    <code>RwLock&lt;T&gt;</code> 同理，只是把锁分成两种：<strong>读锁</strong>（多个读者可以并存）和<strong>写锁</strong>（独占，一个都不许并存）。
+    （标准库里的 <code>std::shared_mutex</code> 是同一个东西。）
+  </p>
+
+  <p>看 Codex 的会话对象——这一个 struct 把上面几样全用上了：</p>
+
+<pre><code>pub(crate) struct Session {
+    pub(crate) thread_id: ThreadId,
+    pub(crate) installation_id: String,
+    pub(super) state: Mutex&lt;SessionState&gt;,                       // ← 可变状态，锁着
+    pub(super) features: ManagedFeatures,
+    pub(crate) conversation: Arc&lt;RealtimeConversationManager&gt;,   // ← 共享所有权
+    pub(crate) active_turn: Mutex&lt;Option&lt;ActiveTurn&gt;&gt;,           // ← 锁 + optional 套一起
+    pub(crate) input_queue: InputQueue,
+    pub(crate) services: SessionServices,
+    pub(super) next_internal_sub_id: AtomicU64,                  // ← 一个原子计数器：多线程同时加它也不会算错
+                                                                //   （即 std::atomic&lt;uint64_t&gt;）
+}</code></pre>
+  <span class="src">codex-src/codex-rs/core/src/session/session.rs:28</span>
+
+  <p>
+    开头那一串 <code>pub(crate)</code> / <code>pub(super)</code>，就是刚才认过的<strong>可见性前缀</strong>：
+    念一句"这些字段是给外面用的"（<code>pub(super)</code> 那两个圈子更小一点，只对上一层模块开放），然后<strong>直接跳过</strong>——
+    真正的信息全在冒号后面的类型里。
+  </p>
+
+  <p>
+    <code>Mutex&lt;Option&lt;ActiveTurn&gt;&gt;</code> 这种<strong>层层嵌套的泛型</strong>是 Rust 代码的典型长相，别被吓到，<strong>从里往外读</strong>就行：
+    "一个 <code>ActiveTurn</code>" → "可能有、也可能没有（<code>Option</code>，就是那个有 <code>Some</code>/<code>None</code> 两个变体的家伙）" → "而且被一把锁保护着（<code>Mutex</code>）"。
+    翻成人话：<em>当前可能正在进行一个回合，也可能空闲；谁想读写它，都得先拿锁。</em>
+  </p>
+
+  <p>
+    对比一下 TS 那边：ClaudeCode 里<strong>一把锁都没有</strong>，因为 Node 是单线程事件循环。
+    Codex 是真多线程，所以满地 <code>Arc</code> 和 <code>Mutex</code>。
+    <strong>同样一套 agent 逻辑，两种并发模型——这是读这两份源码时最大的体感差异之一。</strong>
+  </p>
+
+  <h3>6. 闭包 <code>|x| x + 1</code></h3>
+
+  <p>竖线里是参数，后面是函数体。就是 lambda：</p>
+
+  <div class="vs">
+    <div class="cx">
+      <h4>Rust</h4>
+<pre><code>let f = |x: i32| x + 1;
+let g = |x| { println!("{x}"); x + 1 };
+
+// move 闭包：把捕获的东西「搬」进去
+tokio::spawn(async move { /* … */ });</code></pre>
+    </div>
+    <div>
+      <h4>C++</h4>
+<pre><code>auto f = [](int x) { return x + 1; };
+auto g = [](int x) { std::cout &lt;&lt; x; return x + 1; };
+
+// move ≈ 按值捕获 [=] / [x = std::move(x)]
+</code></pre>
+    </div>
+  </div>
+
+  <p>
+    <code>move</code> 这个关键字在 Codex 里到处都是，意思是"把外面那些变量的<strong>所有权搬进闭包</strong>"——
+    因为闭包马上要被扔到另一个线程上跑，不能再借用调用者栈上的东西了。
+    这跟"给异步任务传参时必须按值拷一份、不能传栈上对象的引用"是同一个道理、同一个理由。
+  </p>
+
+  <h3>7. <code>Vec&lt;T&gt;</code>、<code>.await</code>、<code>tokio::spawn</code></h3>
+
+  <p>收尾三个小的：</p>
+
+  <ul>
+    <li><code>Vec&lt;T&gt;</code> = <code>std::vector&lt;T&gt;</code>。<code>HashMap&lt;K,V&gt;</code> = <code>std::unordered_map</code>。<code>&amp;[T]</code> = 一段连续内存的只读视图（≈ <code>std::span&lt;const T&gt;</code>）。没有惊喜。</li>
+    <li><code>.await</code> = 跟 TS 一样，等一个异步操作完成，期间<strong>把线程让出去</strong>干别的。写法是<strong>后缀</strong>：<code>foo().await</code>，不是 <code>await foo()</code>——习惯一下就好，好处是能链式接着写：<code>foo().await?.bar()</code>（先 await、再 <code>?</code>、再调 bar，一行三件事）。</li>
+    <li><code>tokio::spawn(async move { … })</code> = <strong>起一个异步任务</strong>。tokio 是 Rust 的异步运行时（≈ 一个线程池 + 事件循环）。效果类似往线程池里扔一个 task，但轻得多。</li>
+  </ul>
+
+  <div class="note">
+    <strong>顺便说清一个词：为什么说 tokio 的任务"轻"？</strong><br>
+    网上会看到有人管这类任务叫<strong>绿色线程</strong>（green thread）。这个词的意思很朴素：
+    <strong>它不是操作系统线程。</strong><br>
+    操作系统线程是内核提供的东西：每个自带一整块栈（Linux 上默认 8MB 的地址空间），创建它、切换它都要陷入内核。
+    起几千个操作系统线程，机器就开始喘了。<br>
+    而 tokio 的一个任务，只是<strong>用户态里的一个小状态机</strong>（就是那个 <code>async</code> 块被编译器展开成的 struct，可能只有几百字节），
+    由 tokio 自己在少数几个真 OS 线程上轮流调度——所谓"切换"，不过是几次函数返回和跳转，压根不进内核。
+    所以"起几万个都不心疼"是字面意思。
+  </div>
+
+  <p>
+    看一段真的。这里 <code>Arc</code>、<code>Mutex</code>、<code>move</code> 闭包、<code>spawn</code>、<code>.await</code> 一次到齐——
+    Codex 派生一个子 agent 时，起一个后台任务，把子 agent 的事件转发给父会话：
+  </p>
+
+<pre><code>let codex_for_events = Arc::clone(&amp;codex);          // 引用计数 +1，给下面那个任务用
+let pending_mcp_invocations =
+    Arc::new(Mutex::new(HashMap::&lt;String, PendingMcpInvocation&gt;::new()));
+                                                    // ↑ 一个多线程共享的、带锁的 map
+
+tokio::spawn(async move {                           // 起一个后台异步任务
+    forward_events(                                 // move：把上面那些变量搬进任务里
+        codex_for_events,
+        tx_sub,
+        parent_session_clone,
+        parent_ctx_clone,
+        pending_mcp_invocations,
+        cancel_token_events,
+    )
+    .await;                                         // 在任务内部等它跑完
+});</code></pre>
+  <span class="src">codex-src/codex-rs/core/src/codex_delegate.rs:160</span>
+
+  <p>
+    （眼尖的话已经看到 <code>HashMap::&lt;String, PendingMcpInvocation&gt;::new()</code> 里那个多出来的 <code>::</code> 了。
+    别急，正好是下一节的第一个话题。）
+  </p>
+
+  <h3 id="four">8. 压轴之前，四个"只露一次脸"的小符号</h3>
+
+  <p>
+    Rust 的大件到这儿就讲完了。下面这四个东西，本来不该出现在一份"最小子集"里——
+    它们分别属于图 1 最外圈那些"可以跳过的大山"：泛型语法的边角、宏、生命周期、<code>Pin</code>。
+  </p>
+
+  <p>
+    但很不巧：<strong>马上要读的那个真实工具（一百行完整源码）里，这四样各露了一次脸。</strong>
+    与其在压轴戏里被四个陌生符号绊住，不如现在花五分钟，把它们各自"是什么、为什么在这儿"讲清。
+    讲完会发现——<strong>它们在这份代码里都只是固定套路，认脸即可，山本身不用爬。</strong>
+  </p>
+
+  <h4>(a) turbofish：<code>::&lt;T&gt;</code> —— 手动点名泛型实参</h4>
+
+  <p>
+    前面见到的泛型，尖括号都是<strong>直接贴在类型名后面</strong>的：<code>Vec&lt;T&gt;</code>、<code>Mutex&lt;SessionState&gt;</code>、<code>Result&lt;T, E&gt;</code>。
+    但偶尔会冒出多两个冒号的版本：
+  </p>
+
+<pre><code>serde_json::from_str::&lt;UpdatePlanArgs&gt;(arguments)
+//                  ↑↑ 这两个冒号</code></pre>
+
+  <p>
+    这写法有个外号叫 <strong>turbofish</strong>（<code>::&lt;&gt;</code> 长得像条鱼）。两个问题：
+  </p>
+
+  <p>
+    <strong>问题一：为什么要多这两个冒号？</strong>因为在<em>表达式</em>里，<code>&lt;</code> 有歧义——它也可能是小于号：
+    一句 <code>f &lt; T &gt; (x)</code>，到底是"给泛型 f 传一个类型参数 T"，还是"先比大小、再比大小"？
+    C++ 那边只能靠上下文硬猜，实在猜不动的地方，还得让人手写个关键字去提示编译器。
+    Rust 干脆规定：<strong>在表达式里给泛型传实参，必须写成 <code>::&lt;T&gt;</code></strong>，一个冒号都不许省。
+    而在<em>类型</em>位置上（<code>let v: Vec&lt;i32&gt;</code>）没有歧义，所以不用加。规则就这么简单。
+  </p>
+
+  <p>
+    <strong>问题二：什么时候需要手动点名？</strong>跟 C++ 一样——<strong>编译器推不出来的时候</strong>。
+    <code>from_str</code> 的签名大致是 <code>fn from_str&lt;T&gt;(s: &amp;str) -&gt; Result&lt;T, Error&gt;</code>：
+    <code>T</code> 只出现在<em>返回类型</em>里，光看参数（一个字符串）根本推不出要解析成什么。
+    C++ 里卡的是同一条规矩：光凭一个返回类型，编译器推不出该往里填哪个类型。
+  </p>
+
+  <p>所以下面两种写法完全等价，Codex 用了第一种：</p>
+
+<pre><code>let args = serde_json::from_str::&lt;UpdatePlanArgs&gt;(s)?;   // ① turbofish：当场点名
+let args: UpdatePlanArgs = serde_json::from_str(s)?;     // ② 给变量标类型，让编译器倒推</code></pre>
+
+  <p>
+    读代码时要做的：<strong>看到 <code>::&lt;Foo&gt;</code>，心里念一句"这个泛型函数这次的类型参数是 Foo"</strong>，然后往下读。完了。
+  </p>
+
+  <h4>(b) 宏：<code>format!(...)</code> —— 那个感叹号<strong>不是</strong>逻辑非</h4>
+
+  <p>
+    第一次见 <code>println!("hi")</code> 的人，多半会被那个感叹号绊一下：它长得像逻辑非 <code>!</code>，位置又不对，第一反应是"这是什么运算符？"
+  </p>
+
+  <p>
+    <strong>它不是运算符。Rust 里，名字后面带 <code>!</code> 就表示"这是个宏，不是函数"。</strong>
+    宏在编译期被<strong>展开成一段真正的代码</strong>。语言强制要求加这个感叹号，目的恰恰是让人<strong>一眼看出这里发生了代码展开</strong>——
+    省得像 C++ 那样，被一个长得跟函数一模一样的 <code>#define</code> 偷偷坑到。
+  </p>
+
+  <p>
+    （<em>小心别混淆：</em>宏的 <code>!</code> 是贴在<strong>名字后面</strong>的（<code>panic!</code>），而上一节那个发散类型 <code>!</code> 是单独站在<strong>类型位置</strong>上的（<code>-&gt; !</code>）。
+    两个符号长得一样，但位置完全不同，读的时候不会真的搞错。顺便：<code>panic!</code> 这个宏的返回类型正好就是 <code>!</code>——它俩在这儿碰了个面，挺巧的。）
+  </p>
+
+  <p>
+    （Rust 的宏比 C++ 的 <code>#define</code> 文明得多：它作用在语法树上，不是文本替换，不会吃掉分号也不会污染作用域。
+    但这些都不用管——<strong>读代码时，把 <code>foo!(…)</code> 当成一个普通函数调用来读，99% 的情况下理解不会跑偏。</strong>
+    至于怎么<em>写</em>一个宏，那才是图 1 外圈的事，我们永远不去。）
+  </p>
+
+  <p>在这两个项目里会撞见的宏，就这么几个：</p>
+
+  <div class="tw">
+  <table>
+    <thead>
+      <tr><th>Rust 宏</th><th>它干什么</th><th>C++ 对应</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>println!("…")</code></td><td>打到 stdout</td><td><code>std::print</code> / <code>cout</code></td></tr>
+      <tr><td><code>eprintln!("…")</code></td><td>打到 stderr</td><td><code>cerr</code></td></tr>
+      <tr><td><code>format!("…")</code></td><td><strong>不打印</strong>，返回一个格式化好的 <code>String</code></td><td><code>std::format</code>（C++20）/ <code>fmt::format</code></td></tr>
+      <tr><td><code>vec![1, 2, 3]</code></td><td>造一个 <code>Vec</code></td><td><code>std::vector&lt;int&gt;{1,2,3}</code></td></tr>
+      <tr><td><code>panic!("…")</code></td><td>直接崩掉当前线程（返回类型是 <code>!</code>，见第 3 节）</td><td><code>throw</code> / <code>std::abort</code></td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>再解释一下花括号里的写法，压轴代码里就有这么一行：</p>
+
+<pre><code>format!("failed to parse function arguments: {e}")</code></pre>
+
+  <p>
+    <code>{}</code> 是占位符，跟 <code>std::format</code> 一样。而 <code>{e}</code> 是稍新一点的写法：
+    <strong>直接把作用域里那个叫 <code>e</code> 的变量抓进来</strong>，等价于老写法 <code>format!("…: {}", e)</code>。
+    看到 <code>{变量名}</code>，就地把那个变量的值填进字符串，没有别的花样。
+  </p>
+
+  <h4 id="life">(c) 生命周期 <code>'a</code> / <code>'_</code> —— 贴在引用身上的一张编译期标签</h4>
+
+  <p>
+    先把它接到<strong>前面已经讲过的东西</strong>上：<strong>生命周期标注不是一个新概念，它是长在 <code>&amp;T</code> 上的附加信息。</strong>
+    是的，跟前面见过的 <code>&amp;T</code>、<code>&amp;mut T</code> 是同一家族——就是引用那一家。
+  </p>
+
+  <p>
+    前面说过 <code>&amp;T</code> 是引用（≈ <code>const T&amp;</code>）。那么这里有个永恒的问题：
+    <em>"这个引用指向的东西，会不会比引用本身先死？"</em>
+    这个问题 C++ 编译器基本不管，全靠程序员自己保证；搞砸了就是<strong>悬垂引用</strong>——指针还在，它指着的那块内存已经没了，
+    读它得到什么全看运气。这就是那种半夜三点在生产环境炸开的<strong>未定义行为</strong>（UB）。
+  </p>
+
+  <p>
+    Rust 不接受"靠人保证"，它要求这件事在<strong>编译期就能被证明</strong>。<br>
+    那怎么证明？办法很朴素：<strong>给每个引用身上贴一张标签，标签上写着"我至少活得跟 X 一样久"</strong>。
+    <code>'a</code> 就是给这个 X 起的名字。编译器把一个函数里所有这样的标签凑到一起一对账，就能算出"这个引用会不会比它指着的东西活得更久"——
+    会，当场编译不过。<br>
+    这张标签<strong>纯粹活在编译期</strong>，运行时什么都不生成，零开销（跟 TS 的类型一样，编译完就擦掉了）。
+  </p>
+
+  <p>
+    那 <code>'_</code> 呢？它是<strong>占位符</strong>，意思是：<em>"这儿确实有个生命周期，但它是显然的，交给编译器自己填。"</em>
+    这个下划线跟 <code>call_id: _</code> 里那个是一个精神：<strong>我知道这儿有东西，但我懒得给它起名字。</strong>
+  </p>
+
+  <p>于是回头看第 4 节那行卡住人的签名：</p>
+
+<pre><code>fn handle(&amp;self, invocation: ToolInvocation) -&gt; codex_tools::ToolExecutorFuture&lt;'_&gt;;</code></pre>
+  <span class="src">codex-src/codex-rs/tools/src/tool_executor.rs:68</span>
+
+  <p>
+    它读作：<em>"我返回的这个 Future，里面借用了 <code>&amp;self</code>；所以这个 Future 活着的时候，self 不许死。"</em><br>
+    人话：<strong>这个 Future 借了 self，self 得比它命长。</strong>就这样，没有第二层意思。
+  </p>
+
+  <p>
+    <strong>读代码时甚至可以把 <code>&lt;'_&gt;</code> 当空气跳过</strong>，完全不影响看懂这个函数在干什么。
+    这也正是图 1 把"生命周期标注"划在外圈的原因：<em>写</em> Rust 的时候它会追着人打，
+    <em>读</em> Rust 的时候，只需要认出"哦，这儿有个引用，编译器盯着呢"——然后继续往下读。
+  </p>
+
+  <h4>(d) <code>Pin</code> / <code>Box::pin</code> —— 为什么 async fn 要被"钉住"</h4>
+
+  <p>
+    四个里唯一需要动点脑筋的，因为别的语言里确实没有现成的对应物。不过好消息是：<strong>它只会以一个固定套路出现</strong>。
+  </p>
+
+  <p>先看它长在哪儿。上面那个 <code>ToolExecutorFuture</code> 其实只是个类型别名（<code>type</code> ≈ C++ 的 <code>using</code>）：</p>
+
+<pre><code>pub type ToolExecutorFuture&lt;'a&gt; =
+    Pin&lt;Box&lt;dyn Future&lt;Output = Result&lt;Box&lt;dyn ToolOutput&gt;, FunctionCallError&gt;&gt; + Send + 'a&gt;&gt;;</code></pre>
+  <span class="src">codex-src/codex-rs/tools/src/tool_executor.rs:10</span>
+
+  <p>又是嵌套泛型，还是老规矩——<strong>从里往外读</strong>：</p>
+
+  <ul>
+    <li><code>dyn Future&lt;Output = X&gt;</code> —— "某个将来会产出 X 的异步任务，<strong>具体是哪个类型不知道</strong>"。<code>dyn</code> = 动态派发，≈ 手里握着一个<strong>基类引用</strong>。</li>
+    <li><code>Box&lt;…&gt;</code> —— 把它<strong>放到堆上</strong>。≈ <code>std::unique_ptr</code>。</li>
+    <li><code>Pin&lt;…&gt;</code> —— 再保证它在堆上<strong>不会挪窝</strong>。这个下面细说。</li>
+    <li><code>+ Send + 'a</code> —— 附加约束："它能跨线程搬"（<code>Send</code>）、"它借的东西活得够久"（那个生命周期标签）。</li>
+  </ul>
+
+  <p>整句话：<strong>"一个装在堆上、钉死不动、能跨线程、将来会产出 <code>Result&lt;工具输出, 错误&gt;</code> 的异步任务。"</strong></p>
+
+  <p>然后是两个"为什么"。</p>
+
+  <p>
+    <strong>为什么要 <code>Box&lt;dyn Future&gt;</code>，不直接把 <code>handle</code> 写成 <code>async fn</code>？</strong><br>
+    因为 <code>async fn</code> 的返回类型是<strong>编译器自动生成的匿名类型</strong>——每个 async 函数都会被展开成一个<em>独一无二的</em>状态机 struct，
+    这个类型连名字都没有，大小也各不相同。<br>
+    而工具注册表要把一堆<em>不同类型</em>的工具塞进同一个 <code>Vec&lt;Box&lt;dyn ToolExecutor&gt;&gt;</code>，走的是<a href="#vtable">第 4 节那条<strong>虚表</strong>的路</a>。
+    而虚表里存的是<strong>一排函数指针</strong>——函数指针的签名必须提前定死，所以虚方法的返回类型也<strong>必须提前定死、大小已知</strong>，
+    不能"每个实现各返回一个大小不同、连名字都没有的类型"。
+    （<em>旁白，跳过不影响：</em>C++ 里"虚函数不能是模板"，卡的正是同一条约束、同一个理由。）<br>
+    解决办法也和 C++ 一模一样：<strong>类型擦除</strong>——<em>把具体类型藏进堆上的一个盒子，对外只按接口的样子露面，于是大小和签名就都固定了</em>。
+    在这儿就是：把那个奇形怪状的状态机塞进 <code>Box</code>，对外只露一个 <code>Box&lt;dyn Future&gt;</code>。
+  </p>
+
+  <p>
+    <strong>那 <code>Pin</code> 又在防什么？为什么不能光 <code>Box</code>？</strong><br>
+    这是本页唯一一处需要放慢速度的地方。所以<strong>先把路线图摆出来</strong>——三步，走之前先知道要走去哪儿：
+  </p>
+
+  <div class="key">
+    <span class="l">先看路线图，再走这三步</span>
+    <strong>第一步</strong>：一个 <code>async fn</code>，会被编译器打包成一个 <strong>struct</strong>——函数里的局部变量，变成这个 struct 的字段。<br>
+    <strong>第二步</strong>：这些字段里，<strong>可能有一个字段存着的地址，正好就是另一个字段所在的地址</strong>（因为源码里本来就是"一个局部变量借用了另一个局部变量"）。<br>
+    <strong>第三步</strong>：这种 struct <strong>一挪窝就烂</strong>——整体搬到新地址后，那个存着老地址的字段，就指向了一块作废的内存。<br><br>
+    <strong><code>Pin</code> 就是专门来堵第三步的：把这个 struct 钉在一个地址上，从此不许挪。</strong><br>
+    <em>这三句就是全部结论。下面三步是把它讲实；中间哪一步一遍没跟上，跳到<a href="#pinfig">图 4</a> 对着看一眼，也能落地。</em>
+  </div>
+
+  <p>
+    <strong>第一步：为什么局部变量会被搬进一个 struct 里。</strong>
+    异步函数在每一句 <code>.await</code> 那儿都<em>可能停下来</em>（等网络、等子进程），把线程让给别人，过一会儿再从那一行接着跑。
+    既然要"过一会儿接着跑"，它停下时手里的<strong>局部变量就必须原样留着</strong>——不能像普通函数那样随着栈帧一起消失。
+    所以编译器的做法是：<strong>把函数体里所有"在某个 <code>.await</code> 之前就存在、在这个 <code>.await</code> 之后还要被用到"的局部变量，统统挪进一个 struct 的字段里</strong>，
+    再加一个字段记着"上次停在第几个 await"。这个 struct 就是上面说的<strong>状态机</strong>；它活在堆上，不随栈帧消失，所以停多久都没关系。
+  </p>
+
+  <p>
+    <strong>第二步：麻烦出在"一个字段，存着另一个字段的地址"。</strong>
+    先看一段普通得不能再普通的异步函数。它没干什么特别的事——<strong>只是把一个局部变量借了出去</strong>（拿了个指向它的引用）：
+  </p>
+
+<pre><code>async fn handle_call() {
+    let arguments = String::from("{…}");   // ① 一个局部变量：一串参数
+    let arg_ref   = &amp;arguments;            // ② 另一个局部变量，装的是「①所在的地址」
+    send_event(arg_ref).await;             // ③ 停在这一行 —— 于是 ①② 都得活过这一行
+    println!("{arg_ref}");                 // ④ 醒过来之后，②还要被用一次
+}</code></pre>
+
+  <p>
+    <code>arguments</code> 和 <code>arg_ref</code> <strong>两个都</strong>要活过第 ③ 行那句 <code>.await</code>。
+    按第一步的规矩，它俩就会被<strong>一起挪进同一个 struct</strong> 里当字段：
+  </p>
+
+<pre><code>// 编译器生成的东西，大意如此（真实的还要复杂，但要害就是这两个字段）
+struct HandleCallFuture {
+    arguments: String,       // ← 局部变量①本体，被挪进来了
+    arg_ref:   &amp;String,      // ← 局部变量②，也被挪进来了。
+                             //   而它里面装的那个地址，正是上面那个字段所在的地址！
+    state:     u32,          // ← 上次停在第几个 await
+}</code></pre>
+
+  <p>
+    <strong>看清楚这个形状就够了：这个 struct 里有一个字段，指着同一个 struct 里的另一个字段。</strong>
+    行话叫<strong>自引用结构</strong>（self-referential struct）。<br>
+    <em>它一点都不罕见</em>——源码里只要出现"借用一个要活过 <code>.await</code> 的局部变量"这种再正常不过的写法，编译器就会生出这么个东西来。
+  </p>
+
+  <p>
+    <strong>第三步：自引用结构一 move 就烂。</strong>
+    把这个 struct 整体搬到内存里的另一个地方（Rust 里的 move、C++ 里的移动，本质都是<em>把这几个字节复制到新地址去</em>），
+    <code>arguments</code> 这个字段跟着搬到了新地址，可 <code>arg_ref</code> 里装的还是<strong>老地址</strong>——它现在指着一块不再作数的旧内存。悬垂指针，当场烂掉。<br>
+    <strong>这个坑在 C++ 里一模一样地存在</strong>：<em>一个成员指针指着自己的另一个成员，这种对象一 move 就烂。</em>
+    C++ 的办法是写个注释、靠自觉、祈祷没人 move 它。
+  </p>
+
+  <p>
+    Rust 不接受"靠自觉"，于是发明了 <code>Pin&lt;P&gt;</code>：<strong>一层包装，向类型系统承诺"这里面的东西，从此不会再被移动"</strong>。
+    <code>Box::pin(x)</code> = 把 x 挪到堆上（这是它<strong>最后一次</strong>挪窝），然后<strong>钉死在那个地址</strong>。
+    之后怎么传这个 <code>Pin&lt;Box&lt;…&gt;&gt;</code> 都行——被传来传去的只是那个<em>指向堆的指针</em>，堆上的状态机一动不动，内部的自引用永远有效。<br>
+    下面这张图就是这三步的一张图，对着看一遍就落地了。
+  </p>
+
+  <figure id="pinfig">
+    <svg viewBox="0 0 820 260" role="img" aria-label="Box::pin 干的两件事：装箱擦类型 + 钉住地址">
+      <defs>
+        <marker id="a3" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto">
+          <path class="ahead" d="M0,0 L9,4.5 L0,9 z"/>
+        </marker>
+      </defs>
+
+      <rect class="box-cx" x="18" y="55" width="205" height="80" rx="6"/>
+      <text class="lbl-cx" x="34" y="82">async fn handle_call(…)</text>
+      <text class="cap" x="34" y="104">源码里那个异步函数</text>
+      <text class="cap" x="34" y="124">（它的类型没有名字）</text>
+
+      <line class="arrow" x1="228" y1="95" x2="292" y2="95" marker-end="url(#a3)"/>
+      <text class="cap" x="226" y="82">编译器展开</text>
+
+      <rect class="box" x="300" y="40" width="235" height="110" rx="6"/>
+      <text class="lbl" x="316" y="64">自动生成的状态机 struct</text>
+      <text class="cap" x="316" y="88">字段：局部变量 arguments …</text>
+      <text class="cap" x="316" y="108">字段：一个引用 ──┐</text>
+      <text class="cap" x="316" y="128">　　　 ↑ 指回上面那个字段 ┘</text>
+      <text class="lbl-hi" x="316" y="170">自引用：一 move 就烂</text>
+
+      <line class="arrow" x1="540" y1="95" x2="602" y2="95" marker-end="url(#a3)"/>
+      <text class="cap" x="536" y="82">Box::pin</text>
+
+      <rect class="box-hi" x="610" y="40" width="192" height="110" rx="6"/>
+      <text class="lbl-hi" x="624" y="64">Pin&lt;Box&lt;dyn Future&gt;&gt;</text>
+      <text class="cap" x="624" y="88">① 装箱：丢到堆上，擦掉类型</text>
+      <text class="cap" x="624" y="106">　 → 虚函数能返回它了</text>
+      <text class="cap" x="624" y="128">② 钉住：地址永不变</text>
+      <text class="cap" x="624" y="146">　 → 自引用永远有效</text>
+
+      <text class="cap" x="18" y="215">C++ 里这两件事其实都有：unique_ptr&lt;Base&gt; 擦类型，虚函数才返回得了；</text>
+      <text class="cap" x="18" y="237">至于「别 move 自引用对象」—— C++ 靠自觉，Rust 把自觉变成了类型系统里的一个 Pin。</text>
+    </svg>
+    <figcaption>图 4 · <code>Box::pin(...)</code> 一次干两件事：<strong>装箱</strong>（类型擦除，好让 trait 的虚函数能返回它）＋<strong>钉住</strong>（自引用结构不能挪窝）。</figcaption>
+  </figure>
+
+  <div class="key">
+    <span class="l">Pin 这一节，只需要带走一句话</span>
+    看到 <code>Box::pin(self.handle_call(invocation))</code>，心里念：
+    <em>"把这个 async fn 装箱、钉在堆上，好让它能从 trait 的虚函数里返回出去。"</em><br>
+    然后往下读。<strong>这是 Rust 里一个极其常见的固定套路</strong>——凡是想在 trait 里放异步方法，都会看到它。
+    读这两个项目，<code>Pin</code> 就只会以这一个姿势出现。<strong>认脸，不用爬山。</strong>
+  </div>
+
+  <h2>把零件拼起来：完整读懂一个 Codex 工具（100 行）</h2>
+
+  <p>
+    零件全学完了。现在验收——<strong>一个真实工具的完整源码</strong>。
+    它是 <code>update_plan</code>：模型用它来更新自己的 TODO 清单（就是在 Codex 里看到的那个任务勾选列表）。
+  </p>
+
+  <div class="note">
+    <strong>把话说在前头，免得怀疑自己漏看了什么。</strong><br>
+    下面这段是 <code>plan.rs</code> 从<strong>第 18 行到文件末尾（第 105 行）的全文，一行没删</strong>。
+    省掉的只有开头 17 行 <code>use ...</code>（就是 C++ 的 <code>#include</code> + <code>using</code>，没有信息量）。<br>
+    换句话说：<strong>这段代码里不会冒出任何本页没讲过的符号。</strong>放心往下读——读到哪儿卡住，只可能是一时忘了，不可能是没教过。<br>
+    反过来也成立：本页教的语法点，几乎全在这一百行里露了脸。所以它同时也是一次完整的验收。<br>
+    连刚才第 8 节那四个也不例外：turbofish <code>::&lt;UpdatePlanArgs&gt;</code>、宏 <code>format!("{e}")</code>、生命周期 <code>'_</code>、<code>Box::pin</code>——
+    它们全在里面，一个不少，而现在它们都认识了。<br>
+    <strong>也包括第 3 节刚讲的那个"发散分支"</strong>：下面有两处 <code>return Err(…)</code> 出现在 match 分支/函数中途，
+    读到的时候留意一下，会发现自己已经不需要停下来想了。
+  </div>
+
+<pre><code>pub struct PlanHandler;          // 空 struct，没有字段 —— 它是纯逻辑，不持有状态
+pub struct PlanToolOutput;       // 同上：这个工具的「输出」也没内容，成功了就是成功了
+
+const PLAN_UPDATED_MESSAGE: &amp;str = "Plan updated";   // 一个字符串常量，仅此而已
+
+// ───────── 第一块：这个工具「成功之后」怎么向外汇报 ─────────
+impl ToolOutput for PlanToolOutput {
+    fn log_preview(&amp;self) -&gt; String {
+        PLAN_UPDATED_MESSAGE.to_string()             // 写进日志的一行摘要
+    }
+
+    fn success_for_logging(&amp;self) -&gt; bool {
+        true
+    }
+
+    // ★ 这个方法最关键：把工具的执行结果，变成「回给模型的那条消息」
+    fn to_response_item(&amp;self, call_id: &amp;str, _payload: &amp;ToolPayload) -&gt; ResponseInputItem {
+        let mut output = FunctionCallOutputPayload::from_text(PLAN_UPDATED_MESSAGE.to_string());
+        output.success = Some(true);                 // Some(...) ← Option&lt;bool&gt; 的「有值」变体
+
+        ResponseInputItem::FunctionCallOutput {      // 构造这个 enum 的 FunctionCallOutput 变体
+            call_id: call_id.to_string(),
+            output,                                  // 字段简写：等于 output: output
+        }
+    }
+
+    fn code_mode_result(&amp;self, _payload: &amp;ToolPayload) -&gt; JsonValue {
+        JsonValue::Object(serde_json::Map::new())    // 空 JSON 对象 {}
+    }
+}
+
+// ───────── 第二块：把 PlanHandler 注册成一个「工具」 ─────────
+impl ToolExecutor&lt;ToolInvocation&gt; for PlanHandler {  // 给 PlanHandler 实现「工具」这个接口
+    fn tool_name(&amp;self) -&gt; ToolName {
+        ToolName::plain("update_plan")               // 模型看到的工具名
+    }
+
+    fn spec(&amp;self) -&gt; ToolSpec {
+        create_update_plan_tool()                    // 发给模型的参数 schema
+    }
+
+    fn handle(&amp;self, invocation: ToolInvocation) -&gt; codex_tools::ToolExecutorFuture&lt;'_&gt; {
+        Box::pin(self.handle_call(invocation))       // 装箱 + 钉住，好从虚函数里返回（见第 8 节 d）
+    }                                                // '_ ：返回的 Future 借了 self，self 得比它命长
+}
+
+// ───────── 第三块：真正干活的那个 async fn ─────────
+impl PlanHandler {                               // ← 不带 for！给 PlanHandler 加「它自己的」方法，
+    async fn handle_call(                        //   不实现任何接口（第 4 节「两种 impl」）
+        &amp;self,
+        invocation: ToolInvocation,
+    ) -&gt; Result&lt;Box&lt;dyn crate::tools::context::ToolOutput&gt;, FunctionCallError&gt; {
+        let ToolInvocation {                         // 解构：从 invocation 里掏出要用的几个字段
+            session,
+            turn,
+            call_id: _,                              // _ ：这个我不用，别警告我
+            payload,
+            ..                                       // .. ：剩下的字段全忽略
+        } = invocation;
+
+        let arguments = match payload {              // match + 解构：payload 是个 enum
+            ToolPayload::Function { arguments } =&gt; arguments,   // 正常的函数调用变体：取出参数
+            _ =&gt; {                                   // 别的变体：本工具不支持，报错回给模型
+                return Err(FunctionCallError::RespondToModel(   // ← 发散分支！（第 3 节）
+                    "update_plan handler received unsupported payload".to_string(),
+                ));
+            }
+        };
+
+        if turn.collaboration_mode.mode == ModeKind::Plan {     // Plan 模式下禁用它
+            return Err(FunctionCallError::RespondToModel(
+                "update_plan is a TODO/checklist tool and is not allowed in Plan mode".to_string(),
+            ));
+        }
+
+        let args = parse_update_plan_arguments(&amp;arguments)?;   // ← ?：解析失败就直接把错误抛出去
+        session
+            .send_event(turn.as_ref(), EventMsg::PlanUpdate(args))   // 广播一个事件给 UI
+            .await;                                                  // 等它送出去
+
+        Ok(boxed_tool_output(PlanToolOutput))        // 成功。最后一行不带分号 = 这就是返回值
+    }
+}
+
+impl CoreToolRuntime for PlanHandler {}              // 另一个 trait，全用默认实现，所以花括号是空的
+
+// ───────── 第四块：把 JSON 参数解析出来 ─────────
+fn parse_update_plan_arguments(arguments: &amp;str) -&gt; Result&lt;UpdatePlanArgs, FunctionCallError&gt; {
+    serde_json::from_str::&lt;UpdatePlanArgs&gt;(arguments).map_err(|e| {   // turbofish + 闭包 |e|
+        FunctionCallError::RespondToModel(format!("failed to parse function arguments: {e}"))
+    })                                               // 把 serde 的解析错误「翻译」成能回给模型的错误
+}                                                    // format!：宏，返回一个格式化好的 String</code></pre>
+  <span class="src">codex-src/codex-rs/core/src/tools/handlers/plan.rs:18-105（从第 18 行到文件末尾，全文，一行未删）</span>
+
+  <p><strong>逐块拆一遍，把可能眼生的地方补上。</strong></p>
+
+  <h3>第一块：<code>impl ToolOutput for PlanToolOutput</code> —— 结果是怎么回到模型手里的</h3>
+
+  <p>
+    这一块其实是整段代码里<strong>最有信息量</strong>的部分，而它长得最不起眼。<br>
+    <code>PLAN_UPDATED_MESSAGE</code>（那个 <code>"Plan updated"</code> 常量）就是在这儿被用掉的，用了两次：
+    一次写日志（<code>log_preview</code>），一次<strong>作为回给模型的正文</strong>（<code>to_response_item</code>）。
+  </p>
+
+  <p>
+    <code>to_response_item</code> 造出来的 <code>ResponseInputItem::FunctionCallOutput { call_id, output }</code>，
+    正是 <a href="../foundations/f2-how-llm-is-called.html">前置2</a> 里讲的那个 <strong><code>tool_result</code></strong>——
+    模型上一轮发来一个 <code>tool_use</code> 请求（"帮我调 update_plan，参数是这些"），harness 执行完，
+    <strong>必须把结果按同一个 <code>call_id</code> 配对塞回消息数组</strong>，模型下一轮才知道"我那个调用成功了"。
+    这里塞回去的正文，就是 <code>"Plan updated"</code> 这四个字符——<strong>模型能看到的，只有这句话</strong>。
+  </p>
+
+  <p>顺手认几个符号：</p>
+
+  <ul>
+    <li><code>let mut output = …</code> —— <code>mut</code>：这个变量下一行要改（<code>output.success = …</code>）。Rust 默认不可变，想改就得开口要。</li>
+    <li><code>Some(true)</code> —— <code>Option&lt;bool&gt;</code> 的 <code>Some</code> <strong>变体</strong>，装着 <code>true</code>。C++ 里是 <code>std::optional&lt;bool&gt;{true}</code>。</li>
+    <li><code>ResponseInputItem::FunctionCallOutput { … }</code> —— 这是在<strong>构造一个 enum 的某个变体</strong>。注意 Rust 的变体<strong>可以带一组具名字段</strong>（这里是 <code>call_id</code> 和 <code>output</code>，长得像个 struct），不像 <code>Ok(v)</code> 那样只带一个光秃秃的值。换成 C++ 得分两步：先给这一种情况单独写一个 struct，再把它塞进那个"装着好几种情况之一"的盒子里。</li>
+    <li>里面那个光秃秃的 <code>output,</code> —— <strong>字段简写</strong>：局部变量名跟字段名同名时，<code>output: output</code> 可以只写一个。跟 TS 那边 <code>{ messages, systemPrompt }</code> 的简写是一回事。</li>
+    <li><code>_payload</code> —— 参数名前面加下划线 = "这个参数我不用，编译器别警告我"。跟 <code>call_id: _</code> 同一个精神。</li>
+  </ul>
+
+  <h3>第二块：<code>impl ToolExecutor for PlanHandler</code> —— 长成"工具"该有的样子</h3>
+
+  <p>
+    这就是第 4 节那份 trait 契约的落地：报个名（<code>tool_name</code>）、交一份说明书（<code>spec</code>，发给模型的 schema）、
+    然后是干活的 <code>handle</code>。
+  </p>
+
+  <p>
+    <code>handle</code> 这一行现在应该能<strong>完整读下来</strong>了：<br>
+    返回类型 <code>ToolExecutorFuture&lt;'_&gt;</code> = "一个装箱钉住的异步任务，它借了 <code>self</code>"（<a href="#life">第 8 节 c</a>）；<br>
+    函数体 <code>Box::pin(self.handle_call(invocation))</code> = "把下面那个 <code>async fn</code> 装箱、钉在堆上，好让它能从这个虚函数里返回出去"（<a href="#four">第 8 节 d</a>）。<br>
+    <strong>这就是 Rust 在 trait 里放异步方法的固定套路，没有第二种写法值得操心。</strong>
+  </p>
+
+  <h3>第三块：<code>handle_call</code> —— 真正的业务逻辑，就十几行</h3>
+
+  <p>
+    <strong>先看这块的外壳，它跟前两块长得不一样：</strong><code>impl PlanHandler { … }</code>——后面<strong>没有</strong> <code>for 某个 trait</code>。
+    这正是第 4 节说的<strong>第二种 impl</strong>：给 <code>PlanHandler</code> 加一个<em>它自己的</em>方法 <code>handle_call</code>，不实现任何接口
+    （≈ 在类外定义一个成员函数）。<br>
+    它跟第二块是这么串起来的：trait 要求的那个 <code>handle</code> 里写着 <code>Box::pin(self.handle_call(invocation))</code>——
+    <strong>接口方法只负责装箱转发，真正的活在这个"自己的方法"里干。</strong>
+  </p>
+
+  <p>
+    <strong>再看里面的逻辑，一条直线：</strong>
+    先解构（掏出 <code>session</code>、<code>turn</code>、<code>payload</code>），再 <code>match</code> 出参数，
+    然后两道闸门（payload 形态不对 → 报错；Plan 模式下不许用 → 报错），
+    解析参数（<code>?</code>：失败就地返回），广播事件给 UI（<code>.await</code> 等它送出去），最后 <code>Ok(...)</code> 收工。
+  </p>
+
+  <p>
+    （<strong>闸门</strong>：<a href="../foundations/f1-what-is-agent-harness.html">前置1</a> 里那个核心思想——模型只产生<em>意图</em>、不产生<em>效果</em>；
+    真要动手，必须先过 harness 这一关，由 harness 决定放不放行。上面那两个 <code>if</code>/<code>match</code> 里的 <code>return Err</code>，就是两道闸门落下的声音。）
+  </p>
+
+  <p>
+    <strong>特意停一下，看那个 <code>match payload</code>：</strong>
+  </p>
+
+<pre><code>let arguments = match payload {
+    ToolPayload::Function { arguments } =&gt; arguments,   // ← 这一支：产出 arguments
+    _ =&gt; {
+        return Err(FunctionCallError::RespondToModel(   // ← 这一支：发散，掉头就走
+            "update_plan handler received unsupported payload".to_string(),
+        ));
+    }
+};</code></pre>
+
+  <p>
+    <strong>认出来了吗？跟第 3 节工具注册表里那段 <code>match self.tool(&amp;tool_name)</code> 是<em>一模一样的形状</em>：</strong>
+    一支正常取值、一支 <code>return</code> 走人。<br>
+    第一支产出 <code>arguments</code>（一个字符串），第二支的类型是 <code>!</code>（发散），<strong>不参与类型一致性的评判</strong>，
+    所以整个 match 的类型 = 字符串，干干净净地赋给了 <code>let arguments</code>。<br>
+    <em>如果刚才读到这里没有卡住、甚至没有多想——那说明第 3 节的功夫没白费。这就是本页最想给的东西。</em>
+  </p>
+
+  <p>
+    另外注意最后那行 <code>Ok(boxed_tool_output(PlanToolOutput))</code>——<strong>不带分号，所以它就是返回值</strong>（第 3 节讲过：块的值 = 最后一个不带分号的表达式）。
+    而它装进去的 <code>PlanToolOutput</code>，正是第一块那个"怎么回话给模型"的实现。<strong>一个圈就这么闭上了。</strong>
+  </p>
+
+  <h3>第四块：<code>parse_update_plan_arguments</code> —— 四行里塞了三个第 8 节的符号</h3>
+
+<pre><code>serde_json::from_str::&lt;UpdatePlanArgs&gt;(arguments).map_err(|e| {
+    FunctionCallError::RespondToModel(format!("failed to parse function arguments: {e}"))
+})</code></pre>
+
+  <p>一个字一个字读：</p>
+
+  <ul>
+    <li><code>serde_json::from_str::&lt;UpdatePlanArgs&gt;(arguments)</code> —— 把模型传来的那串 JSON 文本，<strong>反序列化</strong>成 <code>UpdatePlanArgs</code> 这个 struct（<strong>反序列化</strong>＝把一串文本/字节还原成内存里的对象，就是最常见的那个 JSON parse）。<strong>turbofish</strong> 在这儿是必须的：光看参数（一个 <code>&amp;str</code>）编译器不知道要解析成什么。返回 <code>Result&lt;UpdatePlanArgs, serde_json::Error&gt;</code>。</li>
+    <li><code>.map_err(|e| …)</code> —— "如果是 <code>Err</code> 变体，把里面装的错误<strong>换一个</strong>；如果是 <code>Ok</code> 变体，原样放行"。<code>|e|</code> 是闭包（第 6 节）。<em>为什么要换？</em>因为 serde 吐出来的是它自己的 <code>serde_json::Error</code>，而本函数承诺返回的错误类型是 <code>FunctionCallError</code>——得翻译一下。</li>
+    <li><code>format!("failed to parse function arguments: {e}")</code> —— <strong>宏</strong>（第 8 节 b）。把那个 serde 错误的文字描述拼进一句话，得到一个 <code>String</code>。</li>
+    <li>最外面套的 <code>FunctionCallError::RespondToModel(...)</code> —— 那个<strong>变体</strong>（第 1 节）。念出来就是：<strong>把这句话回给模型。</strong></li>
+  </ul>
+
+  <div class="key">
+    <span class="l">顺便，这里还藏着一个 harness 设计要点</span>
+    注意这个工具<strong>所有的失败路径，返回的都是 <code>Err(FunctionCallError::RespondToModel(...))</code></strong>——
+    参数解析失败？不 panic、不崩、不往上抛异常，而是<strong>把错误变成一句人话，回给模型</strong>。
+    模型下一轮读到 "failed to parse function arguments: …"，自己会改参数重试。<br>
+    这就是 <a href="../foundations/f1-what-is-agent-harness.html">前置1</a> 里那个<strong>闸门</strong>思想的另一面——
+    harness 不光负责挡住模型的坏意图，还负责<strong>把现实世界的挫折，翻译成模型能读懂的反馈</strong>。<br>
+    <strong>而这件事，是被写进类型系统里的</strong>：那个错误 enum 有一个变体，名字就叫"回话给模型"。
+    <em>设计意图不是写在注释里，是写在类型里的。</em><br>
+    语法认到位了，设计意图自己就浮出来了。（<a href="../concepts/06-error-recovery.html">→ 06 · 错误与恢复</a>）
+  </div>
+
+  <p>
+    <strong>清点一下刚刚读完的东西。</strong>这一百行里出现的语法点，一个不落：<br>
+    <code>pub</code>（可见性前缀）、<code>struct</code>、
+    <strong>两种 <code>impl</code></strong>（<code>impl Trait for Type</code> ＝实现接口；<code>impl Type</code> ＝自己的方法）、
+    <code>const &amp;str</code>、<code>async fn</code>、
+    <strong>enum 与它的变体</strong>（<code>Ok</code>/<code>Err</code>/<code>Some</code>/<code>RespondToModel</code>/<code>FunctionCallOutput</code>）、
+    <code>Result</code>、<code>Option</code>、<code>match</code> + 解构、<strong>发散分支（<code>return</code> 的类型是 <code>!</code>）</strong>、
+    <code>?</code>、闭包 <code>|e|</code>、<code>.await</code>、
+    <code>Box&lt;dyn Trait&gt;</code>、<code>&amp;str</code> vs <code>String</code>、<code>.to_string()</code>、<code>let mut</code>、
+    末行不带分号即返回值，
+    以及第 8 节那四个：<code>::&lt;UpdatePlanArgs&gt;</code>、<code>format!("{e}")</code>、<code>'_</code>、<code>Box::pin</code>。<br>
+    <strong>一个不多，一个不少——本页全教过。读 Codex 源码的能力，现在正式具备了。</strong>
+  </p>
+
+  <h2 id="cheat">三列速查表（这才是要收藏的东西）</h2>
+
+  <p>撕下来贴显示器边上。读源码卡住时回来扫一眼。</p>
+
+  <div class="tw">
+  <table>
+    <thead>
+      <tr>
+        <th>C++ 里的对应</th>
+        <th>TypeScript <span class="tag tag-cc">CC</span></th>
+        <th>Rust <span class="tag tag-cx">CX</span></th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>int x = 1;</code>（类型在前）</td>
+        <td><code>let x: number = 1</code>（类型在后）</td>
+        <td><code>let x: i32 = 1;</code>（同左）</td>
+      </tr>
+      <tr>
+        <td>默认可变；<code>const</code> 要自己写</td>
+        <td><code>const</code> / <code>let</code></td>
+        <td><strong>默认不可变</strong>；要改得写 <code>let mut</code></td>
+      </tr>
+      <tr>
+        <td><code>int f(int a)</code></td>
+        <td><code>function f(a: number): number</code></td>
+        <td><code>fn f(a: i32) -&gt; i32</code></td>
+      </tr>
+      <tr>
+        <td>struct / 抽象基类</td>
+        <td><code>interface</code> / <code>type</code>（结构化：长得像就算是）</td>
+        <td><code>struct</code> + <code>trait</code>（两者分开写）</td>
+      </tr>
+      <tr>
+        <td><code>class B : public A</code>（继承并实现接口）<br><code>void B::f() { … }</code>（类外定义自己的成员函数）</td>
+        <td>——（结构化类型，不用声明继承）</td>
+        <td><code>impl A for B</code>（<strong>带 for</strong> ＝ 给 B 实现接口 A）<br><code>impl B</code>（<strong>不带 for</strong> ＝ 给 B 加它自己的方法）</td>
+      </tr>
+      <tr>
+        <td>成员的可见性：<code>public</code> / <code>private</code></td>
+        <td>——（<code>export</code> 决定一个文件里的东西外面能不能 import）</td>
+        <td><strong>不写 ＝ 私有</strong>；<code>pub</code>（全公开）/ <code>pub(crate)</code>（只在本包内）/ <code>pub(super)</code>（只对上一层模块）<br>读代码时念一句"这是给外面用的"就够了</td>
+      </tr>
+      <tr>
+        <td><code>A*</code> / <code>unique_ptr&lt;A&gt;</code>（<a href="#vtable">虚表</a>派发：<br>每种类型各有一排函数指针，<br>运行时顺着表跳过去）</td>
+        <td>——</td>
+        <td><code>&amp;dyn A</code> / <code>Box&lt;dyn A&gt;</code></td>
+      </tr>
+      <tr>
+        <td>模板：<a href="#vtable">每种具体类型各生成一份代码</a><br>（这个动作叫<strong>单态化</strong>；运行时不查表，零开销）</td>
+        <td><code>&lt;T&gt;</code>（<strong>运行时会被擦掉</strong>，既不查表也不单态化）</td>
+        <td><code>&lt;T&gt;</code> / <code>impl Trait</code>（也是<strong>单态化</strong>，同 C++）</td>
+      </tr>
+      <tr>
+        <td>模板默认实参 <code>class T = int</code></td>
+        <td><code>&lt;T extends Foo = Foo&gt;</code>（约束＋默认值）</td>
+        <td><code>&lt;T: Foo = Foo&gt;</code></td>
+      </tr>
+      <tr>
+        <td><a href="#concept">给类型参数加一条编译期约束</a>：<br>"得长成这样"，而不是"得继承谁"<br>（老写法只能写在注释里；C++20 给这件事起了个名字叫 <code>concept</code>）</td>
+        <td><code>T extends Foo</code></td>
+        <td><code>T: Foo</code>（trait bound）</td>
+      </tr>
+      <tr>
+        <td><code>f&lt;T&gt;(x)</code>（尖括号直接跟在函数名后面）</td>
+        <td>——</td>
+        <td><code>f::&lt;T&gt;(x)</code>（turbofish：表达式里必须加 <code>::</code>）</td>
+      </tr>
+      <tr>
+        <td><code>enum class</code>：<strong>有名字，带不了数据</strong><br>"装着好几种情况之一"的盒子：<br><strong>能带数据，可那几种情况没名字</strong><br>（标准库里叫 <code>std::variant</code>）</td>
+        <td>字面量联合 <code>'a' | 'b'</code>；判别式联合（靠 <code>.type</code> 字段）</td>
+        <td><strong><code>enum</code> ＋「变体」</strong>：每个变体<strong>有名字、还能带数据</strong>（<code>Ok(v)</code> / <code>None</code> / <code>RespondToModel(String)</code>）</td>
+      </tr>
+      <tr>
+        <td><code>[](int x){ return x+1; }</code></td>
+        <td><code>(x: number) =&gt; x + 1</code></td>
+        <td><code>|x| x + 1</code></td>
+      </tr>
+      <tr>
+        <td><code>std::transform</code> / <code>std::copy_if</code></td>
+        <td><code>xs.map(f)</code> / <code>xs.filter(p)</code>（返回<strong>新数组</strong>，可链式）</td>
+        <td><code>.iter().map(f).collect()</code> / <code>.filter(p)</code></td>
+      </tr>
+      <tr>
+        <td><code>std::vector&lt;T&gt;</code></td>
+        <td><code>T[]</code> / <code>Array&lt;T&gt;</code></td>
+        <td><code>Vec&lt;T&gt;</code></td>
+      </tr>
+      <tr>
+        <td>"可能有、也可能没有"<br>（<code>std::optional&lt;T&gt;</code> / 空指针）</td>
+        <td><code>T | undefined</code>；配 <code>a?.b</code>、<code>a ?? b</code></td>
+        <td><code>Option&lt;T&gt;</code> = <code>Some(v)</code> / <code>None</code> 两个变体（<strong>没有空指针</strong>）</td>
+      </tr>
+      <tr>
+        <td>"要么成功、要么错误"的返回值：<br>一个 struct，用一个 <code>bool</code> 记着是哪一种，<strong>用之前必须先查</strong><br>（C++23 的 <code>std::expected&lt;T,E&gt;</code> 是现成版本）</td>
+        <td>——（TS 用异常 <code>try/catch</code>）</td>
+        <td><code>Result&lt;T,E&gt;</code> = <code>Ok(v)</code> / <code>Err(e)</code> 两个变体（<strong>没有异常</strong>，必须先检查）</td>
+      </tr>
+      <tr>
+        <td><code>if (!r.ok) return fail(r.error);</code><br>（每调一次可能失败的函数，就得手写一遍）</td>
+        <td>——</td>
+        <td><code>foo()?</code>（成功取值，失败就地 return）</td>
+      </tr>
+      <tr>
+        <td><code>switch</code>：先看标签字段，再手动取成员<br><strong>漏写一种情况，编译器不拦</strong><br>（<code>std::visit</code> 能自动挑分支，<br>但一样管不住"漏写一种"）</td>
+        <td><code>switch</code> / <code>if</code> 判 <code>.type</code>（编译器自动<strong>类型收窄</strong>）</td>
+        <td><code>match</code>（能解构、<strong>必须穷尽</strong>）</td>
+      </tr>
+      <tr>
+        <td><code>throw ...</code> 在三目里能当任意类型<br><code>[[noreturn]] void fail();</code></td>
+        <td>——</td>
+        <td><strong>发散类型 <code>!</code>（never）</strong>：<code>return</code>/<code>break</code>/<code>continue</code>/<code>panic!</code> 的类型。<br>能冒充任何类型，<strong>所以 match 里的 <code>return</code> 分支不参与"类型一致"</strong></td>
+      </tr>
+      <tr>
+        <td><code>auto [x, y] = pair;</code>（按位置）</td>
+        <td><code>const { x, y } = obj</code>（按名字）</td>
+        <td><code>let Foo { x, y, .. } = foo;</code></td>
+      </tr>
+      <tr>
+        <td><code>std::format</code>（C++20）/ <code>#define</code></td>
+        <td>模板字符串 <code>`hi ${x}`</code></td>
+        <td><code>format!("hi {x}")</code>（<strong>名字后的感叹号 = 宏，不是逻辑非</strong>）</td>
+      </tr>
+      <tr>
+        <td>一张"将来会有值"的凭据：<br>现在先拿个占位符揣着，事儿办完了里面才有东西<br>（标准库里叫 <code>std::future&lt;T&gt;</code>）</td>
+        <td><code>Promise&lt;T&gt;</code>（async 函数自动返回它）</td>
+        <td><code>impl Future&lt;Output = T&gt;</code> / <code>Box&lt;dyn Future&gt;</code></td>
+      </tr>
+      <tr>
+        <td>等一个异步结果：<br><strong>发起一件要花时间的事，不干等，先把 CPU 让出去干别的；结果到了，再从断点接着往下跑</strong><br>（这件事 C++20 也补上了，写法叫 <code>co_await</code>——<em>认不认识这个名字，都不影响读这两个项目</em>）</td>
+        <td><code>await foo()</code>（前缀；<strong>不阻塞线程</strong>，把线程还给事件循环）</td>
+        <td><code>foo().await</code>（后缀）</td>
+      </tr>
+      <tr>
+        <td>自引用对象一 move 就烂（<strong>靠自觉</strong>）</td>
+        <td>——（GC 管着，不用操心）</td>
+        <td><code>Pin&lt;Box&lt;dyn Future&gt;&gt;</code>；<code>Box::pin(x)</code> = 装箱 + 钉死地址</td>
+      </tr>
+      <tr>
+        <td>悬垂引用（编译器基本不管）</td>
+        <td>——</td>
+        <td>生命周期 <code>'a</code> / <code>'_</code>（<strong>纯编译期标签</strong>，零开销）</td>
+      </tr>
+      <tr>
+        <td>引用计数的共享指针：<br>多处同时持有同一份数据，最后一个用完了才释放<br>（标准库里叫 <code>shared_ptr&lt;T&gt;</code>）</td>
+        <td>——（GC 管着，不用操心）</td>
+        <td><code>Arc&lt;T&gt;</code>（原子计数）/ <code>Rc&lt;T&gt;</code>（单线程版，更快）</td>
+      </tr>
+      <tr>
+        <td><code>std::mutex</code> + 数据（分开放，靠自觉）</td>
+        <td>——（单线程事件循环，无锁）</td>
+        <td><code>Mutex&lt;T&gt;</code>（锁<strong>拥有</strong>数据）/ <code>RwLock&lt;T&gt;</code></td>
+      </tr>
+      <tr>
+        <td><code>std::thread</code> / 往线程池扔 task</td>
+        <td>——（<code>Promise.all</code>：并发但不并行）</td>
+        <td><code>tokio::spawn(async move { … })</code>（绿色线程：用户态调度，起几万个不心疼）</td>
+      </tr>
+      <tr>
+        <td><code>const T&amp;</code> / <code>T&amp;</code></td>
+        <td>——（对象天然按引用传）</td>
+        <td><code>&amp;T</code> / <code>&amp;mut T</code>（借用，编译器强制检查）</td>
+      </tr>
+      <tr>
+        <td><code>std::string</code> / <code>std::string_view</code></td>
+        <td><code>string</code>（不可变）</td>
+        <td><code>String</code>（拥有）/ <code>&amp;str</code>（借来的视图）</td>
+      </tr>
+      <tr>
+        <td>把一个 struct 序列化成 JSON 再发 HTTP</td>
+        <td colspan="2"><strong>拼上下文</strong>＝把 system prompt ＋ 全部历史消息 ＋ 工具清单，组装成一次请求。<em>模型没记忆，每轮都得重发一遍全部历史</em></td>
+      </tr>
+      <tr>
+        <td><strong>没有直接对应</strong><br>（C++23 <code>std::generator</code> 勉强算；<br>Python 的 <code>yield</code> 是同一个东西）</td>
+        <td><strong><code>async function*</code> + <code>yield</code></strong><br>能暂停、能吐一串值再继续的函数</td>
+        <td>——（Codex 用 channel + spawn 达到类似效果）</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <div class="note">
+    <strong>表里最后一行，是这两个项目架构差异的种子。</strong><br>
+    ClaudeCode 用<strong>生成器</strong>把整条 agent 主循环串成一条"边跑边吐消息"的流；
+    Codex 没有生成器，它改用 <strong>channel + tokio 任务</strong>（后台任务往 channel 里塞事件，前台从 channel 里拉）达到同样的效果。
+    同一个需求（主循环要边跑边往外送东西），两种语言给了两条路，最后长出了两套形状很不一样的代码。
+    下一页就来看这两套形状：<a href="../foundations/f4-two-architectures.html">前置4 · 两个项目的架构地图</a>。
+  </div>
+
+  <h2>最后，放轻松</h2>
+
+  <p>这页的东西<strong>一个都不用背</strong>。</p>
+
+  <p>
+    真的。现在合上这页，明天读 <a href="../concepts/02-agent-loop.html">02 · Agent 主循环</a> 撞见一个 <code>yield*</code>，
+    大概率想不起来它啥意思——这完全正常。回来 Ctrl+F 一下 "yield*"，三十秒读完那两行，接着走。
+    读第三次、第五次的时候，就不用回来了。语法这东西是被代码<strong>喂熟</strong>的，不是背熟的。
+  </p>
+
+  <p>
+    唯一希望现在就带走的，是那个<strong>"翻译"的直觉</strong>：<br>
+    看到 <code>Result</code> 心里念"要么成功、要么错误，拿到手必须先检查"，<br>
+    看到 <code>Arc</code> 心里念"带引用计数的共享指针，最后一个用完才释放"，<br>
+    看到 <code>trait</code> 心里念"抽象基类"，<br>
+    看到 <code>Ok</code>/<code>Err</code>/<code>Some</code>/<code>None</code> 心里念"这是 enum 的几个<strong>变体</strong>，能随身带数据"，<br>
+    看到 match 分支里的 <code>return</code> 心里念"这支是<strong>发散</strong>的，不算数"，<br>
+    看到 <code>Box::pin</code> 心里念"装箱＋钉住，老套路"，<br>
+    看到 <code>async function*</code> 心里念"这货能暂停"。<br>
+    有了这层翻译，剩下的就全是老问题了——<strong>一个循环、一堆接口、一份状态、一层错误处理</strong>。
+    harness 说到底就这些，跟一个普通程序没有本质区别。
+  </p>
+
+  <p>
+    走，下一页看地图 → <a href="../foundations/f4-two-architectures.html">前置4 · 两个项目的架构地图</a>
+  </p>
+
+    <div class="rel">
+      <h4>相关</h4>
+      <ul>
+      <li><a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 怎么被调用</a></li>
+      <li><a href="../foundations/f4-two-architectures.html">前置4 · 两个项目架构</a></li>
+      </ul>
+    </div>
+
+  <div class="foot">
+    源码分析基于 <a href="https://github.com/Rito-w/ClaudeCode">Rito-w/ClaudeCode</a>（从 npm 包 source map 还原的 TS 源码树，非官方）与 <a href="https://github.com/openai/codex">openai/codex</a>。行号基于当前 checkout。
+  </div>
+
+</div>
+</body>
+</html>

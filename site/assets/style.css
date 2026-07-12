@@ -1,0 +1,326 @@
+/* WTFisHarness — 简约共享样式表
+   设计原则：单文件、零依赖、亮暗自适应、以阅读为中心 */
+
+:root {
+  --bg: #fdfdfc;
+  --bg-soft: #f5f5f3;
+  --bg-code: #f2f2ef;
+  --fg: #1c1c1a;
+  --fg-mute: #6b6b66;
+  --fg-faint: #9a9a94;
+  --line: #e3e3df;
+  --line-soft: #ededea;
+  --accent: #b5551f;
+  --accent-soft: #fbf0e9;
+  --cc: #6b4bd8;
+  --cc-soft: #f1eefc;
+  --cx: #1f7a63;
+  --cx-soft: #e8f4f0;
+  --radius: 8px;
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue",
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #17171a;
+    --bg-soft: #1e1e22;
+    --bg-code: #202024;
+    --fg: #e6e6e3;
+    --fg-mute: #9d9d98;
+    --fg-faint: #6e6e69;
+    --line: #2e2e33;
+    --line-soft: #26262b;
+    --accent: #e08a54;
+    --accent-soft: #2a2019;
+    --cc: #a893f5;
+    --cc-soft: #221f31;
+    --cx: #5fbfa3;
+    --cx-soft: #172723;
+  }
+}
+
+:root[data-theme="dark"] {
+  --bg: #17171a; --bg-soft: #1e1e22; --bg-code: #202024;
+  --fg: #e6e6e3; --fg-mute: #9d9d98; --fg-faint: #6e6e69;
+  --line: #2e2e33; --line-soft: #26262b;
+  --accent: #e08a54; --accent-soft: #2a2019;
+  --cc: #a893f5; --cc-soft: #221f31;
+  --cx: #5fbfa3; --cx-soft: #172723;
+}
+:root[data-theme="light"] {
+  --bg: #fdfdfc; --bg-soft: #f5f5f3; --bg-code: #f2f2ef;
+  --fg: #1c1c1a; --fg-mute: #6b6b66; --fg-faint: #9a9a94;
+  --line: #e3e3df; --line-soft: #ededea;
+  --accent: #b5551f; --accent-soft: #fbf0e9;
+  --cc: #6b4bd8; --cc-soft: #f1eefc;
+  --cx: #1f7a63; --cx-soft: #e8f4f0;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--sans);
+  font-size: 16px;
+  line-height: 1.75;
+  -webkit-font-smoothing: antialiased;
+}
+
+.wrap {
+  max-width: 880px;
+  margin: 0 auto;
+  padding: 0 24px 96px;
+}
+.wrap-wide { max-width: 1180px; }
+
+/* ---------- 顶部导航 ---------- */
+.nav {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 18px 0;
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--line-soft);
+  font-size: 13.5px;
+}
+.nav a { color: var(--fg-mute); text-decoration: none; }
+.nav a:hover { color: var(--accent); }
+.nav .home { font-weight: 650; color: var(--fg); letter-spacing: -0.01em; }
+.nav .spacer { flex: 1; }
+
+.crumb {
+  font-size: 13px;
+  color: var(--fg-faint);
+  margin: 22px 0 10px;
+  font-family: var(--mono);
+}
+.crumb a { color: var(--fg-faint); text-decoration: none; }
+.crumb a:hover { color: var(--accent); }
+
+/* ---------- 排版 ---------- */
+h1 {
+  font-size: 30px;
+  line-height: 1.3;
+  letter-spacing: -0.02em;
+  margin: 8px 0 6px;
+  font-weight: 680;
+}
+h2 {
+  font-size: 21px;
+  letter-spacing: -0.01em;
+  margin: 52px 0 14px;
+  padding-top: 20px;
+  border-top: 1px solid var(--line-soft);
+  font-weight: 650;
+}
+h3 { font-size: 16.5px; margin: 30px 0 10px; font-weight: 650; }
+h4 { font-size: 15px; margin: 22px 0 8px; font-weight: 650; color: var(--fg-mute); }
+
+.lede {
+  font-size: 17.5px;
+  color: var(--fg-mute);
+  line-height: 1.7;
+  margin: 0 0 34px;
+}
+
+p { margin: 14px 0; }
+a { color: var(--accent); text-decoration-thickness: 1px; text-underline-offset: 2px; }
+strong { font-weight: 650; }
+hr { border: 0; border-top: 1px solid var(--line-soft); margin: 40px 0; }
+
+ul, ol { padding-left: 22px; }
+li { margin: 7px 0; }
+li::marker { color: var(--fg-faint); }
+
+/* ---------- 代码 ---------- */
+code {
+  font-family: var(--mono);
+  font-size: 0.875em;
+  background: var(--bg-code);
+  padding: 2px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--line-soft);
+}
+pre {
+  background: var(--bg-code);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  overflow-x: auto;
+  font-size: 13px;
+  line-height: 1.6;
+}
+pre code { background: none; border: 0; padding: 0; font-size: inherit; }
+
+/* 文件路径引用 */
+.src {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  color: var(--fg-faint);
+  display: block;
+  margin: -6px 0 12px;
+}
+.src::before { content: "› "; }
+
+/* ---------- 表格 ---------- */
+.tw { overflow-x: auto; margin: 20px 0; }
+table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 14.5px;
+  line-height: 1.6;
+}
+th, td {
+  text-align: left;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line-soft);
+  vertical-align: top;
+}
+th {
+  font-weight: 650;
+  font-size: 13px;
+  color: var(--fg-mute);
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+tbody tr:last-child td { border-bottom: 0; }
+
+/* ---------- 卡片网格（首页 / 索引） ---------- */
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 12px;
+  margin: 24px 0;
+}
+.card {
+  display: block;
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  text-decoration: none;
+  color: inherit;
+  background: var(--bg);
+  transition: border-color .15s, transform .15s;
+}
+.card:hover { border-color: var(--accent); transform: translateY(-1px); }
+.card .n {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--fg-faint);
+  letter-spacing: .04em;
+}
+.card .t { font-weight: 650; margin: 3px 0 5px; font-size: 15.5px; letter-spacing: -0.01em; }
+.card .d { font-size: 13.5px; color: var(--fg-mute); line-height: 1.55; }
+
+/* ---------- 项目标记（ClaudeCode / Codex） ---------- */
+.tag {
+  display: inline-block;
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  letter-spacing: .03em;
+  vertical-align: 1px;
+  white-space: nowrap;
+}
+.tag-cc { background: var(--cc-soft); color: var(--cc); border: 1px solid color-mix(in srgb, var(--cc) 25%, transparent); }
+.tag-cx { background: var(--cx-soft); color: var(--cx); border: 1px solid color-mix(in srgb, var(--cx) 25%, transparent); }
+
+/* 双栏对照 */
+.vs { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin: 22px 0; }
+.vs > div {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  font-size: 14.5px;
+  background: var(--bg-soft);
+  min-width: 0; /* 允许网格子项收缩，否则内部宽 pre 会撑爆整页 */
+}
+.vs pre { max-width: 100%; }
+.vs h4 { margin: 0 0 8px; font-size: 13px; }
+.vs .cc { border-left: 3px solid var(--cc); }
+.vs .cx { border-left: 3px solid var(--cx); }
+@media (max-width: 700px) { .vs { grid-template-columns: 1fr; } }
+
+/* ---------- 提示块 ---------- */
+.note, .key {
+  border-radius: var(--radius);
+  padding: 14px 18px;
+  margin: 22px 0;
+  font-size: 15px;
+  line-height: 1.7;
+}
+.note { background: var(--bg-soft); border: 1px solid var(--line); }
+.key { background: var(--accent-soft); border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent); }
+.key .l {
+  display: block;
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: .07em;
+  color: var(--accent);
+  margin-bottom: 5px;
+  font-weight: 600;
+}
+.note > :first-child, .key > :first-child { margin-top: 0; }
+.note > :last-child, .key > :last-child { margin-bottom: 0; }
+
+/* ---------- 图（内联 SVG） ---------- */
+figure { margin: 26px 0; }
+figure svg { display: block; max-width: 100%; height: auto; margin: 0 auto; }
+figcaption {
+  text-align: center;
+  font-size: 13px;
+  color: var(--fg-faint);
+  margin-top: 10px;
+}
+svg text { font-family: var(--sans); }
+svg .mono { font-family: var(--mono); }
+
+/* SVG 主题类：画图只用这些类，不要写死颜色，否则暗色模式会瞎 */
+svg .box     { fill: var(--bg-soft); stroke: var(--line); stroke-width: 1; }
+svg .box-cc  { fill: var(--cc-soft); stroke: var(--cc); stroke-width: 1; }
+svg .box-cx  { fill: var(--cx-soft); stroke: var(--cx); stroke-width: 1; }
+svg .box-hi  { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1; }
+svg .lbl     { fill: var(--fg); font-size: 12.5px; }
+svg .lbl-cc  { fill: var(--cc); font-size: 12.5px; }
+svg .lbl-cx  { fill: var(--cx); font-size: 12.5px; }
+svg .lbl-hi  { fill: var(--accent); font-size: 12.5px; }
+svg .cap     { fill: var(--fg-faint); font-size: 11.5px; }
+svg .arrow   { fill: none; stroke: var(--fg-faint); stroke-width: 1.2; }
+svg .dashed  { stroke-dasharray: 4 3; }
+svg .ahead   { fill: var(--fg-faint); stroke: none; }
+
+/* ---------- 页脚 / 关系链接（graph 感） ---------- */
+.rel {
+  margin-top: 60px;
+  padding-top: 20px;
+  border-top: 1px solid var(--line);
+}
+.rel h4 { margin: 0 0 10px; font-size: 12px; letter-spacing: .06em; text-transform: uppercase; color: var(--fg-faint); }
+.rel ul { list-style: none; padding: 0; margin: 0; display: flex; flex-wrap: wrap; gap: 8px; }
+.rel li { margin: 0; }
+.rel a {
+  display: inline-block;
+  font-size: 13px;
+  padding: 5px 11px;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  text-decoration: none;
+  color: var(--fg-mute);
+  background: var(--bg-soft);
+}
+.rel a:hover { border-color: var(--accent); color: var(--accent); }
+
+.foot {
+  margin-top: 50px;
+  padding-top: 18px;
+  border-top: 1px solid var(--line-soft);
+  font-size: 12.5px;
+  color: var(--fg-faint);
+}
+.foot a { color: var(--fg-faint); }

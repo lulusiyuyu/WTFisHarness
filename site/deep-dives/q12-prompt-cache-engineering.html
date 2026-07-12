@@ -1,0 +1,1668 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>为了不重算几万 token，harness 做了多少事 · WTFisHarness</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<div class="wrap">
+
+  <nav class="nav">
+    <a href="../index.html" class="home">WTFisHarness</a>
+    <a href="../index.html#foundations">前置知识</a>
+    <a href="../index.html#concepts">九大组件</a>
+    <a href="../index.html#deep">专项深挖</a>
+    <a href="../graph.html">关系图</a>
+    <span class="spacer"></span>
+    <a href="https://github.com/Rito-w/ClaudeCode">ClaudeCode</a>
+    <a href="https://github.com/openai/codex">Codex</a>
+  </nav>
+
+  <div class="crumb"><a href="../index.html#deep">专项深挖</a> / q12 · prompt-cache-engineering</div>
+
+  <h1>为了不重算几万 token，harness 做了多少事</h1>
+
+  <p class="lede">每一轮对话都把整段历史重新发一遍，听起来蠢得离谱。但真正的账不是算在带宽上——几十万字节的上传，对今天的网络来说不值一提。账算在服务端：那几万个 token 要不要重新过一遍模型？围绕"让请求的前缀保持字节级稳定"这一个目标，ClaudeCode 做了一整套工程：把开头那段固定的说明文字（system prompt）切成好几个缓存层、把缓存的存活时间（TTL）在会话开始时就锁死、把工具说明书的字节冻结住，最后还写了一个缓存击穿诊断器，会在你的临时目录里生成一份 diff 告诉你"是哪几个字节害你多花了钱"。这一页把这套工程拆开。</p>
+
+  <div class="key">
+    <span class="l">核心回答</span>
+    <p><strong>一切都源于一条规则：prompt cache 是严格前缀匹配，匹配顺序是 <code>tools → system → messages</code>。</strong>于是整个上下文设计变成了一道排序题——<strong>最稳定、最贵的内容放最前面，最易变的放最后面。</strong>CLAUDE.md 为什么不放进 system？因为它天天变，放前面会天天击穿缓存。MCP 工具（用户自己接进来的第三方外挂工具，下面的名词框马上解释）为什么要延迟加载？因为 tools 是最靠前的一层，动它代价最大。</p>
+    <p>两家的哲学在这里分岔：<strong>ClaudeCode 是显式控制</strong>——自己在请求里打<strong>缓存断点</strong>（字段名 <code>cache_control</code>，意思是"从头一直缓存到这一块为止"）、给每一块内容标一档<strong>缓存共享范围</strong>（字段名 <code>scope</code>，意思是"这份缓存能给多大范围的人共用"）、把缓存的<strong>存活时间</strong>（TTL）定死、把易变的东西在会话开始时全部冻结、甚至直接编辑服务端的缓存视图，还配了个诊断器；<strong>Codex 是自动匹配</strong>——只负责让前缀保持稳定，再带一个 <code>prompt_cache_key</code> 做路由，剩下交给服务端。<strong>刚出现的这几个字段，下面的名词框会一次性交代清楚。</strong></p>
+  </div>
+
+  <div class="note">
+    <p><strong>四个词是全页的地基，先钉死。</strong></p>
+    <p><strong>token</strong>：模型不按字符读文本，也不完全按单词读，它按 token 读——一段文本进模型之前，先被切成一小块一小块，每块换成一个整数编号，模型真正吃进去的是这串整数。所以 <strong>token 是文本的计量单位，也是计费和计算的单位</strong>：说"这段内容有 5,000 个 token"，就是说它被切成了 5,000 块，模型得挨个处理这 5,000 块。量级上有个够用的粗估：<strong>英文大约 4 个字符算 1 个 token，中文大约 1 个汉字算 1 个 token。</strong>所以本页反复出现的"~11K token 的工具块"，粗略相当于四万多个英文字符——一份几十页的说明书那么厚。完整解释见 <a href="../foundations/f2-how-llm-is-called.html">前置2 · 一次 LLM 调用长什么样</a>。</p>
+    <p><strong>system prompt</strong>：每次请求最前面那段固定的说明文字——告诉模型它是谁、要守哪些规矩、当前工作目录在哪。它不是用户打出来的话，而是 harness 自己拼进去的（一次请求里 system / user / assistant 三种角色的分工见 <a href="../foundations/f2-how-llm-is-called.html">前置2</a>）。<br><strong>顺带把一个叫法差异先交代掉，免得读到 §8 时撞车：</strong>"system"是 Anthropic 接口里的叫法；OpenAI 新一代的 Responses 接口<strong>把同一个角色改名叫了 <code>developer</code></strong>。<strong>它不是第四种角色，就是 system 换了个名字</strong>——都指"由开发者写死的、优先级高于用户发言的那类指令"。§8 的 Codex 代码里会看到 <code>role: 'developer'</code>，到时候不用愣。</p>
+    <p><strong>TTL（time to live，存活时间）</strong>：服务端把这份缓存留多久。过了这个时间，缓存就被丢掉；下一次请求哪怕一个字节都没改，也得从头重算。这个 API 的默认 TTL 是 5 分钟，满足条件时可以升到 1 小时——§4.2 整节都在跟这个数字较劲。</p>
+    <p><strong>MCP（Model Context Protocol）</strong>：一个"工具外挂"标准。第三方可以写一个 MCP <strong>server</strong>——说白了就是一个普通进程，通过标准输入输出跟 harness 通信——里面装着若干工具（查数据库、调公司内部 API……）。harness 启动时把它接进来，这些工具就和内置的 Bash、Read 一样，出现在发给模型的 tools 数组里。<strong>关键的一点：接哪些 MCP server 是用户自己在配置文件里写的，所以每个人的工具列表都不一样。</strong>这一条是本页好几处论证的前提，请记住。展开见 <a href="../foundations/f4-two-architectures.html">前置4 · 两个架构地图</a>。</p>
+  </div>
+
+  <div class="note">
+    <p><strong>还有几个词，全页都在用，也一次说清楚。</strong></p>
+    <p><strong>schema（结构规范）</strong>：一个工具能接受哪些参数、每个参数是什么类型、哪些必填——这套"参数长什么样"的说明书，就是这个工具的 <strong><code>input_schema</code></strong>。相当于把一个函数的参数列表和类型写成一段 JSON，跟着工具一起发给模型，模型照着它填参数。所以本页反复说的<strong>"工具 schema"</strong>，指的就是随每个工具发出去的那一坨 JSON 文本：<strong>工具名 + 一段自然语言描述 + 参数结构</strong>。它是纯文本——改一个字段名、给描述添一个逗号、甚至只是把两个参数换了个先后，字节就变了。这一点是整章的引信。</p>
+    <p><strong>content block（内容块）</strong>：一条消息的 <code>content</code> 字段<strong>不是一段字符串，而是一个数组</strong>；<strong>数组里的每一个元素，就叫一个 block（块）</strong>。一条 user 消息可以同时装着"一段文字"和"一张图片"两个 block；一条 assistant 消息可以同时装着"一段文字"和"一次工具调用"两个 block。每个 block 自带一个 <code>type</code> 字段说明自己是哪一种（<code>text</code> / <code>tool_use</code> / <code>tool_result</code>……）。<strong>所以本页说的"往某条消息里插一个 content block"，意思就是：往那条消息的 <code>content</code> 数组里多塞一个元素——不是新开一条消息。</strong>§5.1 里那行 <code>msg.content[j]</code>，下标取的正是第 j 个 block。消息结构的完整长相见 <a href="../foundations/f2-how-llm-is-called.html">前置2 · 一次 LLM 调用长什么样</a>。</p>
+    <p><strong>tool_use</strong>：模型在回复里发起的一次工具调用——"我要用 Bash，参数是 <code>{ command: 'ls' }</code>"。它只是一个<strong>意图</strong>，真正去执行的是 harness。<strong>tool_result</strong>：harness 执行完之后，把输出塞回对话里的那一条结果。这一来一回的完整长相见 <a href="../foundations/f2-how-llm-is-called.html">前置2 · 一次 LLM 调用长什么样</a>；"模型只产生意图、不产生效果"这条闸门思想见 <a href="../foundations/f1-what-is-agent-harness.html">前置1 · 什么是 harness</a>。</p>
+    <p><strong>cache_control（缓存断点）</strong>：ClaudeCode 在发请求时，可以给某一块内容挂上一个 <code>cache_control</code> 字段。它的意思<strong>不是</strong>"缓存这一块"，而是<strong>"从整个请求的最开头，一直到这一块为止，请把算好的中间结果存下来"</strong>——所以它标出来的是一条<strong>线</strong>（前缀到此为止），不是一个盒子。本页把它口语化地叫作<strong>"缓存断点"</strong>，图 1 里画在最后一条消息上的那个标记就是它；它也是本页出现频率最高的字段名。这个字段里面最多再带两个可选的小字段：</p>
+    <ul>
+      <li><strong><code>ttl</code></strong>：就是上面刚说的存活时间——不写就是默认的 5 分钟，写上 <code>'1h'</code> 就是一小时（§4.2 专门讲它）。</li>
+      <li><strong><code>scope</code>（缓存共享范围）</strong>：这份缓存能<strong>给多大范围的人共用</strong>——是所有 ClaudeCode 用户共用一份，还是只在同一个组织内部共用。现在只要记住"scope 是在说共用范围"就够了，三档的准确定义在 §4.1。</li>
+    </ul>
+    <p>Codex 那一侧<strong>完全不用这个字段</strong>，一个标记都不打，全靠服务端自动去认重复前缀（§7）。</p>
+  </div>
+
+  <div class="note">
+    <p><strong>还有一件事要在开读之前说清楚：本页贴的代码怎么读。</strong>ClaudeCode 是 TypeScript，Codex 是 Rust。<strong>每一段代码后面都紧跟一句"翻译："，把这段代码在干什么用大白话重说一遍</strong>——某一行的语法卡住了完全不必死磕，<strong>跳过代码直接读翻译，结论一个都不会漏</strong>。另外，每一种没见过的写法，都会在它<strong>第一次出现的地方</strong>就地解释（<code>...</code> 展开、<code>=&gt;</code> 匿名函数、Rust 的 <code>||</code> 无参匿名函数、<code>?</code> 提前返回、解构、<code>Option</code>……）。<strong>还有一类坑会当场点破：同一个符号在两种语言里含义完全不同</strong>（问号就是最典型的一个，<code>||</code> 也是）——遇到时会明确提醒"这跟前面那个不是一回事"，免得带着惯性读岔。</p>
+    <p>如果想把这些写法<strong>一次性认全</strong>，而不是零散地遇一个认一个，成套的速览表在 <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · 读这两个项目要认的 TS / Rust 语法</a>。<strong>建议现在就花两分钟扫一遍</strong>：从下一节（§3）开始就一直有 TypeScript 代码，而 §7.2 那段 Rust 是全页密度最高的一块，手边有那张表会顺很多。</p>
+  </div>
+
+  <h2>一、先把账算清楚：省的到底是什么</h2>
+
+  <p>先接上前一个问题。<a href="../deep-dives/q1-context-assembly.html">Q1</a> 讲过一次请求是怎么组装的：把 system、历史消息、工具定义拼成一个大 JSON 发出去。而每一轮新对话，<strong>整段历史都要原封不动地再发一次</strong>——第 21 轮的请求里，装着前 20 轮的全部内容。</p>
+
+  <p>直觉上这里有两笔浪费：</p>
+
+  <div class="tw">
+  <table>
+    <thead><tr><th>浪费</th><th>是什么</th><th>真实代价</th></tr></thead>
+    <tbody>
+      <tr><td><strong>A. 上传字节</strong></td><td>几十万字节的 JSON 重复上传</td><td>几乎可以忽略。这点流量在今天不是问题。</td></tr>
+      <tr><td><strong>B. 重新计算</strong></td><td>服务端要把这几万个 token 重新喂进模型算一遍</td><td><strong>这才是真正的钱和真正的延迟。</strong></td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>要理解 B 为什么贵，需要一点点关于模型怎么读输入的常识（完整版见 <a href="../foundations/f2-how-llm-is-called.html">前置2 · 一次 LLM 调用长什么样</a>）：</p>
+
+  <div class="note">
+    <p><strong>prefill（预填充）</strong>：模型在开始吐字之前，得先把你发过去的<strong>全部输入</strong>读一遍，为每一个 token 算出一堆中间结果并存下来。这堆中间结果通常叫 <strong>KV cache</strong>（键值缓存）——名字里虽然有 cache，但它是模型推理过程中<strong>必然要产生</strong>的中间数据，不是什么可选的优化。</p>
+    <p>关键在于：这个过程的开销跟输入长度成正比（实际还更糟）。你发 5 万个 token 过去，模型就得实打实地算 5 万个 token 的 prefill，然后才能吐出第一个字。</p>
+    <p><strong>prompt cache（提示词缓存）</strong>就是服务端说：如果你这次的输入，<strong>开头那一大段跟上次一模一样</strong>，那我上次算出来的中间结果还留着，直接拿来用，只算你新增的那部分。</p>
+  </div>
+
+  <p>所以：<strong>客户端发的是全量，服务端算的是增量。</strong>这句话是整章的地基。它实现的是<strong>计算层面的增量</strong>，不是网络传输层面的增量。</p>
+
+  <p>而"开头那一大段一模一样"这个条件，苛刻到什么程度呢？苛刻到——<strong>严格前缀匹配，一个字节都不能差，而且必须是从头开始连续相同的那一段。</strong>中间任何一个位置变了，从那个位置往后就全部作废。</p>
+
+  <h3>于是它变成了一道排序题</h3>
+
+  <p>把这条规则和"请求是按固定顺序拼起来的一条长长的 token 流"放在一起，结论就自动出来了：</p>
+
+  <div class="key">
+    <span class="l">整章的中心论点</span>
+    <strong>内容必须按"变化频率"排序：越稳定的越靠前，越易变的越靠后。</strong>因为前面的东西一变，后面全部跟着废掉；而后面的东西变了，前面还能救。<br><br>
+    接下来看到的每一个设计决策——system prompt 为什么被切成好几块、TTL 为什么要锁死、工具 schema 的字节为什么要冻结、MCP 为什么要延迟加载——<strong>全都是这一条规则的推论</strong>。
+  </div>
+
+  <p>Anthropic 的匹配顺序是明确的：<code>tools → system → messages</code>。也就是说，<strong>工具定义排在最前面，比 system prompt 还靠前</strong>。这一点非常反直觉（工具在 JSON 里通常写在最后），但 ClaudeCode 源码里有一句注释把它钉死了——后面 §3 会贴出来。</p>
+
+  <p>下面这张图里会先冒出一个词，先给它一句话定义，读图时就不用停：<strong>beta header</strong>——HTTP 请求头里的一个开关字段（形如 <code>anthropic-beta: 某个特性名</code>），作用是告诉 API"这次请求我要启用某个还在实验阶段的特性"。关键在于，<strong>它也算进缓存键</strong>：多带一个、少带一个，哪怕正文一个字都没改，缓存也可能整条失配。§4.2 会拿它当一整节的主角。</p>
+
+  <figure>
+    <svg viewBox="0 0 860 470" role="img" aria-label="缓存前缀链与四种扰动">
+      <defs>
+        <marker id="q12a1" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
+          <path d="M0,0 L6,3 L0,6 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <text x="20" y="24" class="lbl" font-weight="650">一次请求 = 一条从头到尾的 token 流</text>
+      <text x="20" y="44" class="cap">缓存匹配从最上面开始，一路往下比，第一个不同的地方就是断点</text>
+
+      <!-- 左侧竖轴 -->
+      <line x1="46" y1="70" x2="46" y2="420" class="arrow" marker-end="url(#q12a1)"/>
+      <text x="30" y="100" class="cap" transform="rotate(-90 30 100)">越靠上 = 越稳定 = 越贵 = 一变全废</text>
+
+      <!-- 块 -->
+      <rect x="70" y="70" width="300" height="46" rx="4" class="box-hi"/>
+      <text x="84" y="92" class="lbl-hi mono" font-weight="650">tools[]</text>
+      <text x="84" y="108" class="cap">全部工具的 name / description / schema</text>
+
+      <rect x="70" y="124" width="300" height="40" rx="4" class="box"/>
+      <text x="84" y="142" class="lbl mono">system（静态段）</text>
+      <text x="84" y="157" class="cap">身份、通用规则 —— 跨会话都一样</text>
+
+      <rect x="70" y="172" width="300" height="40" rx="4" class="box"/>
+      <text x="84" y="190" class="lbl mono">system（动态段）</text>
+      <text x="84" y="205" class="cap">cwd、git 分支、环境 —— 每台机器不同</text>
+
+      <rect x="70" y="220" width="300" height="40" rx="4" class="box"/>
+      <text x="84" y="238" class="lbl mono">messages[0] = CLAUDE.md</text>
+      <text x="84" y="253" class="cap">项目规则，用户随时会改</text>
+
+      <rect x="70" y="268" width="300" height="30" rx="4" class="box"/>
+      <text x="84" y="288" class="lbl mono">U1  用户第一句话</text>
+
+      <rect x="70" y="304" width="300" height="30" rx="4" class="box"/>
+      <text x="84" y="324" class="lbl mono">A1 / tool_use / tool_result…</text>
+
+      <rect x="70" y="340" width="300" height="30" rx="4" class="box"/>
+      <text x="84" y="360" class="lbl mono">U2  用户第二句话</text>
+
+      <rect x="70" y="376" width="300" height="34" rx="4" class="box-cc"/>
+      <text x="84" y="397" class="lbl-cc mono">A2  ← cache_control 断点打在这</text>
+
+      <text x="70" y="432" class="cap">（断点的含义：从最开头一直到这一块为止，整段存下来备用）</text>
+
+      <!-- 右侧扰动 -->
+      <text x="440" y="40" class="lbl" font-weight="650">四种扰动，各自从哪一层开始击穿</text>
+
+      <path d="M430 93 L 375 93" class="arrow" marker-end="url(#q12a1)"/>
+      <rect x="435" y="74" width="405" height="38" rx="4" class="box"/>
+      <text x="447" y="90" class="lbl-hi" font-size="12">① 加一个 MCP 工具 / 改一个字段名 / 只是换个顺序</text>
+      <text x="447" y="105" class="cap">→ 从最顶层断。后面全部作废，一个 token 都救不回来</text>
+
+      <path d="M430 146 L 375 146" class="arrow dashed" marker-end="url(#q12a1)"/>
+      <rect x="435" y="122" width="405" height="42" rx="4" class="box"/>
+      <text x="447" y="139" class="lbl-hi" font-size="12">② TTL 从 5m 翻成 1h / 多带一个 beta header</text>
+      <text x="447" y="154" class="cap">→ 文本一个字没改，缓存配置变了，照样可能整条作废</text>
+
+      <path d="M430 240 L 375 240" class="arrow" marker-end="url(#q12a1)"/>
+      <rect x="435" y="220" width="405" height="40" rx="4" class="box"/>
+      <text x="447" y="237" class="lbl-hi" font-size="12">③ 改了 CLAUDE.md</text>
+      <text x="447" y="252" class="cap">→ tools 和 system 还能命中；从这里往下全部重算</text>
+
+      <path d="M430 330 L 375 330" class="arrow" marker-end="url(#q12a1)"/>
+      <rect x="435" y="300" width="405" height="56" rx="4" class="box"/>
+      <text x="447" y="318" class="lbl-hi" font-size="12">④ autocompact（把旧历史压成一段摘要）</text>
+      <text x="447" y="333" class="cap">→ 这是一次历史重写，不是往后追加。</text>
+      <text x="447" y="348" class="cap">　 摘要本身成为新的缓存起点，旧的消息前缀基本报废</text>
+
+      <rect x="435" y="376" width="405" height="46" rx="4" class="box-cx"/>
+      <text x="447" y="394" class="lbl-cx" font-size="12" font-weight="650">正常追加（U3、工具结果…）</text>
+      <text x="447" y="410" class="cap">→ 只在最后面加东西，前面全部命中。这是唯一"便宜"的变化方式</text>
+    </svg>
+    <figcaption>图 1：一条前缀链，四种扰动。整章要讲的所有工程，都是为了让请求尽量落在最下面那个绿色的框里。</figcaption>
+  </figure>
+
+  <h2>二、清场：四种东西都被叫做"缓存"</h2>
+
+  <p>在往下钻之前必须先清场。这两个项目里至少有四类完全不同的东西都被叫做缓存，混起来会寸步难行：</p>
+
+  <div class="tw">
+  <table>
+    <thead><tr><th>#</th><th>名字</th><th>是什么</th><th>省的是什么</th></tr></thead>
+    <tbody>
+      <tr>
+        <td>1</td>
+        <td><strong>Prompt / KV prefix cache</strong></td>
+        <td>重复的前缀不重新 prefill</td>
+        <td><strong>模型算力</strong>（也就是钱和首字延迟）</td>
+      </tr>
+      <tr>
+        <td>2</td>
+        <td><strong>Response continuation state</strong><br><span class="src">previous_response_id</span></td>
+        <td>服务端还记得上一次 response 的状态，客户端只发新增的部分</td>
+        <td>网络传输 + 服务端状态重建</td>
+      </tr>
+      <tr>
+        <td>3</td>
+        <td><strong>Transport cache</strong></td>
+        <td>复用已经建好的 WebSocket / TLS 连接；以及<strong>粘性路由</strong>。<br><br><strong>粘性路由，三句话讲完：</strong><br>① 服务端不是一台机器，是一大片机器。<br>② 所谓"粘性"，就是让<strong>同一个会话的连续请求，尽量落到同一台机器上</strong>。<br>③ 为什么非要粘：要复用的那些东西（连接、缓存、状态）<strong>就躺在那一台机器的内存里</strong>——换一台，等于白跑一趟。<br><br>Codex 具体是怎么"粘"住的，§7.2 末尾会看到。</td>
+        <td>建连的握手延迟</td>
+      </tr>
+      <tr>
+        <td>4</td>
+        <td><strong>Local state cache</strong></td>
+        <td>内存里的消息数组、本地 JSONL、SQLite、函数结果记忆化</td>
+        <td>本地磁盘 IO / 重复计算</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>只有第 1 类跟"模型少算几万 token"有关，也是本章的主角。剩下三类在别处很有用，但它们<strong>一点算力都省不了</strong>。</p>
+
+  <div class="note">
+    <p><strong>两个必须掰开的误解：</strong></p>
+    <p><strong>"我本地 SQLite 里还查得到三个月前那条消息" ≠ "模型的 KV cache 还在"。</strong>本地历史可以存几个月；服务端的 prompt cache 默认几分钟就淘汰了。这是两个完全不相干的存储。</p>
+    <p><strong>"WebSocket 连接还活着" ≠ "缓存会命中"。</strong>三者可以同时发生，也可以分别失效。</p>
+    <p>举个具体的场景，慢慢拆：<strong>你这一轮新接进来一个 MCP 工具</strong>（比如刚在配置里加了一个数据库 server），<strong>而网络连接从头到尾没断过</strong>。发生的事情是——工具列表变了，但连接没变。于是上面那三样东西的下场完全不同：</p>
+    <ul>
+      <li><strong>第 3 类（连接）：还能用。</strong>建连接跟发什么内容没关系，所以这条 TCP/WebSocket 通道继续复用，省掉一次握手。</li>
+      <li><strong>第 2 类（<code>previous_response_id</code> 增量）：直接作废。</strong>这条路的前提是"这次请求除了新增几条消息，别的字段一个都没变"。工具列表变了，前提破了，只能老老实实把完整请求重发一遍（§7.2 会看到 Codex 是怎么一个字段一个字段检查这件事的）。</li>
+      <li><strong>第 1 类（prompt cache）：几乎全废。</strong>完整请求发出去之后，服务端从头开始逐字节比对，比到工具定义那里就发现不一样了——而工具定义正好排在<strong>最前面</strong>（下一节详述）。前面没多少东西可命中，后面的全部作废。</li>
+    </ul>
+    <p>一句话：<strong>省了握手，赔了算力。</strong>而算力才是钱。</p>
+  </div>
+
+  <div class="note">
+    <p><strong>还有一层措辞上的严谨：</strong>对客户端公开的契约叫 <strong>prompt cache</strong>。底层到底是不是标准 Transformer 的 KV 张量、怎么分片、怎么淘汰，属于服务端实现细节，两家都没有把一个"可操作的 KV cache 对象"交给命令行工具。本页凡是说"缓存命中"，说的都是<strong>可观测到的那个契约</strong>：响应里回来的 <code>cache_read_input_tokens</code>（ClaudeCode）/ <code>cached_input_tokens</code>（Codex）变大了。</p>
+    <span class="src">claudecode-src/src/cost-tracker.ts:268-269 · codex-src/codex-rs/exec/src/exec_events.rs:65</span>
+  </div>
+
+  <h2>三、tools 是最靠前的一层——所以最不能碰</h2>
+
+  <p>先讲清楚这件最反直觉的事，因为后面一半的设计都跟它有关。</p>
+
+  <p>ClaudeCode 有一个专门的模块，只做一件事：<strong>把渲染好的工具 schema 在会话开始时冻结住</strong>。文件只有 26 行，但开头的注释是整个项目里关于缓存最直白的一段话：</p>
+
+  <pre><code>// Session-scoped cache of rendered tool schemas. Tool schemas render at server
+// position 2 (before system prompt), so any byte-level change busts the entire
+// ~11K-token tool block AND everything downstream. GrowthBook gate flips
+// (tengu_tool_pear, tengu_fgts), MCP reconnects, or dynamic content in
+// tool.prompt() all cause this churn. Memoizing per-session locks the schema
+// bytes at first render — mid-session GB refreshes no longer bust the cache.</code></pre>
+  <span class="src">claudecode-src/src/utils/toolSchemaCache.ts:3-8</span>
+
+  <p>逐句拆：</p>
+
+  <ul>
+    <li><strong>"Tool schemas render at server position 2 (before system prompt)"</strong>——工具定义在服务端被渲染到<strong>第 2 个位置，在 system prompt 之前</strong>。这句话直接坐实了 <code>tools → system → messages</code> 这个顺序，而且是从客户端源码注释里说出来的。</li>
+    <li><strong>"any byte-level change busts the entire ~11K-token tool block AND everything downstream"</strong>——任何一个字节的变化，都会打掉整个 <strong>约 11,000 token</strong> 的工具块，<strong>以及它后面的一切</strong>。这个"~11K"是本页第一个确切数字：工具定义本身就有一万多个 token，而且它坐在最前面。</li>
+    <li><strong>"GrowthBook gate flips … MCP reconnects, or dynamic content in tool.prompt() all cause this churn"</strong>——三个真实的抖动来源。GrowthBook 是他们的远程功能开关服务（一个后台配置，进程运行中会自动刷新）；MCP server 断线重连会让工具列表变一下；有些工具的描述文本是动态生成的（比如列出当前可用的 agent），内容会随时变。</li>
+    <li><strong>"Memoizing per-session locks the schema bytes at first render"</strong>——解法：<strong>第一次渲染出来是什么字节，这一整个会话就一直是什么字节。</strong>（memoize = 记忆化，把函数第一次的返回值存下来，以后同样的入参直接返回旧值，不再重算。）</li>
+  </ul>
+
+  <p>这个缓存本身就是一个字典：</p>
+
+  <pre><code>const TOOL_SCHEMA_CACHE = new Map&lt;string, CachedSchema&gt;()</code></pre>
+  <span class="src">claudecode-src/src/utils/toolSchemaCache.ts:18</span>
+
+  <p>（<code>Map</code> 就是 JS/TS 的<strong>字典</strong>：一个键对一个值，按键去查。尖括号里那两个类型是在说明"<strong>键是字符串，值是一份渲染好的 schema</strong>"。）</p>
+
+  <p>调用方在渲染每个工具时先查它，查不到才真去渲染，渲染完塞回去：</p>
+
+  <pre><code>// Session-stable base schema: name, description, input_schema, strict,
+// eager_input_streaming. These are computed once per session and cached to
+// prevent mid-session GrowthBook flips (tengu_tool_pear, tengu_fgts) or
+// tool.prompt() drift from churning the serialized tool array bytes.
+const cacheKey = 'inputJSONSchema' in tool &amp;&amp; tool.inputJSONSchema
+  ? `${tool.name}:${jsonStringify(tool.inputJSONSchema)}`
+  : tool.name
+const cache = getToolSchemaCache()
+let base = cache.get(cacheKey)
+if (!base) { /* …真正渲染… */ cache.set(cacheKey, base) }</code></pre>
+  <span class="src">claudecode-src/src/utils/api.ts:136-152, 208</span>
+
+  <p>这段里有三处写法先认掉，本页后面还会撞见：</p>
+
+  <ul>
+    <li><code>'inputJSONSchema' in tool</code> —— <code>in</code> 是在问一个问题：<strong>"这个对象上到底有没有一个叫这个名字的字段？"</strong>有就是 true，没有就是 false。（后面 <code>!('defer_loading' in t &amp;&amp; t.defer_loading)</code> 那一行也是同一个 <code>in</code>。）</li>
+    <li><code>条件 ? A : B</code> —— 三目运算：<strong>条件成立取 A，不成立取 B</strong>。</li>
+    <li><strong>反引号字符串</strong> <code>`${tool.name}:${jsonStringify(...)}`</code> —— 用反引号（不是引号）包起来的文本里，凡是写成 <code>${…}</code> 的地方，<strong>都会被替换成花括号里那个表达式的值</strong>。所以这一句就是一次拼接，等价于 <code>tool.name + ':' + jsonStringify(...)</code>。</li>
+  </ul>
+
+  <p>翻译：<strong>字典的键就是工具名</strong>（如果这个工具自带了一份 <code>inputJSONSchema</code>，就把这份 schema 的 JSON 文本也拼进键里——换了 schema 就换一份缓存，不会张冠李戴）。<strong>查得到就直接用第一次渲染出来的那份字节，查不到才真去渲染，渲染完存回字典。</strong></p>
+
+  <div class="note">
+    <p><strong>这里有个撞名，先拆开，否则后面越读越糊涂：<code>inputJSONSchema</code> 和开头名词框里那个 <code>input_schema</code>，不是同一个东西。</strong></p>
+    <p><strong><code>input_schema</code> 是真正发出去的那个字段名。</strong>请求 JSON 里，每个工具都带着一个叫 <code>input_schema</code> 的字段，里面装着这个工具的参数结构，模型看到的就是它。<br>——顺便把一个后面还要用的词定义掉：<strong>线格式（wire format）</strong>，指的就是<strong>一份数据真正发到网络上时的样子：序列化成 JSON 之后，实际出现的字段名和结构</strong>。它和"内存里那个对象长什么样"是两回事：内存里的字段可以随便叫，但只有线格式里的字段名才是客户端和服务端约定好的、双方都认的东西。<code>input_schema</code> 就是一个线格式字段。</p>
+    <p><strong><code>inputJSONSchema</code> 则是 ClaudeCode 内部工具对象上的一个属性名，它不会以这个名字发出去。</strong>区别在于参数结构是<strong>从哪儿来的</strong>：内置工具是用代码声明参数结构的，发请求前才把它转换成 JSON Schema；而 MCP 工具的参数结构是第三方 server 直接给过来的一份<strong>现成的 JSON Schema</strong>，没什么可转换的，于是原样挂在 <code>inputJSONSchema</code> 这个属性上。源码里的类型定义写得很直白：<em>"Type for MCP tools that can specify their input schema directly in JSON Schema format rather than converting from Zod schema"</em>。<span class="src">claudecode-src/src/Tool.ts:394-397</span></p>
+    <p>这句注释里冒出来一个词，<strong>就地交代掉：Zod 是 TypeScript 生态里一个很常用的参数校验库</strong>。用法大致是：用一小段代码声明"这个参数是字符串、那个是数字、这两个必填"，声明完之后，它既能在运行时帮你检查传进来的值合不合规，也能把这套声明<strong>自动导出成一份 JSON Schema</strong>。<br>所以 <em>"rather than converting from Zod schema"</em> 那半句的意思是：<strong>内置工具走的是"先用 Zod 声明参数，发请求前再转成 JSON Schema"这条路；而这类 MCP 工具跳过了转换这一步——第三方 server 交过来的本来就是一份 JSON Schema，直接用即可。</strong></p>
+    <p>所以上面那段代码是在说：<strong>拼字典键的时候，如果这个工具自带了现成的 schema，就把这份 schema 的文本一并拼进键里。</strong>为什么非这么做不可？注释里记着一次真实事故：</p>
+    <pre><code>// Cache key includes inputJSONSchema when present. StructuredOutput instances
+// share the name 'StructuredOutput' but carry different schemas per workflow
+// call — name-only keying returned a stale schema (5.4% → 51% err rate, see
+// PR#25424). MCP tools also set inputJSONSchema but each has a stable schema,
+// so including it preserves their GB-flip cache stability.</code></pre>
+    <span class="src">claudecode-src/src/utils/api.ts:142-146</span>
+    <p>有一类叫 <code>StructuredOutput</code> 的工具，<strong>名字全都一样，但每次调用带的参数结构不一样</strong>。当初只拿工具名当字典键，结果第二次调用查到了第一次那份 schema——<strong>发给模型的参数说明书是错的，错误率从 5.4% 飙到 51%</strong>。把 schema 文本也拼进键里，才算堵上。<strong>一个"顺手加速"的缓存，键设计错了就是这个下场。</strong></p>
+    <p>一句话收尾：两个名字长得像，<strong>一个在线格式里（发出去的 <code>input_schema</code>），一个在内部实现里（<code>inputJSONSchema</code>）</strong>，看见别慌。</p>
+  </div>
+
+  <p><strong>注意这里的取舍</strong>：为了保住缓存，他们宁可让"工具描述已经在后台更新了"这件事在本次会话里<strong>不生效</strong>。功能新鲜度让位于字节稳定性。这不是偷懒，是明码标价的权衡——毕竟代价是每次抖动 11,000 token 起步。</p>
+
+  <h3>推论 1：新工具要加在缓存标记的后面</h3>
+
+  <p>ClaudeCode 有个叫 advisor 的<strong>服务端工具</strong>，用 <code>/advisor</code> 可以开关。（<strong>服务端工具</strong>：真正干活的是服务端，客户端不需要实现它，只需要<strong>在 tools 数组里声明"有这么个工具"</strong>——注意，声明本身照样是文本、照样占字节、照样躺在前缀链上，所以它一样会击穿缓存。）开关一个工具，本来是最典型的"打碎工具前缀"操作。他们的处理是：</p>
+
+  <pre><code>if (advisorModel) {
+  // Server tools must be in the tools array by API contract. Appended after
+  // toolSchemas (which carries the cache_control marker) so toggling /advisor
+  // only churns the small suffix, not the cached prefix.
+  extraToolSchemas.push({
+    type: 'advisor_20260301',
+    name: 'advisor',
+    model: advisorModel,
+  })
+}
+const allTools = [...toolSchemas, ...extraToolSchemas]</code></pre>
+  <span class="src">claudecode-src/src/services/api/claude.ts:1386-1396</span>
+
+  <p>最后一行的<strong>三个点</strong>先解释掉，本页后面还会撞见好几次：<code>[...a, ...b]</code> 叫<strong>展开</strong>（spread）。它的意思是——<strong>新建一个数组，先把 <code>a</code> 里的元素挨个摊进去，再把 <code>b</code> 里的元素挨个摊进去</strong>。效果就是把两个数组首尾接起来（相当于 Python 里的 <code>a + b</code>），而不是把 <code>a</code> 和 <code>b</code> 本身当成两个元素塞进去。<strong>注意里面的先后顺序：<code>toolSchemas</code> 的元素全部排在前，<code>extraToolSchemas</code> 的排在后——这个先后就是这行代码的全部重点。</strong></p>
+
+  <p>翻译：工具数组里，前半段是那些稳定的内置工具，缓存标记打在这一段的末尾；advisor 被<strong>追加在标记之后</strong>。于是开关 advisor 只会扰动标记后面那一小截尾巴，前面那一大块（约 11K token）依然命中。</p>
+
+  <p>（这里的"缓存标记"，就是代码注释里那个 <code>cache_control</code>，也就是开头名词框里说的<strong>缓存断点</strong>：挂在某块内容上，等于对服务端说"从最开头一直到这一块为止，请把算好的中间结果存下来"。图 1 里画在 A2 那一格上的标记就是它，后面 §4 会反复见到。）</p>
+
+  <p><strong>同一个数组内部还要分"缓存边界之前"和"缓存边界之后"</strong>——这就是这套工程的精细度。</p>
+
+  <h3>推论 2：MCP 延迟加载的真正动机</h3>
+
+  <p>先把 MCP 那条性质重新摆到台面上，因为整个推论都架在它上面：<strong>MCP 工具是用户自己在配置文件里接进来的外挂工具，所以张三的工具列表和李四的工具列表天然不一样</strong>——你装了个查内部数据库的 server，别人可能一个都没装。而内置的 Bash、Read、Edit 是所有人都一样的。记住这个对比，下面这段代码就好懂了。</p>
+
+  <p><a href="../deep-dives/q2-tool-schema-wire.html">Q2</a> 讲过 <code>defer_loading</code>（延迟加载）：会话启动时不把所有 MCP 工具的 schema 都塞进去，只给一个简介，模型真需要时再去搜。通常的解释是"省 context"。但源码里有一行把更深的动机说破了：</p>
+
+  <pre><code>// MCP tools are per-user → dynamic tool section → can't globally cache.
+// Only gate when an MCP tool will actually render (not defer_loading).
+const needsToolBasedCacheMarker =
+  useGlobalCacheFeature &amp;&amp;
+  filteredTools.some(t =&gt; t.isMcp === true &amp;&amp; !willDefer(t))</code></pre>
+  <span class="src">claudecode-src/src/services/api/claude.ts:1210-1214</span>
+
+  <p>（这里有两个写法要认。<code>t =&gt; 条件</code> 是<strong>匿名函数</strong>：参数叫 <code>t</code>，箭头右边那个表达式的值就是返回值——相当于就地写了一个没起名字的小函数，用完就扔。<strong><code>数组.some(小函数)</code></strong> 则是 JS 数组自带的方法：<strong>把数组里的元素挨个丢进这个小函数，只要有任意一个让它返回 true，<code>some</code> 就返回 true</strong>，一个都没有才返回 false。所以最后那三行读作："功能开关开着，<strong>并且</strong>工具列表里存在至少一个『是 MCP、且不走延迟加载』的工具"。）</p>
+
+  <p>这段话的因果链是这样的：</p>
+
+  <ol>
+    <li>MCP 工具是<strong>每个用户各不相同</strong>的（你配的 server 和别人不一样）。</li>
+    <li>所以一旦有 MCP 工具真的渲染进请求，这个请求就带上了用户私有内容，<strong>不能再用跨用户共享的那档缓存</strong>（下一节讲的 global scope）。</li>
+    <li>但是——<strong>如果这个 MCP 工具是 <code>defer_loading</code> 的，它不算数</strong>（<code>!willDefer(t)</code>）。</li>
+  </ol>
+
+  <p>也就是说：<strong>延迟加载不只是省 context，它还直接决定了你这个会话能不能享受最高档的缓存。</strong>把 MCP 工具挂成 defer，等于把它从"污染源"名单里划掉了。</p>
+
+  <p>还有一个佐证：缓存诊断器在计算工具哈希时，会<strong>特意把 defer_loading 的工具排除掉</strong>：</p>
+
+  <pre><code>// Exclude defer_loading tools from the hash -- the API strips them from the
+// prompt, so they never affect the actual cache key. Including them creates
+// false-positive "tool schemas changed" breaks when tools are discovered or
+// MCP servers reconnect.
+const toolsForCacheDetection = allTools.filter(
+  t =&gt; !('defer_loading' in t &amp;&amp; t.defer_loading),
+)</code></pre>
+  <span class="src">claudecode-src/src/services/api/claude.ts:1460-1467</span>
+
+  <p>"the API strips them from the prompt"——这些工具虽然出现在 <code>tools</code> 数组里，但服务端不会把它们渲染进模型看到的 prompt，所以它们<strong>根本不进入缓存键</strong>。MCP server 断线重连导致工具列表抖动？只要它们是 defer 的，缓存就纹丝不动。</p>
+
+  <h2>四、ClaudeCode 的显式控制：把一切能变的都锁死</h2>
+
+  <h3>4.1 system prompt 被刻意切成缓存层</h3>
+
+  <p>system prompt 不是一大块文本发过去的，它是一个<strong>数组</strong>，每一块可以单独决定要不要缓存、缓存到哪一档。切分的依据是一个<strong>哨兵字符串</strong>（sentinel——一个约定好的、正文里绝不可能自然出现的特殊标记，专门用来当分界线）：</p>
+
+  <pre><code>/**
+ * Boundary marker separating static (cross-org cacheable) content from dynamic content.
+ * Everything BEFORE this marker in the system prompt array can use scope: 'global'.
+ * Everything AFTER contains user/session-specific content and should not be cached.
+ */
+export const SYSTEM_PROMPT_DYNAMIC_BOUNDARY = '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__'</code></pre>
+  <span class="src">claudecode-src/src/constants/prompts.ts:105-115（哨兵在 :573 被插进 system 数组）</span>
+
+  <p>它就是数组里的一个特殊元素，像一道墙：<strong>墙以前的内容是所有人都一样的（身份、通用规则），墙以后的内容是跟你这台机器、这个会话有关的（cwd、git 分支）。</strong>然后 <code>splitSysPromptPrefix()</code> 按这道墙把数组切开，给每一块贴一个"缓存档次"标签：</p>
+
+  <pre><code>export type CacheScope = 'global' | 'org'
+export type SystemPromptBlock = {
+  text: string
+  cacheScope: CacheScope | null   // null = 这一块根本不缓存
+}</code></pre>
+  <span class="src">claudecode-src/src/utils/api.ts:80-84</span>
+
+  <p>这几行是 TypeScript 的<strong>类型声明</strong>，顺手把它的读法定死，后面全靠它：</p>
+
+  <ul>
+    <li><code>type X = { … }</code> 就是<strong>给一个结构起个名字</strong>——里面列出这个结构有哪些字段、每个字段是什么类型。相当于声明一个 struct。</li>
+    <li>字段写成 <code>字段名: 类型</code>——<strong>冒号左边是名字，右边才是类型</strong>。本页所有 TS 代码里的冒号都这么读。所以 <code>text: string</code> 读作"有个字段叫 text，它是字符串"。</li>
+    <li>竖线 <code>|</code> 读作<strong>"或者"</strong>：<code>CacheScope | null</code> 就是"这个字段要么是 <code>CacheScope</code> 那两个取值之一，要么是 <code>null</code>"。<code>'global' | 'org'</code> 同理——这个类型的合法取值<strong>就只有这两个字符串</strong>。</li>
+  </ul>
+
+  <p>这里的 <code>cacheScope</code>，就是开头名词框里预告过的那个 <code>scope</code>（缓存共享范围）。<strong>现在把三档的准确含义补齐</strong>：<code>'global'</code> = <strong>跨组织共享</strong>（所有 ClaudeCode 用户的这段文本都一模一样，服务端可以只存一份，谁来都能命中）；<code>'org'</code> = <strong>组织内共享</strong>（降一档，只在同一个组织/团队内部复用）；<code>null</code> = <strong>这一块根本不缓存</strong>。函数的文档注释直接列出了三条路径：</p>
+
+  <div class="tw">
+  <table>
+    <thead><tr><th>路径</th><th>触发条件</th><th>切出来的块与档次</th></tr></thead>
+    <tbody>
+      <tr>
+        <td><strong>A. Global-cache 模式</strong></td>
+        <td>第一方 API + 找得到哨兵 + 没有会真正渲染的 MCP 工具</td>
+        <td>最多 4 块：<br>attribution header（<code>null</code>）<br>sysprompt 前缀（<code>null</code>）<br><strong>哨兵之前的静态内容（<code>global</code>）</strong><br>哨兵之后的动态内容（<code>null</code>）</td>
+      </tr>
+      <tr>
+        <td><strong>B. 有 MCP 工具真的渲染了</strong></td>
+        <td><code>skipGlobalCacheForSystemPrompt = true</code></td>
+        <td>最多 3 块，降档到 <code>org</code>：<br>attribution header（<code>null</code>）<br>sysprompt 前缀（<code>org</code>）<br>其余全部拼在一起（<code>org</code>）</td>
+      </tr>
+      <tr>
+        <td><strong>C. 默认 / 第三方 provider</strong></td>
+        <td>模型不是从 Anthropic 自家 API 调的（走的是 Bedrock 这类云平台），或者哨兵字符串根本没找到</td>
+        <td>同 B</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+  <span class="src">claudecode-src/src/utils/api.ts:296-320（文档注释）、:321-430（实现）；global 档的开关见 src/utils/betas.ts:227-232，仅 firstParty 可用</span>
+
+  <p>路径 A 和 C 里那两个词，就地解释掉：</p>
+
+  <ul>
+    <li><strong>Bedrock</strong>：<strong>AWS（亚马逊云）的模型托管服务</strong>。同一个 Claude 模型，除了直接从 Anthropic 自家的 API 调，也可以从 AWS 的 Bedrock、或者 Google Cloud 的 Vertex AI 这类云平台上调——不少公司出于合规或采购的原因走的是后面这条线。</li>
+    <li><strong>第一方 API（源码里叫 <code>firstParty</code>）</strong>：就是"直接调 Anthropic 自家那套 API"。Bedrock、Vertex 这些则统称<strong>第三方 provider</strong>。</li>
+  </ul>
+
+  <p>然后是关键的那一句：<strong><code>global</code> 这一档缓存只对第一方 API 开放</strong>（<span class="src">claudecode-src/src/utils/betas.ts:227-232</span>）。道理也直白——<strong>"所有 ClaudeCode 用户共用同一份缓存"这种事，只有 Anthropic 自己的服务端做得到</strong>；请求转手走了别人的云平台，跨用户共享一份缓存就无从谈起，只能退回 <code>org</code> 档。</p>
+
+  <p>表格里冒出来的那两个块名，也就地交代一下——它们是 system 数组最前面的两小块：</p>
+
+  <ul>
+    <li><strong>attribution header（身份署名块）</strong>：名字里带 header，但它<strong>不是 HTTP 请求头</strong>，而是 system 数组里排在最前面的<strong>一行文本</strong>，长这样：<code>x-anthropic-billing-header: cc_version=&lt;版本号.指纹&gt;; cc_entrypoint=&lt;从哪个入口启动的&gt;;</code>。它干的事很简单：<strong>告诉服务端"这次请求来自哪个版本的 ClaudeCode、从哪个入口发出来的"</strong>，服务端拿它做计费归属和路由。<span class="src">claudecode-src/src/constants/system.ts:60-93（getAttributionHeader）</span><br>它的 <code>cacheScope</code> 在三条路径里<strong>永远是 <code>null</code></strong>，原因看一眼内容就明白了：<strong>里面钉着版本号和指纹，每升一次级就变一次。</strong>把缓存边界划在这种东西身上毫无意义。（再强调一遍 <code>null</code> 的确切含义：<strong>不在这一块上打缓存断点</strong>——不是说它不算进前缀。它当然还在那条前缀链上，只是没人会把缓存的边界划在它这儿。）</li>
+    <li><strong>sysprompt 前缀</strong>：紧跟其后的那句固定开场白，原文就是 <code>You are Claude Code, Anthropic's official CLI for Claude.</code>——所有人、所有会话都一样，所以它够格进缓存（<code>org</code> 档）。<span class="src">claudecode-src/src/constants/system.ts:10-18</span></li>
+  </ul>
+
+  <p>最后一步，只有那些 <code>cacheScope</code> 不是 <code>null</code> 的块，才真的挂上 <code>cache_control</code> 字段：</p>
+
+  <pre><code>export function buildSystemPromptBlocks(systemPrompt, enablePromptCaching, options) {
+  // IMPORTANT: Do not add any more blocks for caching or you will get a 400
+  return splitSysPromptPrefix(systemPrompt, {…}).map(block =&gt; ({
+    type: 'text',
+    text: block.text,
+    ...(enablePromptCaching &amp;&amp; block.cacheScope !== null &amp;&amp; {
+      cache_control: getCacheControl({ scope: block.cacheScope, querySource }),
+    }),
+  }))
+}</code></pre>
+  <span class="src">claudecode-src/src/services/api/claude.ts:3213-3237</span>
+
+  <p>代码里那个 <code>querySource</code> 是本页的常客——后面 <code>getCacheControl</code>、<code>should1hCacheTTL</code>、<code>recordPromptState</code>、<code>notifyCacheDeletion</code> 全都要传它，所以在这儿一次性把它定义掉：<strong><code>querySource</code> 标记的是"这次 API 调用是从哪个调用点发出来的"</strong>——是用户正在打字对话的那个主线程，还是某个后台跑的子代理、一次性分叉。<strong>它描述的不是请求的内容，而是请求的身份。</strong></p>
+
+  <p>为什么缓存这一套要处处带着它？因为<strong>不同来路的调用，配不上同一档缓存待遇</strong>。源码里能直接看到的一个取值是 <code>'repl_main_thread'</code>（主对话线程）：§5.1 里那条最贵的 cache editing 路径，准入条件写的就是 <code>querySource === 'repl_main_thread'</code>——<strong>只有主线程配得上</strong>。诊断器（§6）也拿它当 key，分别跟踪每个调用点各自的缓存状态。<span class="src">claudecode-src/src/services/api/claude.ts:1675-1689 · src/services/api/promptCacheBreakDetection.ts:103-107</span></p>
+
+  <p>还有个 JS/TS 的习惯写法，本页后面还会撞见好几次，也先解释一遍：<code>...(条件 &amp;&amp; { 字段: 值 })</code> 的意思是<strong>"条件成立，就把这个字段塞进对象；条件不成立，就什么都不加"</strong>。前面那三个点，就是 §3 见过的<strong>展开</strong>（spread）——只不过<strong>用在数组上是把元素接起来，用在对象上是把字段摊平、铺进外层对象里</strong>。而当条件为假时，右边整体是个 <code>false</code>，展开一个 <code>false</code> 不产生任何字段。</p>
+
+  <p>所以上面这段的效果是：<strong>只有 <code>cacheScope</code> 不为 <code>null</code> 的块，最终才会多出一个 <code>cache_control</code> 字段；其余的块就是干干净净的 <code>{ type, text }</code>。</strong>请记住这个区别——<strong>"某个字段有没有出现"，本身就改变了请求的字节</strong>，下一节整节都在跟这件事较劲。</p>
+
+  <p>那句全大写的注释很有意思：<strong>"再多加一个缓存块，你就会拿到 400"</strong>——API 对一个请求里能有几个缓存断点是有硬上限的。所以断点是稀缺资源，必须精打细算地花。这也解释了为什么 messages 那一层只舍得打<strong>一个</strong>断点（§4.3）。</p>
+
+  <div class="note">
+    <strong>一句话记住这一节：</strong>cwd、环境变量、会话状态这些易变的东西，<strong>绝不能污染前面那段稳定缓存</strong>。哨兵存在的唯一意义，就是保证它们排在后面。<br><br>
+    system 各段的字段级细节（每一段具体写了什么、CLAUDE.md 注入在哪）见 <a href="../deep-dives/q1-context-assembly.html">Q1 · 上下文怎么塞进 LLM</a>，本页只讲"它为什么被切成这样"。
+  </div>
+
+  <h3>4.2 三道锁：把会话里可能变的东西全部冻结</h3>
+
+  <p>这是本章最精彩的部分，也是最能看出工程品味的地方。</p>
+
+  <p>先看一个初看很奇怪的函数。它返回的是每个缓存块上要挂的那个 <code>cache_control</code> 字段：</p>
+
+  <pre><code>export function getCacheControl({ scope, querySource } = {}): {
+  type: 'ephemeral'
+  ttl?: '1h'
+  scope?: CacheScope
+} {
+  return {
+    type: 'ephemeral',
+    ...(should1hCacheTTL(querySource) &amp;&amp; { ttl: '1h' }),
+    ...(scope === 'global' &amp;&amp; { scope }),
+  }
+}</code></pre>
+  <span class="src">claudecode-src/src/services/api/claude.ts:358-374</span>
+
+  <p>这个函数签名有两处写法值得先拆开，光靠猜容易猜歪：</p>
+
+  <ul>
+    <li><strong>返回类型不写在函数名前面，而是写在参数表的后面。</strong>照着这个形状看一遍就清楚了：<br>　<code>function 函数名(参数) : 返回类型 { 函数体 }</code><br>　函数名 → 一对括号（里面装参数）→ 括号收完打一个冒号 → <strong>冒号右边这一段，才是返回类型</strong>。<br>所以上面那一大坨 <code>{ type: 'ephemeral'; ttl?: '1h'; scope?: CacheScope }</code> 不是参数，而是在说<strong>"这个函数会返回一个长这样的对象"</strong>。</li>
+    <li><strong>带问号的字段名</strong>（<code>ttl?</code>、<code>scope?</code>）意思是<strong>"这个字段可以整个不存在"</strong>——记住这一点，它就是这一整节的题眼。<br>（<strong>先打个招呼，免得后面读岔</strong>：§7.2 的 Rust 代码里也会出现问号，但那个问号是<strong>另一回事</strong>，跟"字段可选"毫无关系，到那儿会重新讲。这里的含义别带过去。）</li>
+    <li><strong><code>{ scope, querySource } = {}</code> 是"解构 + 默认值"</strong>，两件事合在一起写：<br>—— <strong>解构</strong>：这个函数只收<strong>一个</strong>参数，是个对象；<code>{ scope, querySource }</code> 的意思是"把传进来那个对象里的 <code>scope</code> 和 <code>querySource</code> 两个字段就地拆出来，当成两个局部变量直接用"，省得一路写 <code>参数.scope</code>。<br>—— <strong><code>= {}</code> 是兜底</strong>：调用方要是<strong>一个参数都不传</strong>，就当他传了个空对象；于是两个变量都是"没有值"，函数照样跑得下去、不会炸。（作用跟默认参数是一回事。）</li>
+  </ul>
+
+  <p>看懂签名，函数体就简单了：又是刚才那个条件展开写法，这次连用两次——<strong><code>ttl</code> 只在够格时才会出现，<code>scope</code> 只在 <code>global</code> 档时才会出现</strong>。不够格的时候，这个字段是<strong>整个不存在</strong>，而不是写成一个空值。</p>
+
+  <p><code>ephemeral</code> = 短暂的，是这个 API 里唯一的缓存类型。默认 TTL（存活时间）是 5 分钟，满足条件时可以升到 1 小时——<strong>缓存存得越久，越不容易因为你去泡了杯咖啡就过期。</strong>那么"满足条件"是什么条件？直觉上应该是每次请求都重新判断一下"这个用户现在有没有资格用 1h TTL"。</p>
+
+  <p>但源码偏偏不这么干：</p>
+
+  <pre><code>// Latch eligibility in bootstrap state for session stability — prevents
+// mid-session overage flips from changing the cache_control TTL, which
+// would bust the server-side prompt cache (~20K tokens per flip).
+let userEligible = getPromptCache1hEligible()
+if (userEligible === null) {
+  userEligible =
+    process.env.USER_TYPE === 'ant' ||
+    (isClaudeAISubscriber() &amp;&amp; !currentLimits.isUsingOverage)
+  setPromptCache1hEligible(userEligible)      // ← 算一次，存进会话状态，此后不再重算
+}
+if (!userEligible) return false</code></pre>
+  <span class="src">claudecode-src/src/services/api/claude.ts:403-413（函数 should1hCacheTTL 见 :393-433）</span>
+
+  <p><strong>为什么要"锁存"（latch）？</strong>因为用户的资格是会中途变的——比如用量超额了（<code>isUsingOverage</code> 从 false 翻成 true）。如果每轮重新判断，那么某一轮请求发出去的字段会突然从：</p>
+
+  <pre><code>cache_control: { type: 'ephemeral' }</code></pre>
+
+  <p>变成：</p>
+
+  <pre><code>cache_control: { type: 'ephemeral', ttl: '1h' }</code></pre>
+
+  <p><strong>文本一个字都没变，但缓存配置变了。</strong>而缓存配置本身也是缓存键的一部分——于是整段前缀失配。注释给出了确切的代价：<strong>~20K tokens per flip</strong>，每翻转一次赔掉约两万个 token 的重算。</p>
+
+  <p>同一个函数里，从 GrowthBook 远程配置读来的 allowlist 也被锁进了会话状态，理由一模一样：</p>
+
+  <pre><code>// Cache allowlist in bootstrap state for session stability — prevents mixed
+// TTLs when GrowthBook's disk cache updates mid-request
+let allowlist = getPromptCache1hAllowlist()
+if (allowlist === null) {
+  const config = getFeatureValue_CACHED_MAY_BE_STALE&lt;{ allowlist?: string[] }&gt;(
+    'tengu_prompt_cache_1h_config', {},
+  )
+  allowlist = config.allowlist ?? []
+  setPromptCache1hAllowlist(allowlist)
+}</code></pre>
+  <span class="src">claudecode-src/src/services/api/claude.ts:415-424</span>
+
+  <p>（三处写法：<code>??</code> 读作<strong>"左边要是没有值，就用右边这个"</strong>，所以 <code>config.allowlist ?? []</code> 是"远程配置里有 allowlist 就用它，没有就用一个空数组"——保证后面拿到的一定是个数组，不必再判空。<code>string[]</code> 读作<strong>"字符串的数组"</strong>——TS 里在一个类型后面加一对方括号，就表示"一串这种东西"。函数名后面尖括号里那坨 <code>&lt;{ allowlist?: string[] }&gt;</code>，是在<strong>提前告诉这个读配置的函数："我要读出来的东西长这样——一个对象，里面可能有个 allowlist 字段，值是一串字符串"</strong>；问号还是老意思：这个字段可以整个不存在。）</p>
+
+  <p><strong>远程配置在你会话进行到一半的时候刷新了</strong>——这是个非常隐蔽的缓存杀手。锁存之后，本次会话认准第一次读到的那份配置。</p>
+
+  <h4>第二道锁：beta header 的 sticky-on</h4>
+
+  <p>beta header（图 1 之前定义过：HTTP 请求头里的那个开关字段，用来向 API 声明"我要启用某个实验特性"）<strong>也是缓存键的一部分</strong>。同样的思路：</p>
+
+  <pre><code>// Sticky-on latches for dynamic beta headers. Each header, once first
+// sent, keeps being sent for the rest of the session so mid-session
+// toggles don't change the server-side cache key and bust ~50-70K tokens.
+// Latches are cleared on /clear and /compact via clearBetaHeaderLatches().</code></pre>
+  <span class="src">claudecode-src/src/services/api/claude.ts:1405-1408</span>
+
+  <p><strong>"once first sent, keeps being sent"</strong>——一旦发过一次，这个会话剩下的每一次请求都继续发，哪怕对应的功能已经关掉了。代价标得清清楚楚：<strong>~50-70K tokens</strong>。</p>
+
+  <p>实际锁存的有好几个（<code>afkHeaderLatched</code>、<code>fastModeHeaderLatched</code>、<code>cacheEditingHeaderLatched</code>），逻辑都是同一个形状：</p>
+
+  <pre><code>let fastModeHeaderLatched = getFastModeHeaderLatched() === true
+if (!fastModeHeaderLatched &amp;&amp; isFastMode) {
+  fastModeHeaderLatched = true
+  setFastModeHeaderLatched(true)     // 单向：只会从 false 变 true，永不回头
+}</code></pre>
+  <span class="src">claudecode-src/src/services/api/claude.ts:1425-1442</span>
+
+  <p>注意最后一句注释：锁只在 <code>/clear</code> 和 <code>/compact</code> 时被清空——<strong>因为那两个时刻缓存本来就要重建，正好趁机换一套新配置。</strong>这个"挑一个反正要赔的时刻去做本来要赔的事"的思路，在下一节还会再出现一次。</p>
+
+  <h4>第三道锁：工具 schema 的字节（§3 已经讲过）</h4>
+
+  <p>三道锁合起来，就是这一节的题眼：</p>
+
+  <figure>
+    <svg viewBox="0 0 860 330" role="img" aria-label="三道锁：会话开始时冻结一切可变的东西">
+      <defs>
+        <marker id="q12a2" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
+          <path d="M0,0 L6,3 L0,6 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <text x="20" y="24" class="lbl" font-weight="650">会话开始的那一刻，把三样东西钉死，此后整个会话不许再动</text>
+
+      <line x1="30" y1="48" x2="830" y2="48" class="arrow dashed"/>
+      <text x="30" y="70" class="cap">会话开始</text>
+      <text x="770" y="70" class="cap">会话结束</text>
+
+      <!-- lock 1 -->
+      <rect x="30" y="86" width="255" height="118" rx="6" class="box-hi"/>
+      <text x="46" y="108" class="lbl-hi" font-weight="650">锁 1 · TTL 与资格</text>
+      <text x="46" y="128" class="cap mono">should1hCacheTTL()</text>
+      <text x="46" y="150" class="lbl" font-size="12">用量超额、远程配置刷新</text>
+      <text x="46" y="168" class="lbl" font-size="12">→ 中途翻转 TTL 5m ⇄ 1h</text>
+      <text x="46" y="192" class="lbl-hi" font-size="13" font-weight="650">不锁的代价：~20K tokens / 次</text>
+
+      <!-- lock 2 -->
+      <rect x="302" y="86" width="255" height="118" rx="6" class="box-hi"/>
+      <text x="318" y="108" class="lbl-hi" font-weight="650">锁 2 · beta headers</text>
+      <text x="318" y="128" class="cap mono">sticky-on latch</text>
+      <text x="318" y="150" class="lbl" font-size="12">功能中途开关</text>
+      <text x="318" y="168" class="lbl" font-size="12">→ 请求头多一个 / 少一个</text>
+      <text x="318" y="192" class="lbl-hi" font-size="13" font-weight="650">不锁的代价：~50-70K tokens</text>
+
+      <!-- lock 3 -->
+      <rect x="574" y="86" width="256" height="118" rx="6" class="box-hi"/>
+      <text x="590" y="108" class="lbl-hi" font-weight="650">锁 3 · 工具 schema 字节</text>
+      <text x="590" y="128" class="cap mono">TOOL_SCHEMA_CACHE</text>
+      <text x="590" y="150" class="lbl" font-size="12">远程开关、MCP 重连、</text>
+      <text x="590" y="168" class="lbl" font-size="12">动态描述文本漂移</text>
+      <text x="590" y="192" class="lbl-hi" font-size="13" font-weight="650">不锁的代价：~11K + 下游全部</text>
+
+      <path d="M158 210 L 158 240" class="arrow" marker-end="url(#q12a2)"/>
+      <path d="M430 210 L 430 240" class="arrow" marker-end="url(#q12a2)"/>
+      <path d="M702 210 L 702 240" class="arrow" marker-end="url(#q12a2)"/>
+
+      <rect x="30" y="246" width="800" height="62" rx="6" class="box-cc"/>
+      <text x="430" y="272" class="lbl-cc" text-anchor="middle" font-weight="650">共同的形状：算一次 → 存进会话状态 → 此后只读，永不重算</text>
+      <text x="430" y="294" class="cap" text-anchor="middle">宁可让新配置在本次会话里不生效，也不让请求的字节在会话中途抖动。锁只在 /clear、/compact 时清空——那两个时刻缓存本来就要重建。</text>
+    </svg>
+    <figcaption>图 2：三道锁。这是"字节稳定性"这条戒律最极端的体现——连一个可选字段的有无都不敢在会话中途改变。</figcaption>
+  </figure>
+
+  <h3>4.3 messages 层：每个请求恰好一个断点</h3>
+
+  <p>断点是稀缺资源（上一节那个 400 错误）。所以在 messages 这一层，规矩非常死：</p>
+
+  <pre><code>const markerIndex = skipCacheWrite ? messages.length - 2 : messages.length - 1</code></pre>
+  <span class="src">claudecode-src/src/services/api/claude.ts:3089（函数 addCacheBreakpoints 见 :3063）</span>
+
+  <p>正常情况下，标记打在<strong>最后一条消息</strong>上（意思是：从头到这一条为止，全都存起来）。多轮下去，这个标记就一路往后挪：</p>
+
+  <pre><code>请求 1:  M0  U1  A1*
+请求 2:  M0  U1  A1  U2  A2*
+请求 3:  M0  U1  A1  U2  A2  U3  A3*
+                                    * = 本轮的缓存断点</code></pre>
+
+  <p>要澄清一个容易误解的地方：<strong>旧缓存不是被"移动"了</strong>，而是每一轮都在写入一段<strong>更长的新前缀</strong>。旧的那段短前缀还在服务端躺着，在 TTL 内仍然可以被分叉、重试这类请求用到。</p>
+
+  <p><code>skipCacheWrite</code> 那个分支是给"发出去就不管了"的分叉请求用的（比如后台跑的一个小分类器）。它把标记挪到<strong>倒数第二条</strong>——因为倒数第二条正好是它和主会话共享的最后一个位置。这样它就<strong>不会把自己那条特有的尾巴写进缓存</strong>去污染主会话。</p>
+
+  <p>而这条规矩的完整注释，是整个代码库里最令人意外的一段：</p>
+
+  <pre><code>// Exactly one message-level cache_control marker per request. Mycro's
+// turn-to-turn eviction (page_manager/index.rs: Index::insert) frees
+// local-attention KV pages at any cached prefix position NOT in
+// cache_store_int_token_boundaries. With two markers the second-to-last
+// position is protected and its locals survive an extra turn even though
+// nothing will ever resume from there — with one marker they're freed
+// immediately. For fire-and-forget forks (skipCacheWrite) we shift the
+// marker to the second-to-last message: that's the last shared-prefix
+// point, so the write is a no-op merge on mycro (entry already exists)
+// and the fork doesn't leave its own tail in the KVCC. Dense pages are
+// refcounted and survive via the new hash either way.</code></pre>
+  <span class="src">claudecode-src/src/services/api/claude.ts:3078-3088</span>
+
+  <p>不用看懂每一个词。要看懂的是<strong>这段话在解释什么</strong>：客户端为什么只打一个标记？<strong>因为服务端的推理引擎在按"页"回收 KV 缓存</strong>——多打一个标记，就会让一个<strong>永远不会有人从那儿续下去</strong>的位置被白白保护起来，多占一轮内存。</p>
+
+  <p>换句话说：<strong>客户端这行代码，是为了配合服务端 GPU 上的内存回收策略而写的。</strong>抽象层被打穿了——一个 TypeScript 命令行工具里的一个索引减一，理由写在服务端推理引擎的页表实现里。</p>
+
+  <div class="note">
+    <strong>⚠ 证据边界。</strong>这段注释里提到的 <code>Mycro</code>、<code>page_manager/index.rs</code>、<code>cache_store_int_token_boundaries</code>、<code>KVCC</code> 都是 <strong>Anthropic 内部服务端组件的名字，从未公开文档化</strong>，无法独立验证。而且本站读的 <code>claudecode-src</code> 是从 npm 的 source map 还原出来的<strong>非官方快照</strong>，不是 Anthropic 官方仓库。<br><br>
+    可以确定的只有：<strong>客户端确实只打一个 message 级断点，且 fire-and-forget 分叉会把它挪到倒数第二条</strong>（这两行代码就在那儿）。至于服务端为什么这样更好，只能引用这段注释的说法，不能当成已证实的服务端行为。
+  </div>
+
+  <h3>4.4 改了 CLAUDE.md 会怎样</h3>
+
+  <p>CLAUDE.md（项目级规则文件）不在 system 里，它被注入成 <code>messages</code> 里非常靠前的一条消息（细节见 <a href="../deep-dives/q1-context-assembly.html">Q1</a>）。它天天改，位置又那么靠前，听起来是个灾难。</p>
+
+  <p>准确的说法是：</p>
+
+  <pre><code>改之前:               改之后:
+  [tools]     ✓ 命中     [tools]     ✓ 仍然命中
+  [system]    ✓ 命中     [system]    ✓ 仍然命中
+  [CLAUDE.md v1]        [CLAUDE.md v2]   ← 从这里开始不一样了
+  [U1]                  [U1]             ✗ 跟着废
+  [A1]                  [A1]             ✗ 跟着废
+                        [U2]             ✗ 新的</code></pre>
+
+  <p><strong>不是"整个缓存被清空了"，而是"最长可匹配前缀缩短了"。</strong>tools 和 system 那两层照样命中——这正是把 CLAUDE.md 放在 messages 而不是 system 的回报。旧的那段长前缀也不会被立刻删掉，它还在服务端躺着，只是这次的新请求用不上而已。</p>
+
+  <div class="note">
+    <p><strong>一个黑色幽默。</strong>ClaudeCode 读取项目上下文的那个函数是被 memoize（记忆化）过的，源码注释写着：<em>"This context is prepended to each conversation, and cached for the duration of the conversation."</em> 所以你在会话中途改了 CLAUDE.md，<strong>下一轮请求里带的很可能还是旧版本</strong>——这是个真实的陷阱（详见 <a href="../deep-dives/q1-context-assembly.html">Q1</a>）。</p>
+    <p>但从本章的视角看：<strong>正因为改了不生效，反而"保护"了缓存。</strong>这个 bug（或者说这个设计）和 §4.2 那三道锁，动机上是一模一样的。</p>
+  </div>
+
+  <h2>五、压缩与缓存：一枚硬币的两面</h2>
+
+  <p>这一节要用到一个前提，先用一句话把它立住，免得"满了"这个词悬在空中：<strong>模型一次能读进去的 token 是有硬上限的</strong>——这个上限叫<strong>上下文窗口</strong>（context window），比如 20 万 token。而对话只增不减：每一轮的用户发言、模型回复、工具输出，全都堆在同一个 messages 数组里往后长，一条都不会自己消失。<strong>堆到逼近那个上限，就是所谓的"上下文满了"；再往里塞，请求会被 API 直接拒掉。</strong>（token 与上下文窗口的完整解释见 <a href="../foundations/f2-how-llm-is-called.html">前置2 · 一次 LLM 调用长什么样</a>。）</p>
+
+  <p>于是就有了 <a href="../deep-dives/q11-context-recycling.html">Q11</a> 讲的那套"上下文满了怎么办"——从卸载到磁盘、到清理旧工具结果、到整段摘要的五级回收体系。那一章的主题是<strong>省空间</strong>，这一章的主题是<strong>省算力</strong>，而两者天然打架：</p>
+
+  <div class="key">
+    <span class="l">戏剧冲突</span>
+    <strong>压缩要改历史，而缓存要求历史一个字节都不能变。</strong>你每压缩一次，就等于在前缀链的中间捅一刀，从那儿往后全部重算——<strong>为了省下 3 万个 token 的空间，赔掉 5 万个 token 的重算</strong>，这买卖有可能是亏的。
+  </div>
+
+  <p>ClaudeCode 对这个矛盾给出了本站见过最漂亮的一个解法。它的形状是：</p>
+
+  <pre><code>缓存还热  → 别碰本地历史，改服务端的缓存视图（精确删除，前缀不失效）
+缓存已冷  → 随便改，反正下一次本来就要全部重算，不亏</code></pre>
+
+  <p>动手之前，先把这一节反复出现的两个词分清楚（机制细节在 <a href="../deep-dives/q11-context-recycling.html">Q11</a>，这里只要各一句话）：</p>
+
+  <ul>
+    <li><strong>compact（整段压缩）</strong>：把一大段旧历史交给模型总结成一段摘要，<strong>整段换掉</strong>。最重的一层，§5.3 讲它。</li>
+    <li><strong>microcompact（微压缩）</strong>：轻得多，<strong>什么都不总结</strong>——只是挑几条<strong>最旧、最占地方的工具结果</strong>，把它们的正文清掉，别的一律不动。</li>
+  </ul>
+
+  <p>下面 §5.1、§5.2 讲的 cached microcompact 和 time-based microcompact，<strong>是"清掉旧工具结果"这同一件事的两种做法</strong>，分岔点只有一个：缓存还热不热。</p>
+
+  <h3>5.1 缓存热的时候：cached microcompact——只删服务端看到的那份</h3>
+
+  <p>先说普通做法有多亏。要清掉一条旧的工具输出（比如 3 万 token 的测试日志），最朴素的办法是把消息里那段正文换成一个占位符：</p>
+
+  <pre><code>tool_result = "30,000 tokens 的日志…"
+            ↓
+tool_result = "[Old tool result content cleared]"</code></pre>
+
+  <p>这条消息的字节变了 → 从它往后的所有前缀全部失配 → 后面那几十轮对话全得重新 prefill。<strong>你省了 3 万 token 的窗口，代价是几万 token 的重算。</strong></p>
+
+  <p>ClaudeCode 的做法是：<strong>本地历史一个字都不改，只告诉服务端"你缓存里的那一条，删掉"。</strong>函数的文档注释说得很直白：</p>
+
+  <pre><code>/**
+ * Cached microcompact path - uses cache editing API to remove tool results
+ * without invalidating the cached prefix.
+ *
+ * Key differences from regular microcompact:
+ * - Does NOT modify local message content (cache_reference and cache_edits are added at API layer)
+ * - Uses count-based trigger/keep thresholds from GrowthBook config
+ * - Takes precedence over regular microcompact (no disk persistence)
+ * - Tracks tool results and queues cache edits for the API layer
+ */</code></pre>
+  <span class="src">claudecode-src/src/services/compact/microCompact.ts:295-304</span>
+
+  <p>它靠<strong>两个新的线格式字段</strong>实现（线格式 = 请求真正发出去时、JSON 里实际出现的字段名和结构，§3 定义过）。第一个是给每条旧工具结果贴一个"身份证"，值就是它的 <code>tool_use_id</code>：</p>
+
+  <pre><code>msg.content[j] = Object.assign({}, block, {
+  cache_reference: block.tool_use_id,
+})</code></pre>
+  <span class="src">claudecode-src/src/services/api/claude.ts:3201-3203</span>
+
+  <p>翻译：<code>Object.assign(目标, A, B)</code> 的意思是<strong>把 A 的所有字段、再把 B 的所有字段，依次拷进"目标"这个对象里</strong>（后来的覆盖先来的）。这里的目标是一个<strong>空对象 <code>{}</code></strong>，所以整句读作：<strong>新建一个空对象，先把 <code>block</code> 里的字段原样拷一份进去，再给它添上一个 <code>cache_reference</code> 字段，值就是这条工具结果自己的 <code>tool_use_id</code>；最后用这个新对象替换掉原来那一格。</strong>一句话——<strong>复制一份，副本上多加一个字段。</strong></p>
+
+  <p>（它和 §4.1 那个对象展开写法 <code>{ ...block, cache_reference: block.tool_use_id }</code> 是完全一样的效果，只是换了个写法，这里不必纠结用哪个。<strong>真正要抓住的是"复制一份再加字段"这个动作</strong>：加字段发生在<strong>组装请求的那一刻、在那份即将发出去的副本上</strong>，会话里那条原始消息一个字节都没被改——这正是上面文档注释里 <em>"Does NOT modify local message content"</em> 那句话的落地。）</p>
+
+  <p>第二个是一条"删除指令"，作为一个新的 <strong>content block</strong> 插进某条 user 消息里。（<strong>content block</strong> 在开头的名词框里定义过，这里再复述一遍，因为下面全靠它：<strong>一条消息的 <code>content</code> 字段本身是个数组，数组里的每一个元素就叫一个 block</strong>——上面那行 <code>msg.content[j]</code> 取的就是第 j 个 block。所以"插一个新的 content block"，说的是<strong>往那条 user 消息的 <code>content</code> 数组里多塞一个元素</strong>，<strong>而不是新开一条消息</strong>。这个区别很要紧：新开一条消息会改变消息的条数，而在已有消息的数组里追加一个元素，动的只是那一条消息内部的字节。）</p>
+
+  <pre><code>type CachedMCEditsBlock = {
+  type: 'cache_edits'
+  edits: { type: 'delete'; cache_reference: string }[]
+}</code></pre>
+  <span class="src">claudecode-src/src/services/api/claude.ts:3052-3055</span>
+
+  <p>于是发出去的请求变成："这是完整的历史（跟上次一模一样，请继续命中缓存），另外，请把你缓存视图里 id 为 <code>toolu_xxx</code> 的那条结果删掉。"</p>
+
+  <h4>一个必须理解的细节：edits 要"钉住"（pin）</h4>
+
+  <p>这些删除指令<strong>不能发一次就忘</strong>。因为指令本身也是请求内容的一部分，也占字节，也在前缀链上。如果这一轮发了、下一轮不发了，那请求的结构又变了——又是一次失配。所以：</p>
+
+  <pre><code>export function pinCacheEdits(
+  userMessageIndex: number,
+  block: CacheEditsBlock,
+): void {
+  if (cachedMCState) {
+    cachedMCState.pinnedEdits.push({ userMessageIndex, block })
+  }
+}</code></pre>
+  <span class="src">claudecode-src/src/services/compact/microCompact.ts:111-118</span>
+
+  <p>"钉住"= 记下它当初插在<strong>第几条</strong> user 消息里，以后每一轮请求都<strong>在同一个位置</strong>把它原样重发一遍。组装请求时先把所有钉住的旧 edits 复位，再插入本轮新产生的 edits：</p>
+
+  <pre><code>// Re-insert all previously-pinned cache_edits at their original positions
+for (const pinned of pinnedEdits ?? []) { … }
+// Insert new cache_edits into the last user message and pin them
+if (newCacheEdits &amp;&amp; result.length &gt; 0) { … pinCacheEdits(i, newCacheEdits) }</code></pre>
+  <span class="src">claudecode-src/src/services/api/claude.ts:3127-3162</span>
+
+  <p><strong>这是"字节稳定性"这条戒律的最后一块拼图：连"我要删东西"这个动作本身，都必须以完全一致的字节、在完全一致的位置，一轮一轮地重复下去。</strong></p>
+
+  <p>还有一个细节值得单独指出：删了多少 token，客户端<strong>不自己估算</strong>，而是等服务端回来的响应里那个字段：</p>
+
+  <pre><code>export type PendingCacheEdits = {
+  trigger: 'auto'
+  deletedToolIds: string[]
+  // Baseline cumulative cache_deleted_input_tokens from the previous API response,
+  // used to compute the per-operation delta (the API value is sticky/cumulative)
+  baselineCacheDeletedTokens: number
+}</code></pre>
+  <span class="src">claudecode-src/src/services/compact/microCompact.ts:207-213</span>
+
+  <p><code>cache_deleted_input_tokens</code> 是<strong>累计值</strong>，所以客户端要先记下上一轮的基线，做个减法才能得到"这一次删了多少"。（这个模式跟很多累计型计数器一样：拿两次读数相减。）</p>
+
+  <div class="note">
+    <p><strong>⚠ 证据边界（本页最重要的一条）。</strong>cached microcompact 的<strong>实现模块在公开快照里根本不存在</strong>。可以自己验证：</p>
+    <ul>
+      <li><code>src/services/compact/cachedMicrocompact.ts</code> —— <strong>文件不存在</strong>。它是被动态 <code>import()</code> 进来的（<span class="src">microCompact.ts:62-69</span>），公开构建里这个 import 会失败。</li>
+      <li><code>src/services/compact/cachedMCConfig.ts</code> —— <strong>整个文件就 3 行，返回 <code>null</code></strong>：<code>export function getCachedMCConfig() { return null }</code></li>
+      <li><code>CACHE_EDITING_BETA_HEADER</code> —— <strong>在 <code>src/constants/betas.ts</code> 里找不到</strong>。源码注释自己承认它是 "ant-only"（Anthropic 内部员工专用）常量（<span class="src">claude.ts:1186-1197</span>）。</li>
+    </ul>
+    <p>而且这条路径的准入门槛写得明明白白：<code>getAPIProvider() === 'firstParty'</code> 且 <code>querySource === 'repl_main_thread'</code>（<span class="src">claude.ts:1675-1689</span>）。</p>
+    <p><strong>所以：cache editing API 看起来是一个内部 feature-gated 的能力。</strong>公开的 Anthropic Context Editing 文档说明，常规的 tool-result 清理<strong>会</strong>让后续缓存失效——不能因为在这里读到了 <code>cache_edits</code>，就推断普通 Messages API 用户也能拿到"删了还不失效"的效果。</p>
+    <p>能确定的是：<strong>调用边界、线格式的字段名、pin 的语义、以及"本地不改、只改服务端视图"这个设计意图</strong>——这些都在留下来的代码和注释里。至于"什么时候触发、保留最近几个"，来自 GrowthBook 远程实验配置（<code>triggerThreshold</code> / <code>keepRecent</code>，见 <span class="src">microCompact.ts:354-355</span>），<strong>公开仓库里没有一组对所有用户永远有效的固定值</strong>，不要去记什么"超过 10 个保留 5 个"。</p>
+  </div>
+
+  <h3>5.2 缓存冷的时候：反正要重算，那就先瘦身</h3>
+
+  <p>另一条路径叫 time-based microcompact。它的判断只有一句话：<strong>距离上一条 assistant 消息过去很久了吗？</strong></p>
+
+  <pre><code>const TIME_BASED_MC_CONFIG_DEFAULTS: TimeBasedMCConfig = {
+  enabled: false,
+  gapThresholdMinutes: 60,
+  keepRecent: 5,
+}</code></pre>
+  <span class="src">claudecode-src/src/services/compact/timeBasedMCConfig.ts:30-34</span>
+
+  <p>为什么是 60 分钟？注释解释得非常克制：</p>
+
+  <pre><code>/** Trigger when (now − last assistant timestamp) exceeds this many minutes.
+ *  60 is the safe choice: the server's 1h cache TTL is guaranteed expired
+ *  for all users, so we never force a miss that wouldn't have happened. */</code></pre>
+  <span class="src">claudecode-src/src/services/compact/timeBasedMCConfig.ts:21-24</span>
+
+  <p><strong>"we never force a miss that wouldn't have happened"</strong>——我们绝不制造一次本来不会发生的缓存未命中。60 分钟是服务端 1 小时 TTL 的上限，过了这个坎，缓存<strong>一定</strong>已经过期了。既然下一次请求横竖要把整个前缀重算一遍，那就<strong>趁这个机会先把旧的工具结果清掉，让要重算的量变小</strong>。</p>
+
+  <p>还有一句同样精彩的：</p>
+
+  <pre><code>/* Runs BEFORE the API call (in microcompactMessages, upstream of callModel)
+ * so the shrunk prompt is what actually gets sent. Running after the first
+ * miss would only help subsequent turns. */</code></pre>
+  <span class="src">claudecode-src/src/services/compact/timeBasedMCConfig.ts:11-13</span>
+
+  <p>清理必须发生在<strong>请求发出去之前</strong>。如果等第一次未命中之后再清，那这一次昂贵的重算已经付过钱了，清理只对后面几轮有用。</p>
+
+  <p>两条路径的关系，在主函数里是<strong>短路</strong>的——先判时间，命中就直接返回，根本不进 cached MC：</p>
+
+  <pre><code>// Time-based trigger runs first and short-circuits. If the gap since the
+// last assistant message exceeds the threshold, the server cache has expired
+// and the full prefix will be rewritten regardless — so content-clear old
+// tool results now, before the request, to shrink what gets rewritten.
+// Cached MC (cache-editing) is skipped when this fires: editing assumes a
+// warm cache, and we just established it's cold.</code></pre>
+  <span class="src">claudecode-src/src/services/compact/microCompact.ts:261-266</span>
+
+  <p><strong>"editing assumes a warm cache, and we just established it's cold"</strong>——缓存编辑的前提是缓存还在；我们刚刚确认它已经不在了。逻辑闭合得非常干净。</p>
+
+  <div class="note">
+    <strong>⚠ 证据边界：</strong>time-based microcompact 的默认配置是 <code>enabled: false</code>（<span class="src">timeBasedMCConfig.ts:31</span>）。<strong>这是一条默认关闭的实验路径</strong>，由 GrowthBook 的 <code>tengu_slate_heron</code> 开关远程控制。讲它是因为它的<strong>思路</strong>值得学，不是因为它现在对所有人生效。
+  </div>
+
+  <figure>
+    <svg viewBox="0 0 860 400" role="img" aria-label="热缓存与冷缓存的两条路径">
+      <defs>
+        <marker id="q12a3" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
+          <path d="M0,0 L6,3 L0,6 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <text x="20" y="24" class="lbl" font-weight="650">要清掉一条旧的工具结果，先问一句：服务端的缓存还在不在？</text>
+
+      <rect x="330" y="46" width="200" height="34" rx="4" class="box"/>
+      <text x="430" y="68" class="lbl" text-anchor="middle">该清一条旧 tool_result 了</text>
+
+      <path d="M430 80 L 430 106" class="arrow" marker-end="url(#q12a3)"/>
+
+      <path d="M430 108 L 560 148 L 430 188 L 300 148 Z" class="box-hi"/>
+      <text x="430" y="143" class="lbl-hi" text-anchor="middle" font-size="12" font-weight="650">距上条 assistant 消息</text>
+      <text x="430" y="160" class="lbl-hi" text-anchor="middle" font-size="12" font-weight="650">超过 60 分钟？</text>
+
+      <path d="M300 148 L 190 148 L 190 210" class="arrow" marker-end="url(#q12a3)"/>
+      <text x="200" y="140" class="cap">否 —— 缓存大概率还热</text>
+
+      <path d="M560 148 L 670 148 L 670 210" class="arrow" marker-end="url(#q12a3)"/>
+      <text x="580" y="140" class="cap">是 —— TTL 上限已过，缓存必冷</text>
+
+      <!-- 左：cached MC -->
+      <rect x="30" y="214" width="320" height="150" rx="6" class="box-cc"/>
+      <text x="46" y="238" class="lbl-cc" font-weight="650">cached microcompact</text>
+      <text x="46" y="260" class="lbl" font-size="12">本地 messages：<tspan font-weight="650">一个字都不改</tspan></text>
+      <text x="46" y="280" class="lbl" font-size="12">请求里加：</text>
+      <text x="60" y="298" class="cap mono">cache_reference: toolu_xxx</text>
+      <text x="60" y="314" class="cap mono">cache_edits: [delete(toolu_xxx)]</text>
+      <text x="46" y="338" class="lbl-cc" font-size="12" font-weight="650">→ 服务端从缓存视图里删掉那条</text>
+      <text x="46" y="356" class="lbl-cc" font-size="12" font-weight="650">→ 其余前缀继续命中，一分不赔</text>
+
+      <!-- 右：time-based -->
+      <rect x="510" y="214" width="320" height="150" rx="6" class="box-cx"/>
+      <text x="526" y="238" class="lbl-cx" font-weight="650">time-based microcompact</text>
+      <text x="526" y="260" class="lbl" font-size="12">直接改本地 messages 正文：</text>
+      <text x="540" y="278" class="cap mono">"[Old tool result content cleared]"</text>
+      <text x="526" y="302" class="lbl" font-size="12">前缀当然失配了——</text>
+      <text x="526" y="322" class="lbl-cx" font-size="12" font-weight="650">但反正它本来就要全部重算</text>
+      <text x="526" y="344" class="lbl-cx" font-size="12" font-weight="650">→ 先瘦身，让要重算的量变小</text>
+      <text x="526" y="360" class="cap">（必须在请求发出前做，否则钱已经付了）</text>
+    </svg>
+    <figcaption>图 3：同一个目标（清掉旧工具结果），两种完全相反的手段，分岔点只是"缓存还在不在"。这是压缩与缓存这对矛盾最漂亮的解法。</figcaption>
+  </figure>
+
+  <h3>5.3 autocompact：一次彻底的历史重写</h3>
+
+  <p>最重的那一层（把整段旧历史交给模型总结成一段摘要）对缓存的影响是最粗暴的：</p>
+
+  <pre><code>compact 前:  U1 A1 Tool1 Result1 U2 A2 Tool2 Result2 …
+compact 后:  CompactBoundary  Summary  RecentMessages  Attachments</code></pre>
+
+  <p>这<strong>不是往后追加，是把中间整段换掉</strong>。所以 <code>compact 前的 cache prefix ≠ compact 后的 cache prefix</code>，旧的消息级缓存基本作废，<strong>摘要本身成为新的缓存起点</strong>。</p>
+
+  <p>这也是为什么 §4.2 里那些锁"只在 <code>/clear</code> 和 <code>/compact</code> 时清空"——<strong>那两个时刻缓存反正要重建，正好顺手把攒了一会话的配置变更一次性兑现掉。</strong>把不可避免的损失集中到一个点上，这是个很值得记住的手法。</p>
+
+  <p>压缩机制本身（触发阈值、五级流水线、压缩后怎么拼回、摘要 prompt 原文）全部见 <a href="../deep-dives/q11-context-recycling.html">Q11</a> 和 <a href="../deep-dives/q4-compaction-prompt.html">Q4</a>，本章只讲缓存后果。</p>
+
+  <h2>六、压轴：ClaudeCode 写了一个缓存击穿诊断器</h2>
+
+  <p>到这里为止，讲的都是"如何避免击穿"。但真实世界里击穿总会发生——可能是你改了 CLAUDE.md，可能是 MCP 重连了，也可能是服务端自己把缓存淘汰了。<strong>怎么知道是哪一种？</strong></p>
+
+  <p>ClaudeCode 为此写了一个 727 行的独立模块：<code>promptCacheBreakDetection.ts</code>。它的工作方式分两个阶段。</p>
+
+  <h3>阶段一（发请求前）：把所有可能影响缓存键的因素都记下来</h3>
+
+  <pre><code>recordPromptState({
+  system,                                   // system 文本
+  toolSchemas: toolsForCacheDetection,      // 工具 schema（已排除 defer_loading）
+  querySource: options.querySource,
+  model: options.model,
+  agentId: options.agentId,
+  fastMode: fastModeHeaderLatched,          // ← 注意：传的是「锁存后」的值
+  globalCacheStrategy,                      // 'tool_based' | 'system_prompt' | 'none'
+  betas,                                    // beta header 列表
+  autoModeActive: afkHeaderLatched,
+  isUsingOverage: currentLimits.isUsingOverage ?? false,
+  cachedMCEnabled: cacheEditingHeaderLatched,
+  effortValue: effort,
+  extraBodyParams: getExtraBodyParams(),
+})</code></pre>
+  <span class="src">claudecode-src/src/services/api/claude.ts:1471-1485</span>
+
+  <p>这个列表本身就是一份<strong>"缓存键都由什么构成"的清单</strong>——13 个字段。上面那句注释说明了为什么传锁存后的值：<em>"Pass latched header values (not live state) so break detection reflects what we actually send, not what the user toggled."</em>——诊断器要看的是<strong>实际发出去的东西</strong>，不是用户拨了什么开关。</p>
+
+  <p>然后它对其中三样分别做哈希（哈希 = 把一大段内容压成一个数字，两个数字不同就说明内容一定不同）：</p>
+
+  <div class="tw">
+  <table>
+    <thead><tr><th>哈希</th><th>盖住什么</th><th>为什么单列</th></tr></thead>
+    <tbody>
+      <tr><td><code>systemHash</code></td><td>system 文本（<strong>剥掉 cache_control 之后</strong>）</td><td>纯文本变化</td></tr>
+      <tr><td><code>toolsHash</code></td><td>工具数组（同样剥掉 cache_control）</td><td>工具集合或 schema 变化</td></tr>
+      <tr><td><code>cacheControlHash</code></td><td><strong>只有那些 cache_control 字段</strong></td><td>源码注释：<em>"Catches scope/TTL flips (global↔org, 1h↔5m) that stripCacheControl erases from systemHash."</em>——文本一模一样、只有缓存配置翻转的情况，前两个哈希是<strong>看不见</strong>的，必须单独盯</td></tr>
+      <tr><td><code>perToolHashes</code></td><td>每一个工具单独一个哈希</td><td>见下方</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <span class="src">claudecode-src/src/services/api/promptCacheBreakDetection.ts:28-69（状态定义）、:267-294（哈希计算）</span>
+
+  <p><code>perToolHashes</code> 的注释里藏着本页最有信息量的一个统计：</p>
+
+  <pre><code>/** Per-tool schema hash. Diffed to name which tool's description changed
+ *  when toolSchemasChanged but added=removed=0 (77% of tool breaks per
+ *  BQ 2026-03-22). AgentTool/SkillTool embed dynamic agent/command lists. */</code></pre>
+  <span class="src">claudecode-src/src/services/api/promptCacheBreakDetection.ts:35-37</span>
+
+  <p>先把注释里那个缩写拆掉，它在本页还会再出现一次：<strong><code>BQ</code> = BigQuery</strong>，Google 云上的一个大数据查询服务，很多团队拿它存<strong>遥测日志</strong>（遥测 = 程序在真实用户那边自动上报回来的运行数据）、跑统计查询。<strong>所以 "77% of tool breaks per BQ 2026-03-22" 读作："按 2026-03-22 那天在遥测数据里跑出来的统计口径，工具类的缓存击穿有 77% 属于这一种。"</strong>它是这个数字的出处，不是什么代码模块或字段名。</p>
+
+  <p>而这个数字本身就是那条统计：<strong>由工具引起的缓存击穿里，77% 的情况是"工具集合根本没变，只是某个工具的描述文本变了"。</strong>而元凶被点名了：<code>AgentTool</code> 和 <code>SkillTool</code> ——这两个工具的描述里<strong>内嵌了一份动态的 agent / 命令清单</strong>，清单一变，描述就变，11K 的工具块就废了。</p>
+
+  <p>这解释了 §3 那个 <code>TOOL_SCHEMA_CACHE</code> 为什么必须存在：<strong>加减工具不是主要问题，工具描述自己在悄悄漂移才是。</strong></p>
+
+  <h3>阶段二（响应回来后）：判定 + 归因</h3>
+
+  <p>判定标准非常具体：</p>
+
+  <pre><code>// Minimum absolute token drop required to trigger a cache break warning.
+const MIN_CACHE_MISS_TOKENS = 2_000
+
+// …
+
+const tokenDrop = prevCacheRead - cacheReadTokens
+if (
+  cacheReadTokens &gt;= prevCacheRead * 0.95 ||
+  tokenDrop &lt; MIN_CACHE_MISS_TOKENS
+) {
+  state.pendingChanges = null
+  return                      // 不算击穿
+}</code></pre>
+  <span class="src">claudecode-src/src/services/api/promptCacheBreakDetection.ts:117-120, 483-492</span>
+
+  <p><strong>这一轮读到的缓存 token 比上一轮下降超过 5%，并且绝对值下降超过 2,000 个 token</strong>——两个条件同时满足，才判定为一次缓存击穿。两个门槛缺一不可：只用比例会被小请求的正常波动骗到，只用绝对值会漏掉大请求里的小比例损失。</p>
+
+  <p>判定成立之后，它开始<strong>归因</strong>——按顺序检查阶段一记下的每一个差异，拼出一句人话的解释：<code>"tools changed (+1/-0 tools)"</code>、<code>"cache_control changed (scope or TTL)"</code>、<code>"model changed (opus → sonnet)"</code>……如果所有客户端因素都没变呢？</p>
+
+  <pre><code>// Post PR #19823 BQ analysis (…): when all client-side flags are false and
+// the gap is under TTL, ~90% of breaks are server-side routing/eviction or
+// billed/inference disagreement. Label accordingly instead of implying a CC bug hunt.
+let reason: string
+if (parts.length &gt; 0) {
+  reason = parts.join(', ')
+} else if (lastAssistantMsgOver1hAgo) {
+  reason = 'possible 1h TTL expiry (prompt unchanged)'
+} else if (lastAssistantMsgOver5minAgo) {
+  reason = 'possible 5min TTL expiry (prompt unchanged)'
+} else if (timeSinceLastAssistantMsg !== null) {
+  reason = 'likely server-side (prompt unchanged, &lt;5min gap)'
+} else {
+  reason = 'unknown cause'
+}</code></pre>
+  <span class="src">claudecode-src/src/services/api/promptCacheBreakDetection.ts:573-588</span>
+
+  <p>（注释开头那句 "Post PR #19823 BQ analysis" 里的 <code>BQ</code>，还是刚才那个 BigQuery——又一次基于遥测数据的统计。）</p>
+
+  <p>这段值得停一下：<strong>客户端一个字节都没改、时间也没超过 TTL，缓存还是掉了——这种情况有约 90% 是服务端的路由或淘汰造成的。</strong>诊断器诚实地把它标成 <code>likely server-side</code>，<strong>而不是让工程师去客户端里白白抓一遍 bug</strong>（"instead of implying a CC bug hunt"）。这是一个很成熟的可观测性设计：<strong>能归因的归因，不能归因的，明确说"这多半不是我们的锅"。</strong></p>
+
+  <h3>还有两个必须防的误报</h3>
+
+  <p>诊断器最容易犯的错误是：把<strong>自己主动做的事</strong>报成异常。所以有两个专门的"消音"入口：</p>
+
+  <pre><code>/**
+ * Call when cached microcompact sends cache_edits deletions.
+ * The next API response will have lower cache read tokens — that's
+ * expected, not a cache break.
+ */
+export function notifyCacheDeletion(querySource, agentId) {
+  if (state) state.cacheDeletionsPending = true
+}
+
+/**
+ * Call after compaction to reset the cache read baseline.
+ * Compaction legitimately reduces message count, so cache read tokens
+ * will naturally drop on the next call — that's not a break.
+ */
+export function notifyCompaction(querySource, agentId) {
+  if (state) state.prevCacheReadTokens = null    // 基线清空，下一轮不做比较
+}</code></pre>
+  <span class="src">claudecode-src/src/services/api/promptCacheBreakDetection.ts:668-698</span>
+
+  <p>cached microcompact 每次发出删除指令时都会调 <code>notifyCacheDeletion()</code>（<span class="src">microCompact.ts:362-367</span>）。<strong>"我刚刚亲手删掉了一批缓存，接下来 cache-read 当然会掉——那是预期，不是事故。"</strong></p>
+
+  <h3>它甚至会给你写一份 diff</h3>
+
+  <p>判定为击穿之后，如果它知道是内容变了，会把<strong>上一轮和这一轮的 prompt 状态做成一个标准 diff 文件</strong>写进临时目录：</p>
+
+  <pre><code>const patch = createPatch('prompt-state', prevContent, newContent, 'before', 'after')
+await writeFile(diffPath, patch)          // ~/.claude/tmp/cache-break-xxxx.diff</code></pre>
+  <span class="src">claudecode-src/src/services/api/promptCacheBreakDetection.ts:206-222（可 diff 内容的构造）、:708-727（写文件）</span>
+
+  <p>可 diff 的内容是 <code>Model + system 全文 + 每个工具的 name/description/input_schema</code>（排序后）。也就是说，当缓存掉了，你可以打开这个文件，<strong>逐字看到到底是哪几个字节变了</strong>。</p>
+
+  <p>最后一个小细节，很能说明这个模块是被真实使用过的：它给自己上了内存上限。</p>
+
+  <pre><code>// Cap the number of tracked sources to prevent unbounded memory growth.
+// Each entry stores a ~300KB+ diffableContent string (serialized system prompt
+// + tool schemas). Without a cap, spawning many subagents (each with a unique
+// agentId key) causes the map to grow indefinitely.
+const MAX_TRACKED_SOURCES = 10</code></pre>
+  <span class="src">claudecode-src/src/services/api/promptCacheBreakDetection.ts:103-107</span>
+
+  <figure>
+    <svg viewBox="0 0 860 380" role="img" aria-label="缓存击穿诊断器的工作流程">
+      <defs>
+        <marker id="q12a4" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
+          <path d="M0,0 L6,3 L0,6 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <text x="20" y="24" class="lbl" font-weight="650">promptCacheBreakDetection.ts —— 两个阶段，夹住一次 API 调用</text>
+
+      <!-- 阶段一 -->
+      <rect x="24" y="48" width="230" height="180" rx="6" class="box"/>
+      <text x="40" y="72" class="lbl" font-weight="650">阶段一 · 发请求前</text>
+      <text x="40" y="92" class="cap mono">recordPromptState()</text>
+      <text x="40" y="116" class="cap">采集 13 个可能进缓存键的因素：</text>
+      <text x="40" y="134" class="cap">system / tools / cache_control</text>
+      <text x="40" y="150" class="cap">model / betas / effort / fastMode</text>
+      <text x="40" y="166" class="cap">globalCacheStrategy / extraBody …</text>
+      <text x="40" y="192" class="lbl-hi mono" font-size="11">systemHash</text>
+      <text x="40" y="208" class="lbl-hi mono" font-size="11">toolsHash</text>
+      <text x="150" y="192" class="lbl-hi mono" font-size="11">cacheControlHash</text>
+      <text x="150" y="208" class="lbl-hi mono" font-size="11">perToolHashes</text>
+
+      <path d="M254 138 L 296 138" class="arrow" marker-end="url(#q12a4)"/>
+
+      <!-- API -->
+      <rect x="300" y="112" width="120" height="52" rx="6" class="box-hi"/>
+      <text x="360" y="136" class="lbl-hi" text-anchor="middle" font-weight="650">API 调用</text>
+      <text x="360" y="154" class="cap" text-anchor="middle">Messages API</text>
+
+      <path d="M420 138 L 462 138" class="arrow" marker-end="url(#q12a4)"/>
+
+      <!-- 阶段二 -->
+      <rect x="466" y="48" width="370" height="180" rx="6" class="box"/>
+      <text x="482" y="72" class="lbl" font-weight="650">阶段二 · 响应回来后</text>
+      <text x="482" y="92" class="cap mono">checkResponseForCacheBreak()</text>
+
+      <rect x="482" y="104" width="338" height="34" rx="4" class="box-hi"/>
+      <text x="496" y="126" class="lbl-hi mono" font-size="12">cache_read 掉 &gt;5%  且  绝对值掉 &gt;2,000 tokens ?</text>
+
+      <text x="482" y="158" class="cap">否 → 什么也不做</text>
+      <text x="482" y="178" class="cap">是 → 拿阶段一的差异做归因，拼出一句人话：</text>
+      <text x="496" y="196" class="lbl-hi mono" font-size="11">"tools changed (+1/-0 tools)"</text>
+      <text x="496" y="212" class="lbl-hi mono" font-size="11">"cache_control changed (scope or TTL)"</text>
+
+      <!-- 下方两条支线 -->
+      <path d="M600 228 L 600 254" class="arrow" marker-end="url(#q12a4)"/>
+      <rect x="440" y="258" width="396" height="52" rx="6" class="box"/>
+      <text x="456" y="278" class="lbl" font-size="12">客户端因素全没变、时间也没超 TTL？</text>
+      <text x="456" y="298" class="cap">→ 标成 <tspan class="mono">likely server-side</tspan>（约 90% 是服务端路由/淘汰，别让人白抓 bug）</text>
+
+      <path d="M600 310 L 600 336" class="arrow" marker-end="url(#q12a4)"/>
+      <rect x="440" y="340" width="396" height="30" rx="6" class="box-cc"/>
+      <text x="456" y="360" class="lbl-cc" font-size="12">写一份 diff 到临时目录：<tspan class="mono">cache-break-xxxx.diff</tspan>——逐字告诉你哪变了</text>
+
+      <!-- 消音支线 -->
+      <rect x="24" y="258" width="380" height="112" rx="6" class="box-cx"/>
+      <text x="40" y="280" class="lbl-cx" font-weight="650">两个「这不是事故」的消音入口</text>
+      <text x="40" y="302" class="cap mono">notifyCacheDeletion()</text>
+      <text x="52" y="318" class="cap">cached MC 主动删了缓存 → 掉是预期的</text>
+      <text x="40" y="340" class="cap mono">notifyCompaction()</text>
+      <text x="52" y="356" class="cap">刚 compact 过 → 清空基线，这一轮不比较</text>
+    </svg>
+    <figcaption>图 4：诊断器。构造 → 稳定化 → 编辑 → <strong>监控 → 异常解释</strong>，最后两环让整套缓存工程从"一堆技巧"变成了一个可运维的体系。</figcaption>
+  </figure>
+
+  <div class="key">
+    <span class="l">这一节的意义</span>
+    ClaudeCode 的缓存不是"顺手在几个字段上挂个 <code>cache_control</code>"。它是一条完整的链：<strong>构造（切块、分档）→ 稳定化（三道锁）→ 编辑（cache_edits）→ 监控（哈希 + 阈值）→ 异常解释（归因 + diff 文件 + "这锅不是我们的"）。</strong><br><br>
+    <strong>一个功能做到"出了问题能自动告诉你为什么"，才算真的做完了。</strong>
+  </div>
+
+  <h2>七、Codex：另一条路——自动匹配 + 会话路由</h2>
+
+  <p>Codex 面对同一个问题，选了几乎相反的做法：<strong>什么标记都不打，只负责让前缀保持稳定，剩下交给服务端自动识别。</strong></p>
+
+  <h3>7.1 自动前缀识别 + 一个路由键</h3>
+
+  <p>OpenAI 的 Prompt Caching 会自动检测请求中的重复前缀（官方文档：prompt 至少 1,024 token 才走缓存；命中量在 usage 的 <code>cached_tokens</code> 里报告；可缓存的不只是文本，<strong>消息、图片、工具定义、输出 schema 都算</strong>）。所以 Codex 的请求里<strong>没有一个 <code>cache_control</code> 字段</strong>。</p>
+
+  <p>它只做一件事——带一个稳定的键：</p>
+
+  <pre><code>fn prompt_cache_key(&amp;self) -&gt; String {
+    self.prompt_cache_key_override
+        .clone()
+        .unwrap_or_else(|| self.state.thread_id.to_string())
+}</code></pre>
+  <span class="src">codex-src/codex-rs/core/src/client.rs:469-473</span>
+
+  <p>这是本页第一段 Rust，把签名里的几样东西先认掉。<code>fn 名字(参数) -&gt; String</code>：<strong>箭头右边写的是返回类型</strong>——跟 TypeScript 一样，Rust 也把返回类型放在<strong>参数表的后面</strong>，而不是放在函数名前面。<code>&amp;self</code>：这个函数是<strong>挂在某个对象上的成员函数</strong>，调用时把那个对象<strong>借过来读一下</strong>（<code>&amp;</code> = 借来看，不搬走、不复制），相当于成员函数里的 this。<code>Option&lt;String&gt;</code> 是"要么装着一个字符串、要么什么都没装"的类型；<code>unwrap_or_else(…)</code> 的意思是"装了就用里面那个，没装就执行括号里的东西现算一个"。</p>
+
+  <p><strong>括号里那个 <code>||</code> 必须单独拎出来说，它是全页最容易读岔的一个符号。</strong>在 Rust 里，<code>|| 表达式</code> 是一个<strong>匿名函数</strong>（Rust 管它叫闭包）：<strong>两根竖线中间是放参数的地方</strong>，这里中间空着，就表示<strong>这个匿名函数不收参数</strong>；竖线后面那一截才是函数体。要是带参数，就写成 <code>|x| x + 1</code>——竖线夹着参数名，跟 TypeScript 里的 <code>x =&gt; x + 1</code>（§3 见过的箭头匿名函数）是同一个东西，只是把箭头换成了一对竖线。</p>
+
+  <div class="note">
+    <p><strong>⚠ 这个 <code>||</code> 和 C/C++/JS 里的逻辑或长得一模一样，但毫无关系。</strong></p>
+    <p>本页前面出现过的 <code>||</code>——§4.2 的 <code>process.env.USER_TYPE === 'ant' || …</code>、§6 的 <code>cacheReadTokens &gt;= prevCacheRead * 0.95 || …</code>——<strong>都是货真价实的逻辑或</strong>，因为那些是 TypeScript。<strong>而从这里开始的 Rust 代码里，<code>||</code> 一律是"无参匿名函数"。</strong></p>
+    <p>分辨的办法很直白：<strong>逻辑或的两根竖线左右各站着一个能算出真假的表达式；而闭包的两根竖线是紧挨在一起的，左边根本没有东西可以拿来"或"</strong>——看到 <code>||</code> 前面空空如也、后面直接跟着一段要执行的代码，那就是一个不收参数的匿名函数。</p>
+  </div>
+
+  <p>那么为什么非要包一个匿名函数，不直接写成 <code>unwrap_or(self.state.thread_id.to_string())</code>？因为<strong>包成函数，里面那句就只在真正用得上的时候才执行</strong>：覆盖值存在时，<code>to_string()</code> 这次字符串拷贝压根不会发生。（<code>unwrap_or</code> 则是不管用不用得上，参数都得先算出来。）<strong>用不上就不算</strong>——这是这一对方法唯一的区别。</p>
+
+  <p>所以整个函数就是：<strong>有覆盖值就用覆盖值，否则用 thread_id。</strong>本页每一段 Rust 后面都会跟一句这样的翻译——<strong>如果某一行代码本身看不懂，不用死磕，往下看紧跟的中文翻译即可</strong>。开头提过的那张速览表——<a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · 读这两个项目要认的 TS / Rust 语法</a>——<strong>现在正是打开它的时候</strong>：下面的 §7.2 是全页 Rust 最密的一段，手边有那张表会顺很多。</p>
+
+  <p>然后每个请求都带上它：</p>
+
+  <pre><code>let prompt_cache_key = Some(self.prompt_cache_key());</code></pre>
+  <span class="src">codex-src/codex-rs/core/src/client.rs:888（请求体构造见 :890-906）</span>
+
+  <div class="note">
+    <p><strong>这个键最容易被误解，必须讲清楚。</strong></p>
+    <p><strong>它不是</strong>："请把 ID=abc 的那份缓存取回来给我。"</p>
+    <p><strong>它是</strong>："这些请求属于同一个缓存桶，请尽量把它们路由到那台<strong>手里已经有相关前缀缓存的机器</strong>上。"</p>
+    <p>推论很重要：<strong><code>相同的 prompt_cache_key</code> + <code>不同的 tools</code> ≠ 缓存一定命中。</strong>缓存键只帮忙<strong>路由</strong>，它<strong>不能让两份不同的 prompt 被当成相同内容</strong>。真正决定命不命中的，还是那条铁律——前缀是否逐字节相同。</p>
+  </div>
+
+  <h3>7.2 同一个 turn 内：真正的网络增量</h3>
+
+  <p>Codex 比 ClaudeCode 多了一层机制。在<strong>同一个用户 turn 内部</strong>（用户说一句话，模型可能要调五次工具，也就是五次 API 请求），后面几次请求可以只发<strong>新增的那几条</strong>，附上 <code>previous_response_id</code> 指向上一次的响应。</p>
+
+  <pre><code>Sampling 1:  input = [U1]                     ← 完整发
+             ↓ 模型要调 shell
+Sampling 2:  previous_response_id = resp_1
+             input = [FunctionCallOutput(…)]  ← 只发新增的这一条</code></pre>
+
+  <p>但触发条件<strong>苛刻到近乎偏执</strong>。判断函数把请求结构里的字段一个一个拆开来比。看代码之前先认一个词，否则第一行注释读不懂：<strong><code>PartialEq</code> 是 Rust 里的一个接口名字</strong>（Rust 管这种接口叫 trait），<strong>一个类型实现了它，就意味着这个类型的两个值可以直接用 <code>==</code> 来比较</strong>。</p>
+
+  <p>于是注释第一句的意思是：<strong>"这里是故意不去实现 <code>==</code> 的。"</strong>因为"两个请求算不算相等"和"能不能复用上一次的响应"根本是两套标准——前者要把 <code>input</code> 和 <code>client_metadata</code> 都算进去，后者要把 <code>input</code> 单独拎出来另外比、并且完全无视 metadata。真给这个结构体实现了 <code>==</code>，反而会引诱后来的人误用。</p>
+
+  <pre><code>// This is intentionally not a `PartialEq` implementation: request equality includes `input` and
+// `client_metadata`, while websocket reuse compares the input separately and ignores metadata.
+// Keep the destructuring exhaustive so new request fields require an explicit reuse decision.
+fn responses_request_properties_match(
+    previous: &amp;ResponsesApiRequest,
+    current: &amp;ResponsesApiRequest,
+) -&gt; bool {
+    let ResponsesApiRequest {
+        model: previous_model,
+        instructions: previous_instructions,
+        input: _,                      // ← input 单独比，不在这里
+        tools: previous_tools,
+        tool_choice: previous_tool_choice,
+        parallel_tool_calls: previous_parallel_tool_calls,
+        reasoning: previous_reasoning,
+        store: previous_store,
+        stream: previous_stream,
+        stream_options: _,
+        include: previous_include,
+        service_tier: previous_service_tier,
+        prompt_cache_key: previous_prompt_cache_key,
+        text: previous_text,
+        client_metadata: _,
+    } = previous;
+    // …current 同样拆开…
+
+    previous_model == current_model
+        &amp;&amp; previous_instructions == current_instructions
+        &amp;&amp; previous_tools == current_tools
+        &amp;&amp; previous_tool_choice == current_tool_choice
+        &amp;&amp; previous_parallel_tool_calls == current_parallel_tool_calls
+        &amp;&amp; previous_reasoning == current_reasoning
+        &amp;&amp; previous_store == current_store
+        &amp;&amp; previous_stream == current_stream
+        &amp;&amp; previous_include == current_include
+        &amp;&amp; previous_service_tier == current_service_tier
+        &amp;&amp; previous_prompt_cache_key == current_prompt_cache_key
+        &amp;&amp; previous_text == current_text
+}</code></pre>
+  <span class="src">codex-src/codex-rs/core/src/client.rs:303-359</span>
+
+  <div class="note">
+    <p><strong>这段代码里有一处非常漂亮的工程手法，值得单独说。</strong></p>
+    <p>那个 <code>let ResponsesApiRequest { model: previous_model, … } = previous;</code> 的写法叫<strong>解构</strong>——把一个结构体的每个字段都拆出来，各自绑定到一个新名字上。它跟 <code>previous.model</code> 这样一个个点出来<strong>效果一样</strong>，为什么要费这个事？</p>
+    <p>注释给了答案：<em>"Keep the destructuring exhaustive so new request fields require an explicit reuse decision."</em></p>
+    <p>因为 Rust 的解构<strong>必须穷尽所有字段</strong>，少写一个就编译不过。于是：<strong>将来谁往 <code>ResponsesApiRequest</code> 里加一个新字段，这个函数会立刻编译失败</strong>，逼他停下来想清楚："我这个新字段，变了之后还能不能复用上一次的响应？"</p>
+    <p>这是把一个<strong>容易被遗忘的人类判断</strong>，硬编码成了一个<strong>编译器必须过问的问题</strong>。缓存这种"忘了考虑一个字段就悄悄多花几万 token、还没人发现"的地方，正需要这种防呆。</p>
+  </div>
+
+  <p>属性全等只是第一关。第二关是 <code>input</code> 必须是上一次的<strong>严格前缀延伸</strong>。</p>
+
+  <p>接下来那段代码是全页 Rust 密度最高的一块，所以分两步走。<strong>第一步，先把代码遮住，用大白话说清这个函数到底在干什么</strong>——它只做三件事：</p>
+
+  <ol>
+    <li><strong>把上一次发出去的那份请求翻出来</strong>；翻不到（比如这是本 turn 的第一次请求），直接放弃。</li>
+    <li><strong>确认"这次和上次，除了 <code>input</code> 之外的字段一个都没变"</strong>——就是上面那个穷尽解构的比较函数。</li>
+    <li><strong>算出一条"基线"，再拿这次的 <code>input</code> 跟它比</strong>。基线 = 上次发出去的 input，后面再接上服务端上次返回的那些 output（那些内容服务端已经有了，不必重发）。比对的要求是：<strong>这次 input 的前半段必须和基线逐条一模一样，多出来的那一截才是本次真正要发的增量。</strong>比不上就放弃。</li>
+  </ol>
+
+  <p>三处"放弃"的含义完全一样：<strong>不走增量，老老实实把完整请求重发一遍。</strong>——这就是全部逻辑，下面的代码只是把这三件事写成 Rust。</p>
+
+  <p><strong>第二步，把代码里会撞见的写法先摊开讲清楚，再看代码：</strong></p>
+
+  <div class="tw">
+  <table>
+    <thead><tr><th>写法</th><th>它到底在做什么</th></tr></thead>
+    <tbody>
+      <tr>
+        <td><code>xxx.as_ref()?</code><br>（结尾那个问号）</td>
+        <td><code>as_ref()</code> 只是"<strong>把里面的东西借过来看一眼，不搬走</strong>"，重点在结尾那个问号：<strong>提前返回符号。</strong>问号前面那个表达式的结果是"要么有值、要么没有"（就是 <code>Option</code>）：<strong>有值，就把值取出来接着往下走；没有值，就立刻从当前函数返回，后面一行代码都不执行。</strong>它等价于手写一句 <code>if 没有 { return None; }</code>，只是缩写成了一个问号。<br><br><strong>⚠ 这个问号，跟 §4.2 里 TS 的 <code>ttl?</code> / <code>scope?</code> 完全不是一回事，别把那边的语义带过来。</strong>看<strong>问号站在哪儿</strong>就能一眼分开：<br>· 问号跟在<strong>字段名</strong>后面（TypeScript：<code>ttl?: '1h'</code>）＝ <strong>这个字段可以整个不存在</strong>；<br>· 问号跟在<strong>表达式</strong>结尾（Rust：<code>xxx.as_ref()?</code>）＝ <strong>没值就立刻从函数返回</strong>。<br>同一个符号，两种语言，两个毫不相干的含义——一个说的是"字段可选"，一个说的是"控制流"。</td>
+      </tr>
+      <tr>
+        <td><code>let mut x = …</code></td>
+        <td><code>mut</code> = mutable（可改）。<strong>Rust 的变量默认不许改，想改就必须在声明时写上 <code>mut</code></strong>。所以看到 <code>let mut</code>，意思就是"这个变量后面还要被动"——下面代码里的 <code>previous_items</code> 正是要往里追加元素、要逐个改写，所以带 <code>mut</code>。</td>
+      </tr>
+      <tr>
+        <td><code>if let Some(x) = y { … }</code></td>
+        <td><strong>"如果 y 里面确实装了东西，就把它取名叫 x，然后执行大括号里的内容"</strong>；没装东西就整块跳过。</td>
+      </tr>
+      <tr>
+        <td><code>let Some((a, b)) = … else { … };</code><br>（let-else）</td>
+        <td>一行里干了四件事：<strong>①</strong> 执行右边那个方法调用；<strong>②</strong> 它的结果同样是"要么有、要么没有"；<strong>③</strong> 有的话，把里面装着的那个<strong>二元组拆开</strong>，两半分别取名叫 <code>a</code> 和 <code>b</code>，成为两个新变量；<strong>④</strong> 没有的话，走 <code>else</code> 分支，而这个 <code>else</code> 分支<strong>必须</strong>把函数跳出去（这里是 <code>return None</code>）。一句话：<strong>"拆得开就往下走，拆不开就走人。"</strong></td>
+      </tr>
+      <tr>
+        <td><code>split_at_checked(n)</code></td>
+        <td>把一个数组从第 <code>n</code> 个位置切成两半，返回一个 <code>(前半段, 后半段)</code> 的二元组；<strong>如果这个数组根本没有 <code>n</code> 个元素，就返回"没有"</strong>——名字里的 checked 就是这个意思：不会像下标越界那样直接炸掉。</td>
+      </tr>
+      <tr>
+        <td><code>a.extend_from_slice(&amp;b)</code></td>
+        <td><strong>把数组 b 里的元素整批追加到数组 a 的末尾</strong>（相当于 Python 的 <code>a.extend(b)</code>）。参数前面那个 <code>&amp;</code> 表示"只是把 b 借过来读一下"——b 本身不会被搬空，读完还在原地。</td>
+      </tr>
+      <tr>
+        <td><code>v.iter_mut()<br>&nbsp;.for_each(f)</code></td>
+        <td>拆成两半读：<code>iter_mut()</code> 拿到一个<strong>能逐个改写元素的遍历器</strong>（mut = mutable，可改）；<code>for_each(f)</code> 是<strong>把遍历到的每个元素挨个交给函数 <code>f</code> 处理一遍</strong>。合起来就是一句普通的 for 循环：<strong>"对数组里的每一个元素，都调用一次 f。"</strong>注意 <code>f</code> 的位置这次直接写了一个<strong>函数名</strong>（<code>ResponseItem::clear_internal_chat_message_metadata_passthrough</code>），而不是一个匿名函数——效果跟写"对每个 item，调用 clear_…(item)"完全一样，只是省掉了那层包装。</td>
+      </tr>
+      <tr>
+        <td><code>.clone()</code> / <code>.to_vec()</code></td>
+        <td>都是<strong>复制一份新的出来</strong>，之后在副本上怎么改都动不到原件。代码里之所以要先复制，是因为下一步要在上面做"抹掉内部元数据"这种<strong>破坏性改写</strong>，不能污染原始数据。</td>
+      </tr>
+      <tr>
+        <td><code>trace!("…")</code></td>
+        <td><strong>打一行调试日志</strong>，仅此而已，跟缓存逻辑无关，读代码时可以直接略过。（名字后面带一个感叹号的是 Rust 的<strong>宏</strong>，当成函数看就行。）</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <pre><code>/// Checks whether the current request is an incremental extension of the previous request.
+/// We only reuse an incremental input delta when non-input request fields are unchanged and
+/// `input` is a strict extension of the previous known input. Server-returned output items
+/// are treated as part of the baseline so we do not resend them.
+fn get_incremental_items(…) -&gt; Option&lt;Vec&lt;ResponseItem&gt;&gt; {
+    // ① 上一次的请求还在手上吗？不在就直接放弃（结尾的 ? = 没有就 return None）
+    let previous_request = self.websocket_session.last_request.as_ref()?;
+
+    // ② 除 input 以外的字段必须全等（就是上面那个穷尽解构的函数）
+    if !responses_request_properties_match(previous_request, request) {
+        trace!("incremental request failed, websocket reuse properties didn't match");
+        return None;                      // ← 任何一个属性不同，放弃增量，回退完整请求
+    }
+
+    // ③ 基线 = 上次发出去的 input + 服务端上次返回的 output
+    let mut previous_items = previous_request.input.clone();
+    if let Some(response) = last_response {
+        previous_items.extend_from_slice(&amp;response.items_added);
+    }
+    previous_items
+        .iter_mut()
+        .for_each(ResponseItem::clear_internal_chat_message_metadata_passthrough);
+
+    // ④ 把这次的 input 从「基线长度」处切成两半：前半段用来比对，后半段就是增量
+    let Some((request_items_to_compare, incremental_items)) =
+        request.input.split_at_checked(previous_items.len())
+    else {
+        trace!("incremental request failed, incompatible request length");
+        return None;                      // ← 比基线还短，根本不可能是延伸
+    };
+
+    // ⑤ 前半段同样抹掉内部 metadata，然后逐条比对
+    let mut request_prefix = request_items_to_compare.to_vec();
+    request_prefix
+        .iter_mut()
+        .for_each(ResponseItem::clear_internal_chat_message_metadata_passthrough);
+
+    if previous_items != request_prefix {
+        trace!("incremental request failed, items didn't match");
+        return None;                      // ← 前缀对不上，回退完整请求
+    }
+    Some(incremental_items.to_vec())      // ← 只有多出来的那几条，才是这次要发的东西
+}</code></pre>
+  <span class="src">codex-src/codex-rs/core/src/client.rs:1164-1210</span>
+
+  <p>翻译：<strong>先确认"上一次的请求还在、而且除了 input 之外的字段一个都没变"，再确认"这次的 input 就是上次那串东西后面又接了几条"。两关都过，才只发多出来的那几条。</strong>任何一步不满足，一律 <code>return None</code>——放弃增量，老老实实发完整请求。（<code>Vec&lt;ResponseItem&gt;</code> 就是"一串 ResponseItem 的动态数组"；返回类型 <code>Option&lt;Vec&lt;…&gt;&gt;</code> 就是"要么给你一串，要么什么都不给"，而"什么都不给"在调用方那边正好被读成"这次别走增量了"。）</p>
+
+  <p>③ 和 ⑤ 里那几行方法链，看着唬人，照速览表逐个替换一下就全是大白话：</p>
+
+  <ul>
+    <li><code>previous_items.extend_from_slice(&amp;response.items_added);</code> —— <strong>"把服务端上次新增的那几条，整批追加到基线数组的末尾。"</strong></li>
+    <li><code>previous_items.iter_mut().for_each(ResponseItem::clear_internal_chat_message_metadata_passthrough);</code> —— <strong>"把这个数组里的每一条 item 都过一遍，挨个抹掉它身上的内部元数据。"</strong>就是一句 for 循环，只不过循环体是一个现成的函数，于是直接把函数名写在了 <code>for_each</code> 的括号里。⑤ 里那两行是同一件事，只是换成对本次请求的前半段做。</li>
+  </ul>
+
+  <p>而这两次抹平本身，是个容易看漏、但少了就不成立的细节：<strong>比对之前，两边都先把内部元数据抹平，只比真正会送进模型的那部分内容。</strong>否则一些跟模型无关的附加字段，就会让"其实一模一样"的两串 item 比出不相等，白白丢掉一次增量。</p>
+
+  <p>通过之后，请求就变成了 <code>previous_response_id + 只有增量的 input</code>：</p>
+
+  <pre><code>ResponsesWsRequest::ResponseCreate(ResponseCreateWsRequest {
+    previous_response_id: Some(last_response.response_id),
+    input: incremental_items,
+    ..payload
+})</code></pre>
+  <span class="src">codex-src/codex-rs/core/src/client.rs:1245-1252</span>
+
+  <p>最后那行 <code>..payload</code> 是 Rust 的<strong>结构体更新语法</strong>，意思是：<strong>"这个结构体里我没写出来的那些字段，全部从 <code>payload</code> 这个已有的实例里原样搬过来。"</strong><code>payload</code> 就是本来准备发的那份完整请求。</p>
+
+  <p>所以这四行是说：<strong>拿完整请求当底子，只替换两个字段——<code>previous_response_id</code> 指向上一次的响应，<code>input</code> 只装增量的那几条；其余字段（model、tools、instructions、prompt_cache_key…）一个不改，原样带上。</strong>而"其余字段原样带上"不是顺手为之：<strong>它们必须逐字节一模一样</strong>——这正是前面那一大堆比对要保证的事。</p>
+
+  <p><strong>边界很清楚：这条链只在一个用户 turn 内有效。</strong>用户说下一句话时，要建一个新的 <code>ModelClientSession</code>。原因是那个<strong>粘性路由</strong>令牌：</p>
+
+  <div class="note">
+    <p><strong>Codex 的粘性路由是怎么"粘"的（§2 那张表里欠的解释，在这儿补上）。</strong></p>
+    <p>一个 turn 刚开始时，服务端会在<strong>响应头</strong>里回给客户端一个字符串，头的名字叫 <code>x-codex-turn-state</code>。客户端把它记住，然后<strong>在这个 turn 剩下的每一次请求里，都把这个字符串原样放进请求头带回去</strong>。服务端见到它，就知道"这还是刚才那一串请求"，于是把它<strong>发到同一个地方去处理</strong>——上一次的连接、上一次的响应状态都在那儿。这就是"粘"：<strong>一个由服务端下发、客户端原样复读的令牌，把一个 turn 里的多次请求钉在同一个落点上。</strong></p>
+    <p>而它是<strong>按 turn 发的</strong>，所以也只能在这个 turn 里用。把上一个 turn 的令牌重放到下一个 turn，属于违反客户端与服务端的约定，会引起路由错乱——<strong>源码注释在这一点上的措辞是不留余地的：这是禁止的，不是"不推荐"。</strong>所以每个 turn 都得新建一个 <code>ModelClientSession</code>，让令牌跟着一起作废。</p>
+    <span class="src">codex-src/codex-rs/core/src/client.rs:11-16, 142, 260-285</span>
+  </div>
+
+  <p>新 turn 于是回到"发完整 input"，靠 prompt cache 去命中旧前缀——<strong>增量续接断了，但缓存还在</strong>，这正是 §7.3 要掰开的三笔账。</p>
+
+  <h3>7.3 三件事必须分开算</h3>
+
+  <p>Codex 这一侧特别容易把三样东西混起来。它们是完全独立的三笔账：</p>
+
+  <div class="vs">
+    <div class="cx">
+      <h4>省什么</h4>
+      <pre><code>复用 WebSocket 连接
+  = 少一次握手
+
+复用 previous_response_id
+  = 少传字节 + 服务端不用重建状态
+
+命中 prompt cache
+  = 少做重复的 prefill 计算  ← 只有这个省算力</code></pre>
+    </div>
+    <div class="cx">
+      <h4>可以分别失效</h4>
+      <p>举例：连接还活着，但这一轮多了一个 MCP 工具。</p>
+      <ul>
+        <li>WebSocket：<strong>继续用</strong>（省了握手）</li>
+        <li><code>previous_response_id</code>：<strong>作废</strong>（<code>tools</code> 不等）</li>
+        <li>prompt cache：<strong>只能命中到工具定义之前</strong>的部分</li>
+      </ul>
+      <p class="src">codex-src/codex-rs/core/src/client.rs:215（cached_websocket_session）</p>
+    </div>
+  </div>
+
+  <p>顺带两个小事实：</p>
+
+  <ul>
+    <li><strong><code>store</code> 基本是 false。</strong>先说 <code>store</code> 是什么：请求体里的一个布尔字段，置成 true 就是让服务端<strong>把这次的响应留存下来</strong>（之后可以按 id 取回，也可以被 <code>previous_response_id</code> 引用）。Codex 里它被写成 <code>store: provider.is_azure_responses_endpoint()</code>（<span class="src">codex-src/codex-rs/core/src/client.rs:898</span>），意思是<strong>只有当你把 Codex 指向 Azure 那套端点时，它才为 true</strong>。<br>（<strong>Azure Responses endpoint</strong> = <strong>同一套 OpenAI 接口，但托管在微软 Azure 云上的那个部署</strong>——不少公司出于合规或采购原因走这条线，接口形状一样，域名和账号体系不一样。Codex 的判断办法很朴素：<strong>配置里 provider 的名字叫 <code>azure</code></strong>，<strong>或者 base_url 命中 Azure 的域名特征</strong>。<span class="src">codex-src/codex-rs/codex-api/src/provider.rs:88-90, 106-124</span>　对不走 Azure 的人来说，这一行约等于"<code>store</code> 永远是 false"。）<br>所以：<strong>Codex 不把服务端的持久 conversation 对象当作本地 thread 的权威存储</strong>，本地的 rollout 文件和活动历史才是主状态；相同前缀主要靠 prompt cache 加速。</li>
+    <li><strong>WebSocket 预热</strong>：模块注释提到 prewarm 是一次 <code>generate=false</code> 的 <code>response.create</code>——只建连接、不做推理，等它完成之后，<strong>下一次真正的请求就能同时复用这条连接和 <code>previous_response_id</code></strong>（<span class="src">client.rs:15-16, 1560, 1579</span>）。</li>
+  </ul>
+
+  <h2>八、破除一个误解：tools 写在 JSON 最后，会不会每轮都被"推到后面"？</h2>
+
+  <p>看到请求体长这样，很容易产生一个担心：</p>
+
+  <pre><code>{
+  "model": "…",
+  "instructions": "…",
+  "input": [ … 越来越长 … ],
+  "tools": [ … ]                 ← 它排在最后
+}</code></pre>
+
+  <p>担心是：<strong>每次 <code>input</code> 变长，<code>tools</code> 岂不是被越推越靠后？那前缀不就一直在变？</strong></p>
+
+  <p><strong>不是。JSON 的字段排列 ≠ 模型 token 的排列。</strong>把字段顺序改成 <code>{tools, input, instructions, model}</code>，作为一个 JSON 对象，语义完全相同。服务端按 schema 解析完字段之后，再编译成模型内部的 prompt 表示——它<strong>不会</strong>因为 <code>tools</code> 写在 JSON 末尾，就把工具的 token 拼在整段对话的后面。</p>
+
+  <p>更正确的心智模型是把请求分成<strong>两个域</strong>：</p>
+
+  <pre><code>请求身份 / 配置（稳定，几乎不动）
+├── model
+├── instructions
+├── tools
+├── reasoning 设置
+└── prompt_cache_key
+
+对话序列（不断往后追加）
+└── input[]
+    ├── U1
+    ├── A1
+    └── U2</code></pre>
+
+  <h3>反例实锤：Responses Lite 把工具搬到了 input 的最前面</h3>
+
+  <p>如果还觉得"tools 是个独立的顶层字段"是个可靠的心智模型，Codex 自己提供了最有力的反例。它有一条叫 <code>responses_lite</code> 的传输路径。</p>
+
+  <p><strong>看代码之前，先把里面那个 <code>role: "developer"</code> 钉死</strong>（开头的名词框预告过，这里正式兑现）：它<strong>不是第四种角色</strong>。前面说的"一次请求里有 system / user / assistant 三种角色"是 Anthropic 接口的叫法，而 <strong>OpenAI 的 Responses 接口把 <code>system</code> 这个角色改名叫了 <code>developer</code></strong>——<strong>同一件事的两个名字</strong>，指的都是"由开发者写死的、优先级高于用户发言的那类指令"。</p>
+
+  <p>看清楚这一点，下面这段代码干的事就一目了然了：<strong>它把本来放在顶层 <code>instructions</code> 字段里的那段系统指令，改塞进 <code>input</code> 数组里，包成一条 <code>developer</code> 消息</strong>。换的是位置和叫法，<strong>不是身份</strong>。</p>
+
+  <pre><code>let tools = create_tools_json_for_responses_api(&amp;prompt.tools)?;
+let (instructions, tools) = if model_info.use_responses_lite {
+    let mut prefix = vec![ResponseItem::AdditionalTools {
+        id: None,
+        role: "developer".to_string(),
+        tools,
+    }];
+    if !prompt.base_instructions.text.is_empty() {
+        prefix.push(ResponseItem::Message {
+            role: "developer".to_string(),
+            content: vec![ContentItem::InputText { text: prompt.base_instructions.text.clone() }],
+            …
+        });
+    }
+    input.splice(0..0, prefix);      // ← 插到 input 数组的最前面
+    (String::new(), None)            // ← 顶层 instructions 变空串，顶层 tools 变 None
+} else {
+    (prompt.base_instructions.text.clone(), Some(tools))
+};</code></pre>
+  <span class="src">codex-src/codex-rs/core/src/client.rs:841-863</span>
+
+  <p>翻译：第一行结尾那个 <code>?</code>，就是 §7.2 速览表里讲过的<strong>提前返回符号</strong>（这里的语境是"出错就把错误抛回上层，不往下走"）。<code>vec![…]</code> 是<strong>现场造一个数组</strong>，方括号里是它的初始元素。<code>let (instructions, tools) = if … { … } else { … };</code> 是<strong>一次给两个变量赋值</strong>——走哪个分支，就用哪个分支最后那个二元组里的两个值。<code>input.splice(0..0, prefix)</code> 则是<strong>在 <code>input</code> 数组的第 0 位之前，插入 <code>prefix</code> 里的那几条</strong>（<code>0..0</code> 是一段长度为 0 的区间，所以是纯插入，不删除任何东西）。</p>
+
+  <p>看清楚最后两行发生了什么：<strong>在 lite 模式下，顶层的 <code>tools</code> 字段变成了 <code>None</code>（根本不存在），顶层 <code>instructions</code> 变成了空字符串</strong>。工具定义被包成一个 <code>AdditionalTools</code> 条目，<strong>塞进了 <code>input</code> 数组的第 0 位</strong>。</p>
+
+  <figure>
+    <svg viewBox="0 0 860 320" role="img" aria-label="标准模式与 Responses Lite 的工具位置对比">
+      <text x="20" y="24" class="lbl" font-weight="650">同一个 Codex，同一批工具，两种传输模式下工具待的地方完全不同</text>
+
+      <!-- 左：标准 -->
+      <text x="40" y="60" class="lbl-cx" font-weight="650">标准 Responses 模式</text>
+      <rect x="30" y="72" width="360" height="216" rx="6" class="box"/>
+      <rect x="46" y="88" width="328" height="28" rx="4" class="box"/>
+      <text x="60" y="107" class="lbl mono" font-size="12">model: "gpt-…"</text>
+      <rect x="46" y="122" width="328" height="28" rx="4" class="box"/>
+      <text x="60" y="141" class="lbl mono" font-size="12">instructions: "You are Codex…"</text>
+      <rect x="46" y="156" width="328" height="72" rx="4" class="box"/>
+      <text x="60" y="176" class="lbl mono" font-size="12">input: [</text>
+      <text x="76" y="194" class="cap mono">U1, A1, FunctionCall, Output, U2 …</text>
+      <text x="60" y="214" class="lbl mono" font-size="12">]</text>
+      <rect x="46" y="234" width="328" height="40" rx="4" class="box-hi"/>
+      <text x="60" y="252" class="lbl-hi mono" font-size="12">tools: [ shell, apply_patch, … ]</text>
+      <text x="60" y="268" class="cap">顶层字段，写在 JSON 最后</text>
+
+      <!-- 右：lite -->
+      <text x="480" y="60" class="lbl-cx" font-weight="650">Responses Lite 模式</text>
+      <rect x="470" y="72" width="360" height="216" rx="6" class="box"/>
+      <rect x="486" y="88" width="328" height="28" rx="4" class="box"/>
+      <text x="500" y="107" class="lbl mono" font-size="12">model: "gpt-…"</text>
+      <rect x="486" y="122" width="328" height="28" rx="4" class="box"/>
+      <text x="500" y="141" class="cap mono" font-size="12">instructions: ""      ← 空了</text>
+      <rect x="486" y="156" width="328" height="118" rx="4" class="box"/>
+      <text x="500" y="176" class="lbl mono" font-size="12">input: [</text>
+      <rect x="512" y="184" width="288" height="24" rx="3" class="box-hi"/>
+      <text x="522" y="201" class="lbl-hi mono" font-size="11">developer: AdditionalTools ← 工具在这</text>
+      <text x="522" y="224" class="cap mono">developer: base instructions</text>
+      <text x="522" y="242" class="cap mono">U1, A1, U2 …</text>
+      <text x="500" y="262" class="lbl mono" font-size="12">]</text>
+      <text x="500" y="284" class="cap">顶层 tools 字段：None（压根没有）</text>
+
+      <text x="430" y="308" class="lbl-hi" text-anchor="middle" font-size="12" font-weight="650">"tools 在 JSON 最后" 根本不是一个可靠的心智模型</text>
+    </svg>
+    <figcaption>图 5：同一份工具定义，换个传输模式，位置从"顶层最后一个字段"变成了"input 数组的第 0 条"。字段位置是编码细节，不是语义。</figcaption>
+  </figure>
+
+  <div class="note">
+    <strong>⚠ 证据边界。</strong>模型内部真实的 token 序列是 OpenAI 服务端的实现细节，<strong>官方从未承诺它可以由 JSON 字段顺序推导出来</strong>。所以本节不能说死"工具的 token 一定排在最前面"。<br><br>
+    <strong>能确定的只有一条</strong>（这也是官方文档明确写的）：<strong>工具定义属于缓存匹配的内容——完全一致就能复用，一旦变化就可能失配。</strong>至于它在内部被编译到哪个位置，不必也无法推断。<br><br>
+    （ClaudeCode 那一侧不一样：源码注释直接写了 "Tool schemas render at server position 2 (before system prompt)"，那是客户端源码里白纸黑字的说法，比靠 JSON 字段顺序去推断可靠得多——但它同样来自非官方快照。）
+  </div>
+
+  <h2>九、两家对照</h2>
+
+  <div class="tw">
+  <table>
+    <thead>
+      <tr><th>维度</th><th><span class="tag tag-cc">ClaudeCode</span></th><th><span class="tag tag-cx">Codex</span></th></tr>
+    </thead>
+    <tbody>
+      <tr><td>缓存怎么启用</td><td>显式挂 <code>cache_control</code></td><td>什么都不挂，服务端自动识别重复前缀</td></tr>
+      <tr><td>缓存边界谁定</td><td>客户端定：block 级断点、scope、TTL</td><td>服务端定：自动匹配最长相同前缀</td></tr>
+      <tr><td>稳定路由键</td><td>靠断点 + scope + TTL</td><td><code>prompt_cache_key = thread_id</code></td></tr>
+      <tr><td>system 分层</td><td>哨兵切静态/动态，分 <code>global</code> / <code>org</code> / 不缓存三档</td><td>不分层，主要靠 <code>instructions</code> 本身稳定</td></tr>
+      <tr><td>message 策略</td><td>每个请求<strong>恰好一个</strong>断点，一路后移</td><td>自动匹配 <code>input[]</code> 前缀</td></tr>
+      <tr><td>同 turn 内增量续接</td><td>没有。每次都发完整 active messages</td><td><strong>有</strong>。WebSocket + <code>previous_response_id</code> + 只发增量 items</td></tr>
+      <tr><td>工具变化的后果</td><td>tools 在缓存层级最前，影响最大（~11K + 下游全部）</td><td>破坏前缀，<strong>并且</strong>直接禁掉增量续接路径</td></tr>
+      <tr><td>清旧工具结果</td><td>缓存热 → <code>cache_edits</code> 精确删除；缓存冷 → 直接改正文</td><td>工具输出<strong>第一次入库时</strong>就按预算截断，此后不再回头改</td></tr>
+      <tr><td>compact 之后</td><td>摘要成为新的缓存起点</td><td>replacement history 成为新的缓存起点</td></tr>
+      <tr><td>缓存诊断</td><td><strong>有专门的 cache-break 检测器 + diff 文件</strong></td><td>主要靠 <code>cached_tokens</code> 和遥测观察</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>最后一行"清旧工具结果"那一格，藏着一个哲学差异，值得单独点破（机制细节见 <a href="../deep-dives/q11-context-recycling.html">Q11</a>）：</p>
+
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode</span> 先进后清</h4>
+      <pre><code>完整结果先进历史
+    ↓  （过了几轮，它变旧了）
+回头把它清掉</code></pre>
+      <p><strong>后果</strong>：清理动作发生在<strong>已经被缓存过的内容</strong>上——所以才需要 cache editing 这么复杂的机制来打补丁。</p>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex</span> 入库即截</h4>
+      <pre><code>结果刚进 ContextManager
+    ↓  （立刻按 TruncationPolicy 截断）
+此后一直是这个截断版本</code></pre>
+      <p><strong>后果</strong>：<strong>永远不会回头修改已经缓存过的历史</strong>——所以它天然对 prompt cache 友好，压根不需要 cache editing。</p>
+    </div>
+  </div>
+
+  <p><strong>Codex 用"一开始就少写一点"，换掉了 ClaudeCode "后来再回去改"的全部复杂度。</strong>代价是：截断决策必须在信息最少的时候（结果刚产生时）就做完，没有后悔药。</p>
+
+  <h2>十、一个完整例子走一遍</h2>
+
+  <h3><span class="tag tag-cc">ClaudeCode</span></h3>
+
+  <pre><code>Request 1
+  Tools T                       [写入缓存]
+  System S_static               [写入缓存 · scope=global]
+  System S_dynamic              (不缓存)
+  Messages:
+    CLAUDE.md
+    U1
+    A1                          ← cache_control 断点
+
+Request 2
+  Tools T                       ✓ 命中
+  System S_static               ✓ 命中
+  System S_dynamic              ✓ 相同则继续命中
+  CLAUDE.md / U1 / A1           ✓ 命中
+  U2 / ToolCall / ToolResult      新算
+  A2                            ← 新断点，写入一段更长的缓存</code></pre>
+
+  <p>四种扰动分别打到哪一层：</p>
+
+  <div class="tw">
+  <table>
+    <thead><tr><th>你做了什么</th><th>缓存的下场</th></tr></thead>
+    <tbody>
+      <tr><td>装了个 MCP server（工具集合变了）</td><td>从最顶层的 <code>Tools</code> 开始失配。<strong>后面全废。</strong>——除非它是 <code>defer_loading</code> 的</td></tr>
+      <tr><td>只改了 CLAUDE.md</td><td><code>Tools</code> / <code>System</code> 照常命中；messages 从 CLAUDE.md 开始重算</td></tr>
+      <tr><td>cached microcompact 删了一条旧工具结果</td><td>本地历史不动，只发一条 <code>delete(cache_reference)</code>；其余前缀<strong>尽量保住</strong></td></tr>
+      <tr><td>autocompact 触发</td><td>历史被重写，旧 messages 前缀基本作废，<strong>摘要成为新的缓存起点</strong></td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h3><span class="tag tag-cx">Codex</span></h3>
+
+  <pre><code>User Turn 1 / Sampling 1
+  prompt_cache_key = thread-123
+  instructions = I ; tools = T ; input = [U1]
+        ↓ 模型调了工具，同一个 turn 内
+Sampling 2
+  previous_response_id = resp-1
+  input = [FunctionCallOutput]          ← 只发这一条（走的是 response 续接，不是 prompt cache）
+
+用户提交 U2 → 新的 User Turn 2
+  新建 ModelClientSession（turn-state 令牌不能跨 turn）
+  prompt_cache_key 仍然是 thread-123
+  instructions = I ; tools = T
+  input = [U1, Call, Output, A1, U2]    ← 又变回完整发送
+        ↓
+  旧前缀 [U1, Call, Output, A1] 通过 prompt cache 命中
+
+如果这时 tools / instructions / reasoning 任何一个变了
+  → 增量复用条件失败，完整请求重发
+  → prompt cache 只能匹配到"仍然相同的那段最长前缀"</code></pre>
+
+  <h2>十一、可以内化什么</h2>
+
+  <div class="key">
+    <span class="l">1. 一条铁律推出全部设计</span>
+    <strong>严格前缀匹配 → 按变化频率排序 → 越稳定越靠前。</strong>这一条能推出本页所有结论：为什么 CLAUDE.md 不进 system、为什么 MCP 要延迟加载、为什么新工具要加在缓存标记之后、为什么改一个字段名比加一整段文本更贵。<strong>先找到那条不可协商的约束，剩下的设计就都是它的推论。</strong>
+  </div>
+
+  <div class="key">
+    <span class="l">2. 稳定性可以贵过新鲜度</span>
+    三道锁（TTL、beta header、工具 schema 字节）都在做同一件事：<strong>宁可让新配置在本次会话里不生效，也不让请求的字节在会话中途抖动。</strong>这在很多系统里是个反直觉的取舍——但只要你能给"抖动一次"标出确切的价码（~20K / ~50-70K / ~11K tokens），这个取舍就变成一道算术题，而不是一场辩论。<br><br>
+    <strong>推论：把不可避免的损失集中到一个已经要付钱的时刻。</strong>那些锁只在 <code>/clear</code> 和 <code>/compact</code> 时才解开——因为那两个时刻缓存反正要重建。
+  </div>
+
+  <div class="key">
+    <span class="l">3. 冲突的两个目标，可以按状态分岔来解</span>
+    压缩要改历史，缓存要求历史不变。ClaudeCode 的解法不是折中，而是<strong>先问一句"缓存还在不在"，然后走两条完全相反的路</strong>：热 → 用 cache edit 精确删除，一分不赔；冷 → 随便改，反正本来就要重算。<br><br>
+    <strong>当两个目标打架时，先找那个能让矛盾消失的状态变量。</strong>
+  </div>
+
+  <div class="key">
+    <span class="l">4. 一个功能要做到"能自己解释为什么出问题"，才算做完</span>
+    构造 → 稳定化 → 编辑 → <strong>监控 → 异常解释</strong>。最后两环最容易被跳过，但它们才是把一堆技巧变成可运维体系的东西。<br><br>
+    尤其是那句 <code>likely server-side (prompt unchanged, &lt;5min gap)</code>：<strong>诚实地承认"这一类我们解释不了，而且多半不是我们的锅"，比强行归因有价值得多</strong>——它直接省下了工程师去客户端白抓 bug 的时间。
+  </div>
+
+  <div class="key">
+    <span class="l">5. 让编译器替你记住容易忘的事</span>
+    Codex 那个穷尽式解构：<strong>加一个新请求字段，这个缓存复用判断函数就编译不过。</strong>缓存正是"忘了考虑一个字段就悄悄多花几万 token、还长期没人发现"的重灾区——这种地方值得花力气，把人的判断变成机器的强制检查。
+  </div>
+
+  <div class="note">
+    <strong>本页的证据边界汇总（三条，都很重要）：</strong>
+    <ol>
+      <li><strong>cached microcompact 的实现模块不在公开快照里。</strong><code>cachedMicrocompact.ts</code> 文件不存在、<code>cachedMCConfig.ts</code> 是返回 <code>null</code> 的桩、<code>CACHE_EDITING_BETA_HEADER</code> 在 betas.ts 里找不到（源码注释自称 "ant-only"）。可以确认的只有调用边界、线格式字段名和设计意图；<strong>不能推断普通 Messages API 用户能拿到"删了还不失效"的效果</strong>。它的触发/保留阈值来自 GrowthBook 远程实验，<strong>没有对所有用户永远有效的固定值</strong>。</li>
+      <li><strong><code>addCacheBreakpoints</code> 那段注释里提到的服务端内部组件</strong>（Mycro、page_manager、KVCC）<strong>从未公开文档化</strong>，无法独立验证。确定的只是客户端的行为：恰好一个断点、fork 挪到倒数第二条。</li>
+      <li><strong>服务端内部的 token 序列不承诺可由 JSON 字段顺序推导</strong>（Responses 侧）。能确定的只是"工具定义属于缓存匹配内容"。此外，本站读的 <code>claudecode-src</code> 是 npm source map 还原的<strong>非官方快照</strong>，常量与函数名会随版本漂移；time-based microcompact 默认 <code>enabled: false</code>，是一条实验路径。</li>
+    </ol>
+  </div>
+
+  <div class="rel">
+    <h4>相关</h4>
+    <ul>
+    <li><a href="../deep-dives/q11-context-recycling.html">Q11 · 上下文五级回收</a></li>
+    <li><a href="../deep-dives/q1-context-assembly.html">Q1 · 上下文怎么塞进 LLM</a></li>
+    <li><a href="../deep-dives/q2-tool-schema-wire.html">Q2 · 工具以何形式告诉 LLM</a></li>
+    </ul>
+  </div>
+
+  <div class="foot">
+    <p>WTFisHarness · q12 · prompt-cache-engineering<br>
+    源码引用基于本地快照 <code>claudecode-src/</code>（npm source map 还原，非官方）与 <code>codex-src/</code>（openai/codex 公开仓库）。常量与行号会随版本漂移，请以你手上的源码为准。</p>
+  </div>
+
+</div>
+</body>
+</html>

@@ -1,0 +1,768 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>超长 bash 输出怎么处理？ · WTFisHarness</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<div class="wrap">
+
+  <nav class="nav">
+    <a href="../index.html" class="home">WTFisHarness</a>
+    <a href="../index.html#foundations">前置知识</a>
+    <a href="../index.html#concepts">九大组件</a>
+    <a href="../index.html#deep">专项深挖</a>
+    <a href="../graph.html">关系图</a>
+    <span class="spacer"></span>
+    <a href="https://github.com/Rito-w/ClaudeCode">ClaudeCode</a>
+    <a href="https://github.com/openai/codex">Codex</a>
+  </nav>
+
+  <div class="crumb"><a href="../index.html#deep">专项深挖</a> / q3 · long-output</div>
+
+  <h1>超长 bash 输出怎么处理？</h1>
+  <p class="lede">一条 <code>npm install</code> 能吐出几十万字符，而模型一次能读进去的文字量有硬上限，两者差着一两个数量级。所以这些输出绝不可能原样递给模型，替模型跑命令的那层程序必须先把它裁短。ClaudeCode 和 Codex 都得裁——但它们裁的方向、留下的东西、给模型的补救手段几乎完全相反。这一页把两套做法拆到确切的常量和提示语原文。</p>
+
+  <h2>先把画面建立起来</h2>
+
+  <p>让一个 <a href="../foundations/f1-what-is-agent-harness.html">agent</a>（能自己调工具、连续行动的 AI 程序，比如 ClaudeCode、Codex 这类"AI 命令行助手"）跑一句 <code>npm install</code>、<code>cmake --build .</code> 或者 <code>grep -r foo</code>，终端上会哗啦啦滚过几万行。这里有个关键的错位：<strong>模型根本没有"终端"可看。</strong>它不是坐在屏幕前的另一个人，它能看到的一切，都是被程序整理成纯文字、拼进下一次 API 请求里的。而一次请求能塞进去多少文字，是有硬上限的。所以几十万字符的 stdout 绝不可能原样递回去——中间那层程序必须先动刀。</p>
+
+  <p>这一页拆的就是这把刀：阈值常量在哪个文件哪一行、砍掉的是哪一段、剩下的那截被包成什么样递给模型、模型想要回丢掉的部分该怎么办。<strong>顺序是：先花两分钟对齐几个词和几个数字</strong>（不对齐的话，后面满页的 30k / 32MiB / 1MiB 会糊成一团）<strong>，然后就一头扎进源码，一行一行拆。</strong></p>
+
+  <div class="note">
+    <strong>四个词先钉死：三个必备概念，外加一个中文里必然会踩的坑。</strong>（这几个词都不熟，就先看 <a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 怎么被调用</a>，那页是这一切的词汇表。）<br><br>
+
+    <strong>① harness。</strong>这个词字面意思是"马具、挽具"——套在马身上、把马的力气传到车上的那套皮带。在这里它指的是：<strong>包在模型外面、真正替它去执行命令、读写文件、再把结果喂回去的那层程序</strong>。ClaudeCode 和 Codex 本身就是两个 harness（详见 <a href="../foundations/f1-what-is-agent-harness.html">前置1</a>）。本页里凡是说"harness 决定截多少""harness 把输出落盘"，说的都是这层 TS / Rust 写的程序代码。<br><br>
+
+    <strong>② 模型其实不能亲手跑 bash。</strong>它只是吐出一个 <a href="../foundations/f2-how-llm-is-called.html#toolcall">tool_use</a> 请求——意思是"我<em>想</em>跑这条命令"，仅仅是一个意图。harness 收到后真去执行，把命令输出当成 <code>tool_result</code> 文本，塞进下一轮对话再发给模型。<strong>所以"输出怎么处理"这件事，从头到尾都是 harness 在做主，模型只是被动收到一段已经被裁好的文字。</strong><br><br>
+
+    <strong>③ context window（上下文窗口）。</strong>一次请求里能塞进去的文字量的硬上限，按 <strong>token</strong> 计——token 是模型眼里的一个"字/词块"，英文里粗算 <strong>1 token ≈ 4 字节</strong>。system 提示词、工具清单、全部对话历史，全都挤在这一个桶里，超了直接报错。这正是必须截断的根本原因（详见 <a href="../foundations/f2-how-llm-is-called.html#maxtokens">前置2 · context window</a>）。<br><br>
+
+    <strong>④ 那个坑：本页有两个"壳"，是完全不同的东西。</strong><br>
+    <strong>harness</strong>（上面那个）= 整个 agent 程序，用 TypeScript / Rust 写的，是"驾驶员"。<br>
+    <strong>shell</strong> = 真正的 <code>/bin/bash</code> 进程，是被驾驶的那匹马。<br>
+    后面会反复出现"持久 shell""shell handler""shell 工具"——这些说的<strong>全是第二种</strong>，是操作系统里那个货真价实的 bash 进程。中文里两者都容易被叫成"壳"，所以本页此后一律：说程序层就写 <strong>harness</strong>，说进程就写 <strong>shell</strong>，不混用。<br><br>
+
+    （后面凡是 TS/Rust 语法卡壳，随时翻 <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · TS/Rust 语法速览</a>，或直接看它的 <a href="../foundations/f3-reading-ts-rust-for-cpp.html#cheat">三列速查表</a>。）
+  </div>
+
+  <div class="key">
+    <span class="l">一句话回答</span>
+    <strong><span class="tag tag-cc">ClaudeCode</span> = 保留开头（head-keep）+ 全量落盘 + 把文件路径交给模型按需读</strong>；
+    <strong><span class="tag tag-cx">Codex</span> = 中间省略（保留头+尾，挖掉中间）+ 不落盘 + 让模型自己加预算重取</strong>。
+    两者给模型的阈值都很小（<strong>30,000 字符</strong> vs <strong>10,000 字节</strong>），但取舍方向刚好对立：一个赌"重要信息在开头、丢的数据都在磁盘"，一个赌"shell 输出首尾都要命、丢了就真丢"。
+  </div>
+
+  <figure>
+    <svg viewBox="0 0 780 222" role="img" aria-label="head-keep 与 middle-elide 两种截断方向对比">
+      <text class="cap" x="40" y="18">原始 stdout（可达几十万字符 / MB 级）</text>
+      <rect class="box" x="40" y="26" width="700" height="30" rx="5"/>
+      <text class="lbl" x="390" y="46" text-anchor="middle">完整输出</text>
+
+      <text class="lbl-cc" x="40" y="92">ClaudeCode — head-keep（保留开头，丢尾部）</text>
+      <rect class="box-cc" x="40" y="100" width="190" height="32" rx="5"/>
+      <text class="lbl-cc" x="135" y="120" text-anchor="middle">开头 30k 字符 ✓</text>
+      <rect class="box dashed" x="230" y="100" width="510" height="32" rx="5"/>
+      <text class="cap" x="485" y="120" text-anchor="middle">尾部截断 —— 但全量落盘（≤64MiB），可 tail 读回</text>
+
+      <text class="lbl-cx" x="40" y="176">Codex — middle-elide（保留头+尾，挖中间）</text>
+      <rect class="box-cx" x="40" y="184" width="150" height="32" rx="5"/>
+      <text class="lbl-cx" x="115" y="204" text-anchor="middle">头 ✓</text>
+      <rect class="box dashed" x="190" y="184" width="400" height="32" rx="5"/>
+      <text class="cap" x="390" y="204" text-anchor="middle">…N chars truncated…（挖掉，不落盘）</text>
+      <rect class="box-cx" x="590" y="184" width="150" height="32" rx="5"/>
+      <text class="lbl-cx" x="665" y="204" text-anchor="middle">尾 ✓</text>
+    </svg>
+    <figcaption>同一段输出，CC 留头、CX 留头尾——虚线区是被丢弃的部分</figcaption>
+  </figure>
+
+  <h2 id="numbers">路标：满页的数字分三类</h2>
+
+  <p>接下来会冒出一大堆常量——30k、150k、50k、32MiB、64MiB、10k、1MiB、8KB。乍看像一团乱麻，其实它们分属<strong>三个互不相干的目的</strong>。这张分类表是往下读的钥匙：每遇到一个数字，先问它属于哪一类，就不会乱。</p>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>这个数字是干嘛的</th><th>为谁而设</th><th>ClaudeCode</th><th>Codex</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>① 给模型看多少</strong><br>（省 context window / 省钱）</td>
+          <td>模型</td>
+          <td>30,000 字符（上限可调到 150k）；预览段 2KB</td>
+          <td>10,000 字节（≈2,500 token）</td>
+        </tr>
+        <tr>
+          <td><strong>② 进程内存别被撑爆</strong><br>（防 <strong>OOM</strong> = Out Of Memory，内存被吃光后进程直接被系统杀掉；跟模型无关）</td>
+          <td>harness 自己</td>
+          <td>内存累加器 32MiB（<code>2^25</code>）</td>
+          <td><a href="#unified">持久会话</a>环形缓冲 1MiB</td>
+        </tr>
+        <tr>
+          <td><strong>③ 磁盘/传输块的上限</strong><br>（工程护栏）</td>
+          <td>文件系统 / 管道</td>
+          <td>落盘全量最多 64MiB</td>
+          <td>每次增量推送块 8KB</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p><span class="src">表里那个"持久会话"是什么</span>现在只需要知道一件事：Codex 有一条执行路径，会开一个<strong>一直活着的 bash 进程</strong>——跑完一条命令它不退出，可以接着往它的 stdin 里敲下一条，像人真的坐在终端前面一样。<strong>本页管它叫"持久会话"。</strong>它一直活着，输出就一直往里流，所以内部得有个 1MiB 的缓冲上限兜着——纯粹是防内存爆，跟"给模型看多少"没关系。知道"是个不退出的 bash 会话"就够往下读了；它在源码里叫什么、跟 ClaudeCode 那个持久 shell 有什么区别，都放在 <a href="#unified">后面专门的一节</a>。</p>
+
+  <p>注意①比②③小了三个数量级。这句话是整页最该带走的一条：<strong>截断主要是为了省 token，不是内存不够。</strong>机器完全扛得住 32MiB 的字符串，是模型的窗口扛不住。</p>
+
+  <h3>把"小"换算成具体数字：30k 到底占了窗口的多少？</h3>
+
+  <p>光说"小"是没有画面感的。给一个锚点：ClaudeCode 里，模型的上下文窗口默认就是一个明明白白的常量——<strong>200,000 token</strong>。<span class="src">src/utils/context.ts:8-9 · <code>MODEL_CONTEXT_WINDOW_DEFAULT = 200_000</code></span>（Codex 那边同样把每个模型的 context window 写在 <code>models.json</code> 的模型条目里，量级相同。）按 1 token ≈ 4 字节粗算，200,000 token ≈ <strong>800 KB 文本</strong>，而这 800KB 是<strong>整场对话的总预算</strong>：system 提示词、全部工具说明书、用户说的每句话、模型说的每句话、之前每一次工具调用的结果，全挤在这一个桶里。于是：</p>
+
+  <figure>
+    <svg viewBox="0 0 780 224" role="img" aria-label="200k token 窗口与两种截断阈值的比例">
+      <text class="cap" x="40" y="22">一次请求的全部预算：context window = 200,000 token ≈ 800KB 文本（system + 工具清单 + 全部历史，共用这一个桶）</text>
+      <rect class="box" x="40" y="32" width="700" height="30" rx="5"/>
+      <text class="lbl" x="390" y="52" text-anchor="middle">200,000 token</text>
+
+      <text class="cap" x="40" y="90">一条 npm install 的原始 stdout（约 300k 字符 ≈ 75k token）——光这一条命令就吃掉窗口的 37%</text>
+      <rect class="box-hi" x="40" y="98" width="262" height="30" rx="5"/>
+      <text class="lbl-hi" x="171" y="118" text-anchor="middle">75,000 token</text>
+
+      <text class="cap" x="40" y="152">截断之后，真正塞回对话里的：</text>
+      <rect class="box-cc" x="40" y="160" width="26" height="24" rx="4"/>
+      <text class="lbl-cc" x="74" y="177">ClaudeCode 留 30k 字符 ≈ 7,500 token —— 窗口的 3.75%</text>
+      <rect class="box-cx" x="40" y="192" width="9" height="24" rx="4"/>
+      <text class="lbl-cx" x="74" y="209">Codex 留 10k 字节 ≈ 2,500 token —— 窗口的 1.25%</text>
+    </svg>
+    <figcaption>不截断，一条命令就啃掉三分之一个窗口；截断后各自只占百分之几——这就是那把刀存在的全部理由</figcaption>
+  </figure>
+
+  <p>有了这几个数，前面那句"三个数量级"就落地了：</p>
+  <ul>
+    <li><strong>给模型的阈值</strong>：30k 字符 ≈ 7.5k token（窗口的 <strong>3.75%</strong>）；10k 字节 ≈ 2.5k token（<strong>1.25%</strong>）。一次工具调用只配吃掉窗口的百分之几——因为一次任务里模型要跑几十条命令，每条都占 30% 的话，三条就没了。</li>
+    <li><strong>防 OOM 的兜底</strong>：32MiB ≈ 3,350 万字符 ≈ 840 万 token ——<strong>相当于 42 个满窗口</strong>。它压根不是同一个量级的东西，它只是不想让进程被一条疯狂刷屏的命令撑爆内存。</li>
+    <li>所以"截断是为了省 token，不是内存不够"这句话，现在有确切比例撑着了：<strong>1100 倍的差距</strong>（32MiB ÷ 30k 字符）。</li>
+  </ul>
+
+  <p>路标立完了。下面开始进源码。</p>
+
+  <h2><span class="tag tag-cc">ClaudeCode</span>：head-keep + 全量落盘 + 给路径</h2>
+
+  <p>ClaudeCode 的处理是<strong>四层结构</strong>，先看全貌，再逐层拆。核心是 head-keep（保留最前面、丢尾部），计量单位是<strong>字符数</strong>；而真正的关键在于<strong>完整输出永远写到磁盘</strong>，模型手里拿到的只是"截断预览 + 磁盘文件路径"。</p>
+
+  <p><span class="src">先解释四个自造词</span>下面会反复出现四个项目内部的名字，一次说清，后面就不再打断：</p>
+  <ul>
+    <li><strong>BashTool</strong> —— "跑 shell 命令"这个工具在 ClaudeCode 里的实现类。模型说"我要跑 <code>ls</code>"，接住这个请求、真去执行的就是它。</li>
+    <li><strong>持久 shell</strong> —— harness 维护的一个<strong>常驻的真 bash 进程</strong>（注意是上面说的第二种"壳"：操作系统进程，不是 harness 本身）。之所以要常驻，是因为如果每条命令都新起一个 bash，那模型上一条 <code>cd src/</code>、下一条 <code>make</code> 就跑错目录了——同一个 shell 才能让 <code>cd</code>、<code>export</code> 的效果跨命令保留。它同时也是本页的主角之一：<strong>命令的完整输出，是由这个常驻 shell 直接写进一个磁盘文件的。</strong>（进程模型的细节见 <a href="q7-process-control.html">q7 · 进程控制</a>。）</li>
+    <li><strong>tool-results</strong> —— 一个磁盘目录，专门存放"太大、不划算直接塞进对话"的工具输出。</li>
+    <li><strong><code>&lt;persisted-output&gt;</code></strong> —— 包住那段给模型的消息的一个自定义标签（persist = 持久化，即写到磁盘上）。它纯粹是 ClaudeCode 跟模型之间的私下约定，不是什么行业标准；把它当成一个"这块内容我存盘了，路径在此"的信封就行。</li>
+  </ul>
+
+  <p>四层是这么串起来的：<strong>内存累加器兜底</strong>（防 OOM）<strong> → 持久 shell 把完整输出写到磁盘</strong>（一个字不丢）<strong> → BashTool 再把这个文件挂进 tool-results 目录</strong>（归档）<strong> → 最后拼一段 <code>&lt;persisted-output&gt;</code> 消息给模型</strong>（预览 + 路径）。下面按顺序拆。</p>
+
+  <h3>阈值常量（字符数，可用环境变量覆盖）</h3>
+  <pre><code>export const BASH_MAX_OUTPUT_UPPER_LIMIT = 150_000
+export const BASH_MAX_OUTPUT_DEFAULT = 30_000
+
+export function getMaxOutputLength(): number {
+  const result = validateBoundedIntEnvVar(
+    'BASH_MAX_OUTPUT_LENGTH',
+    process.env.BASH_MAX_OUTPUT_LENGTH,
+    BASH_MAX_OUTPUT_DEFAULT,      // 默认 30_000 字符
+    BASH_MAX_OUTPUT_UPPER_LIMIT,  // 上限 150_000 字符
+  )
+  return result.effective
+}</code></pre>
+  <span class="src">src/utils/shell/outputLimits.ts:1-14</span>
+  <p><strong>这段在干什么。</strong>就一句话：读环境变量 <code>BASH_MAX_OUTPUT_LENGTH</code>，没设就用默认 30000，并把值夹在 <code>[默认, 上限]</code> 区间里，返回最终生效值。<br>
+  <strong>语法解读。</strong><code>export const</code> 是一个对外可见的全局常量——<code>export</code> 表示别的文件能引用到它，不写 <code>export</code> 就只在本文件内可见（类似 C 里的文件内 <code>static</code>）；<code>150_000</code> 里的下划线只是千分位分隔符，值就是 <code>150000</code>；<code>process.env.X</code> 就是读环境变量，等同于 <code>getenv("X")</code>；返回类型写在参数表<em>后面</em>（<code>): number</code>），这是 TS 的习惯。</p>
+  <p><strong>默认 30,000 字符，上限 150,000 字符。</strong>这是<strong>操作员</strong>级别的旋钮——装这个 agent 的人可以改环境变量，模型自己改不了（模型只能吐 tool_use 请求，碰不到进程的环境变量；这正是 <a href="../foundations/f1-what-is-agent-harness.html">前置1</a> 里那条"模型只产生意图、不产生效果"的闸门思想在这里的体现）。这个变量还被登记进"受管理环境变量"清单，会显示在 <code>/doctor</code> 面板（ClaudeCode 自带的一个环境体检界面，用来核对"这台机器上，这些旋钮实际生效的值是多少"）。<span class="src">src/utils/managedEnvConstants.ts:133 · src/screens/Doctor.tsx:145-147</span></p>
+
+  <h3>head-keep 截断长什么样</h3>
+  <p>先看最直白的一段。<code>formatOutput()</code> 在主路径上其实主要服务 notebook 场景（真正的 bash 主路径走下面的落盘管道），但整页数它把 head-keep 的逻辑写得最干净，适合先拿来建立直觉。</p>
+
+  <div class="note">
+    <strong>动代码之前，先立一条阅读约定——不然这一段极容易读岔。</strong><br><br>
+
+    真实源码一个函数动辄上百行，全贴出来只会淹没重点，所以我会<strong>把跟本页主线无关的字段、分支、参数类型折掉</strong>。折掉的地方，本页<strong>一律写成注释形式</strong>：<code>/* …其余字段省略… */</code>、<code>/* …类型省略… */</code>。看到这种注释，就念作"这儿还有别的代码，我删了，跟本页没关系"。除此之外，代码块里的每一个字符都是<strong>源码原样</strong>。<br><br>
+
+    <strong>为什么要专门声明"省略一定写成注释"这条规矩？因为三个点 <code>...</code> 在 TS 里是一段真语法，跟中文里表示省略的省略号长得一模一样。</strong>这段语法叫<strong>展开运算符</strong>（spread）：<code>{ ...a, b: 1 }</code> 的意思是"把对象 <code>a</code> 里的字段一个不落地照抄过来，再补一个字段 <code>b</code>"（相当于先整个拷一份，再改其中一个成员）。<br>
+    麻烦就在这儿：<strong>假如我在代码块里直接打三个点，当"此处删了几行"用，那这三个点到底是源码里本来就有的语法，还是我留下的记号？两者长得完全一样，没法分辨。</strong>所以本页的省略一律写成 <code>/* … */</code> 注释。反过来讲：<strong>凡是代码块里裸露出现的 <code>...</code>，都是源码里真有的字符，不是我省略了什么</strong>（比如下面截断提示语里的那对 <code>...</code>，是要原样打印给模型看的——模型收到的文本里真的有那几个点）。
+  </div>
+
+  <pre><code>export function formatOutput(content: string) {
+  // 图片走旁路：整段跳过截断，一个字符都不砍
+  if (isImageOutput(content)) return { totalLines: 1, truncatedContent: content, isImage: true }
+
+  const maxOutputLength = getMaxOutputLength()      // 30_000
+  if (content.length &lt;= maxOutputLength) {          // 没超 → 原样返回
+    return { truncatedContent: content, /* …其余字段省略… */ }
+  }
+
+  const truncatedPart = content.slice(0, maxOutputLength)  // ★ 只取开头 30k
+  const remainingLines = countCharInString(content, '\n', maxOutputLength) + 1
+  const truncated = `${truncatedPart}\n\n... [${remainingLines} lines truncated] ...`  // ★ 提示语
+  return { truncatedContent: truncated, /* …其余字段省略… */ }
+}</code></pre>
+  <span class="src">src/tools/BashTool/utils.ts:133-165</span>
+  <p><strong>这段在干什么。</strong>没超阈值就原样返回；超了就只留开头 N 个字符，末尾接一句"还有多少行被截掉了"。<br>
+  <strong>语法解读。</strong><code>content.slice(0, n)</code> 就是取子串（≈ <code>substr(0, n)</code>）；反引号包起来的 <code>`${x} 文本`</code> 是模板字符串，把变量的值直接插进文本里（就是一句格式化拼接）；返回值那个 <code>{ totalLines: 1, isImage: true }</code> 是随手拼出来的匿名对象——TS 里不用先声明一个 struct，写出来就是了。</p>
+  <p><strong>顺便对齐一下两处 <code>...</code>，它们完全不是一回事：</strong>倒数第三行模板字符串里那句 <code>... [${remainingLines} lines truncated] ...</code>，前后各三个英文句点是<strong>真要打印给模型看的字面文字</strong>——模型收到的文本里真的就有那六个点。而两个 <code>return</code> 里的 <code>/* …其余字段省略… */</code> 是我折掉的代码，源码里那儿还有几个跟本页无关的字段（行数统计之类）。</p>
+  <p>三个要点：截断方向是 <strong>HEAD</strong>（<code>slice(0, maxOutputLength)</code> 死死保留最前面）；给模型的提示语原文是 <code>\n\n... [&lt;剩余行数&gt; lines truncated] ...</code>；<strong>图片会走一条旁路，根本不参与截断</strong>——<code>data:image/...;base64,</code> 开头的内容整个跳过这段逻辑，一刀不砍（原因很实在：一张图在文本里就是一长串 base64 编码，从中间砍断就成了谁也解不开的垃圾数据，还不如整个交给图像缩放逻辑另行处理）。</p>
+
+  <h3>第一层：内存累加器，防 OOM 的 32MiB 兜底</h3>
+  <p>BashTool 实际执行命令时，stdout 是一块一块流进来的（就像 <code>read()</code> 一个管道，一次读回来一截），得先有个东西把它们攒起来。这个东西叫 <code>EndTruncatingAccumulator</code>（accumulator = 累加器；End-Truncating = "截掉末尾的"）。它是上面那张表里的<strong>第②类数字</strong>——防止进程内存被一条疯狂刷屏的命令撑爆，跟"给模型看多少"是两码事。</p>
+  <pre><code>const MAX_STRING_LENGTH = 2 ** 25   // = 33,554,432 ≈ 32 MiB
+
+export class EndTruncatingAccumulator {
+  append(str) {
+    if (this.content.length + str.length &gt; this.maxSize) {   // 满了就丢后续
+      const remainingSpace = this.maxSize - this.content.length
+      if (remainingSpace &gt; 0) this.content += str.slice(0, remainingSpace)
+      this.isTruncated = true
+    } else { this.content += str }
+  }
+  toString() {
+    if (!this.isTruncated) return this.content
+    const truncatedKB = Math.round((this.totalBytesReceived - this.maxSize) / 1024)
+    return this.content + `\n... [output truncated - ${truncatedKB}KB removed]`  // ★ 另一种提示语
+  }
+}</code></pre>
+  <span class="src">src/utils/stringUtils.ts:88,140-220 · 用处 BashTool.tsx:636</span>
+  <p><strong>这段在干什么。</strong>往里灌数据（<code>append</code>），灌到 32MiB 就把后面来的全扔掉、并竖一个 <code>isTruncated</code> 标志位；最后 <code>toString()</code> 输出时，如果确实丢过东西，就在末尾追一句"丢了多少 KB"。<br>
+  <strong>语法解读。</strong><code>2 ** 25</code> 是 2 的 25 次方（<code>**</code> 是幂运算符，写成移位就是 <code>1 &lt;&lt; 25</code>），正好 32 MiB；<code>class</code> 就是类，<code>this.content</code> 就是 <code>this-&gt;content</code>；<code>toString()</code> 相当于给这个类写了一个 <code>to_string()</code> 成员函数。</p>
+  <p>名字虽然叫 "EndTruncating"（截掉末尾），但方向跟前面完全一致——<strong>保留开头、丢弃尾部</strong>，还是 head-keep。提示语原文：<code>\n... [output truncated - NKB removed]</code>。</p>
+
+  <h3>第二、三层：全量落盘 + 硬链接进 tool-results</h3>
+  <p>这才是 ClaudeCode 真正的杀手锏，也是它跟 Codex 分道扬镳的地方：<strong>完整输出一个字都不丢，全部写到磁盘上。</strong>给模型的只是从这个文件头部读回来的一小段。</p>
+  <p>负责这件事的是前面介绍过的<strong>持久 shell</strong>（那个常驻的真 bash 进程）的输出对象 <code>TaskOutput</code>。它把这次命令的全部 stdout 写进一个磁盘文件 <code>this.path</code>，然后只把<strong>开头 30k 字节</strong>读回内存。也就是说，内存里那个 32MiB 的累加器只是个兜底，<em>真正的完整数据一直躺在文件系统里</em>。</p>
+  <p>下面这张图是这四层的全貌。图右下角那个回头的虚线箭头写着 <strong>FileRead</strong> —— 先把这个词认了：<strong><code>FileRead</code> 是 ClaudeCode 里"读文件"这个工具</strong>，模型可以调它，还能带 <code>offset</code> / <code>limit</code> 参数（从第几行开始、读多少行），所以它能精确地把文件里任意一段捞回来。那条虚线的意思就是：<strong>模型拿到磁盘路径之后，可以自己回头去把被截掉的部分读回来</strong>——这是 ClaudeCode 这套设计的整个立足点。</p>
+
+  <figure>
+    <svg viewBox="0 0 780 196" role="img" aria-label="ClaudeCode 超长输出四层落盘管道">
+      <defs>
+        <marker id="q3b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+      <g class="arrow">
+        <path d="M134 59 L158 59" marker-end="url(#q3b)"/>
+        <path d="M278 59 L302 59" marker-end="url(#q3b)"/>
+        <path d="M434 59 L458 59" marker-end="url(#q3b)"/>
+        <path d="M590 59 L614 59" marker-end="url(#q3b)"/>
+        <path class="dashed" d="M660 82 L660 160 L594 160" marker-end="url(#q3b)"/>
+        <path d="M369 140 L369 84" marker-end="url(#q3b)"/>
+      </g>
+
+      <rect class="box" x="16" y="36" width="118" height="46" rx="6"/>
+      <text class="lbl" x="75" y="63" text-anchor="middle">bash / stdout</text>
+
+      <rect class="box" x="160" y="36" width="118" height="46" rx="6"/>
+      <text class="lbl" x="219" y="59" text-anchor="middle"><tspan x="219">累加器</tspan><tspan x="219" dy="16">32MiB</tspan></text>
+
+      <rect class="box-cc" x="304" y="36" width="130" height="46" rx="6"/>
+      <text class="lbl-cc" x="369" y="59" text-anchor="middle"><tspan x="369">落盘全量</tspan><tspan x="369" dy="16">this.path</tspan></text>
+
+      <rect class="box-cc" x="460" y="36" width="130" height="46" rx="6"/>
+      <text class="lbl-cc" x="525" y="59" text-anchor="middle"><tspan x="525">tool-results</tspan><tspan x="525" dy="16">≤64MiB</tspan></text>
+
+      <rect class="box-hi" x="616" y="36" width="150" height="46" rx="6"/>
+      <text class="lbl-hi" x="691" y="59" text-anchor="middle"><tspan x="691">&lt;persisted-output&gt;</tspan><tspan x="691" dy="16">2KB 预览+路径</tspan></text>
+
+      <rect class="box-hi" x="304" y="140" width="290" height="40" rx="6"/>
+      <text class="lbl-hi" x="449" y="164" text-anchor="middle">模型用 FileRead / tail 读磁盘全量</text>
+    </svg>
+    <figcaption>完整输出永远落盘；模型拿到路径后可回去精确读回尾部——数据不丢（FileRead = ClaudeCode 的读文件工具，带 offset/limit）</figcaption>
+  </figure>
+
+  <pre><code>// TaskOutput.ts:297-311  从磁盘 output 文件只读回前 getMaxOutputLength() 字节
+async #readStdoutFromFile(): Promise&lt;string&gt; {
+  const maxBytes = getMaxOutputLength()                       // 30_000
+  const { content, bytesRead, bytesTotal } =                  // ★ 一次接住返回对象里的三个字段
+    await readFileRange(this.path, 0, maxBytes)               // ★ 只读开头
+  this.#outputFileRedundant = bytesTotal &lt;= bytesRead         // 全读完了 → 文件可删
+  return content
+}
+
+// BashTool.tsx:728-753  把落盘文件复制进 tool-results 目录
+const MAX_PERSISTED_SIZE = 64 * 1024 * 1024;   // ★ 64 MiB 硬顶
+if (fileStat.size &gt; MAX_PERSISTED_SIZE) {
+  await fsTruncate(result.outputFilePath, MAX_PERSISTED_SIZE);  // 超 64MB 才砍
+}
+try { await link(result.outputFilePath, dest); }        // 优先硬链接（零拷贝）
+catch { await copyFile(result.outputFilePath, dest); }  // 失败退化为复制</code></pre>
+  <span class="src">src/utils/task/TaskOutput.ts:297-311 · src/tools/BashTool/BashTool.tsx:728-753</span>
+  <p><strong>这段在干什么。</strong>上半段：从落盘文件里<strong>只读开头 30k 字节</strong>。<code>readFileRange(path, 0, maxBytes)</code> —— 起点 0、长度 maxBytes，方向明摆着是 head；它返回的是<strong>一个对象</strong>，里面装着三样东西：读到的内容 <code>content</code>、这次实际读了多少字节 <code>bytesRead</code>、文件一共有多少字节 <code>bytesTotal</code>。拿到这三个数就能顺手记一个 <code>#outputFileRedundant</code> 标志：如果<em>整个文件都被读完了</em>（<code>bytesTotal &lt;= bytesRead</code>），说明它压根没超阈值、内容已经全在手上，那这个磁盘文件就是多余的，可以删。下半段：把这个文件挂进 tool-results 目录，只有超过 64MiB 才真去砍磁盘文件本身。<br>
+  <strong>语法解读。</strong><code>const { content, bytesRead, bytesTotal } = await readFileRange(...)</code> 里等号左边那对花括号叫<strong>解构</strong>：函数还回来一个对象，这一行<strong>按字段名把里面的三个字段一次性各自接进三个同名变量</strong>，省掉 <code>const content = result.content</code> 这样三行赋值（Python 里 <code>a, b = f()</code> 是同一个套路，只不过 JS 这里是按名字对号入座，不是按位置）。<br>
+  <code>async fn(): Promise&lt;string&gt;</code> —— <code>Promise&lt;string&gt;</code> 是一张"欠条"：函数立刻返回这张欠条，事情办完了它才兑现成一个真正的字符串。<code>await</code> 就是"在这儿等这张欠条兑现，兑现了再往下走"。这样写的好处是等待期间线程不会干等着，可以去干别的（细节见 <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3</a>）。方法名前那个 <code>#</code> 是 TS 的<strong>真私有</strong>字段/方法，比 <code>private</code> 还严——类外面连"看得见但不让碰"都做不到，语言层面直接访问不到。<code>link()</code> 是建硬链接（同一份数据挂两个目录项，零拷贝，就是 POSIX 的 <code>link(2)</code>），失败（比如跨文件系统）才退化成真复制 <code>copyFile()</code>。</p>
+
+  <h3>第四层：给模型的那段 <code>&lt;persisted-output&gt;</code> 消息</h3>
+  <p>输出被落盘之后，本来要塞进对话的 <code>tool_result</code>（还记得吗——就是 harness 把命令结果喂回给模型的那条消息）会被<strong>整个换掉</strong>，换成下面这段文字。这就是模型真正看到的东西——一段 2KB 的开头预览，加一个磁盘路径。</p>
+  <pre><code>export const PERSISTED_OUTPUT_TAG = '&lt;persisted-output&gt;'   // :30
+export const PREVIEW_SIZE_BYTES = 2000                    // :109
+
+export function buildLargeToolResultMessage(result): string {
+  let message = `${PERSISTED_OUTPUT_TAG}\n`
+  message += `Output too large (${formatFileSize(result.originalSize)}). Full output saved to: ${result.filepath}\n\n`
+  message += `Preview (first ${formatFileSize(PREVIEW_SIZE_BYTES)}):\n`
+  message += result.preview
+  message += result.hasMore ? '\n...\n' : '\n'
+  message += PERSISTED_OUTPUT_CLOSING_TAG   // '&lt;/persisted-output&gt;'
+  return message
+}</code></pre>
+  <span class="src">src/utils/toolResultStorage.ts:189-199</span>
+  <p><strong>这段在干什么。</strong>纯拼字符串，拼出一段给模型读的说明书。<br>
+  <strong>语法解读。</strong>整段就是一串字符串拼接，<code>+=</code> 一行行往后接。<code>result.hasMore ? '\n...\n' : '\n'</code> 是三目运算符——<code>条件 ? 真时取这个 : 假时取那个</code>，跟 C/C++ 里的写法一模一样。<code>let</code> 声明的是可以重新赋值的变量，<code>const</code> 声明的是不能重新赋值的。</p>
+  <p>拼出来递给模型的成品长这样：</p>
+  <pre><code>&lt;persisted-output&gt;
+Output too large (1.2MB). Full output saved to: /…/tool-results/&lt;taskId&gt;
+
+Preview (first 2.0KB):
+&lt;前 2000 字节内容&gt;
+...
+&lt;/persisted-output&gt;</code></pre>
+  <p>（照前面立的约定再确认一遍：倒数第二行那个孤零零的 <code>...</code> 是<strong>真会打印出来的字面文字</strong>，不是我省略了什么——它就是代码里 <code>result.hasMore ? '\n...\n' : '\n'</code> 那个三目运算符的产物，意思是"下面还有，只是没给你看"。）</p>
+  <p>预览取的是<strong>开头 2000 字节</strong>（<code>PREVIEW_SIZE_BYTES = 2000</code>，仍然是 head）。真正的关键在第二行：<strong>它把完整输出的文件路径明明白白告诉了模型。</strong>模型接下来可以用前面认过的 <code>FileRead</code>（带 <code>offset</code>/<code>limit</code>，想读第几行读第几行），或者干脆再跑一句 <code>tail</code>，把想要的那截捞回来。<code>AgentTool</code>（负责把活派给子 agent 的工具）的提示语也印证了这条路子——它直接教模型："you can check progress before completion by using FileRead or Bash tail on the output file"。<span class="src">src/tools/AgentTool/AgentTool.tsx:1329</span></p>
+
+  <h3>再往上一层：这套落盘对所有工具都生效</h3>
+  <p>上面讲的都是 bash 专属逻辑。但 ClaudeCode 还有一层<strong>与具体工具无关</strong>的兜底——任何工具（不只是 bash）只要结果太大，都会被落盘、换成 <code>&lt;persisted-output&gt;</code>。管这件事的函数叫 <code>getPersistenceThreshold</code>（"该在多大的时候开始落盘"）：</p>
+  <pre><code>export const DEFAULT_MAX_RESULT_SIZE_CHARS = 50_000   // src/constants/toolLimits.ts:13
+// BashTool 自己声明 maxResultSizeChars: 30_000        // BashTool.tsx:424
+
+export function getPersistenceThreshold(toolName, declaredMaxResultSizeChars): number {
+  if (!Number.isFinite(declaredMaxResultSizeChars)) return declaredMaxResultSizeChars  // Infinity = 主动退出这套机制（Read 工具）
+  const override = overrides?.[toolName]   // overrides = 远程下发的 { 工具名: 阈值 } 覆盖表，见下文
+  if (typeof override === 'number' &amp;&amp; Number.isFinite(override) &amp;&amp; override &gt; 0) return override
+  return Math.min(declaredMaxResultSizeChars, DEFAULT_MAX_RESULT_SIZE_CHARS)   // 取 min
+}</code></pre>
+  <span class="src">src/utils/toolResultStorage.ts:55-78 · src/constants/toolLimits.ts:13</span>
+  <p><strong>这段在干什么。</strong>每个工具自报一个"我的结果最大多少字符"（<code>declaredMaxResultSizeChars</code>），全局还有个默认上限 50,000；最终阈值取两者的<strong>较小值</strong>。BashTool 自报 30,000，所以有效值是 <code>min(30_000, 50_000) = 30_000</code>——跟前面那个 30k 对上了。</p>
+  <p><strong>语法解读，把那一长串条件拆开：</strong></p>
+  <ul>
+    <li><code>typeof override === 'number'</code> —— 就是在问一句"<strong>override 到底是不是个数字</strong>"。为什么要问？因为这个值是从服务端拿来的（见下文），运行时它可能是数字、可能是字符串、也可能压根没有，取用之前必须先验一下。<code>typeof x</code> 求值出一个<strong>描述类型的字符串</strong>（<code>'number'</code> / <code>'string'</code> / <code>'undefined'</code> …），拿它跟 <code>'number'</code> 一比就知道了；<code>===</code> 是<strong>严格相等</strong>——不做任何隐式类型转换（JS 里的 <code>==</code> 会偷偷做类型转换，容易转出意外结果，所以大家一律写 <code>===</code>）。</li>
+    <li><code>Infinity</code>（正无穷）在 JS 里是一个<strong>真实存在的数值</strong>，能直接参与比较运算；<code>Number.isFinite(x)</code> 就是判断"x 是不是一个有限的数"（<code>isfinite(x)</code>）。</li>
+    <li><code>overrides?.[toolName]</code> 里的 <code>?.</code> 是"可选链"——如果 <code>overrides</code> 是空的，整个表达式直接得到 undefined，不会崩，省掉了一句 <code>if (overrides != nullptr)</code> 的判空。</li>
+  </ul>
+  <p><strong>那个 <code>overrides</code> 是从哪冒出来的？</strong>先把它交代清楚，不然这一行只能"姑且相信"。它<strong>不是一个本地常量，而是一张从服务端拉下来的覆盖表</strong>：一个普通的字典（键 = 工具名，值 = 新阈值），来源是 ClaudeCode 里一个叫 <code>tengu_satin_quoll</code> 的 <strong>GrowthBook feature flag</strong>。<span class="src">src/utils/toolResultStorage.ts:55-78</span></p>
+  <ul>
+    <li><strong>GrowthBook 是什么：</strong>一个"功能开关"（feature flag）服务。程序启动/运行时向它要一份配置，服务端说什么就是什么；这样运营在后台改一个值，线上程序的行为就跟着变，<strong>不用重新发版、用户也不用升级</strong>。</li>
+    <li><strong>所以这张表可能是空的。</strong>服务端没配这个 flag（或者拉不到），<code>overrides</code> 就是空，<code>overrides?.[toolName]</code> 直接得到 undefined，函数落到最后一行的默认逻辑（<code>min(自报值, 50_000)</code>）。配了，才按工具名把阈值顶掉。</li>
+  </ul>
+  <p>两个细节值得记：</p>
+  <ul>
+    <li><strong><code>Read</code> 工具用 <code>Infinity</code> 明确退出这套机制。</strong>道理很简单——它本身就是读文件的，再把它的结果落盘、然后告诉模型"内容太大请去读这个文件"，就绕成死循环了。</li>
+    <li><strong>阈值可以远程调。</strong>顺着上面那张覆盖表就能看出来：这个 30k <strong>并没有写死在代码里、发版之后就再也改不动</strong>——Anthropic 可以不发新版本，就在服务端按工具名把它调大调小。</li>
+  </ul>
+
+  <h3>还有流式和后台：不是所有输出都得一次性交付</h3>
+  <p>最后补一块容易被忽略的：<strong>如果命令跑很久，输出是一边流一边处理的。</strong></p>
+  <ul>
+    <li><strong>给人看的增量。</strong><code>call()</code> 带一个 <code>onProgress</code> 回调（就是传一个函数进去，有新数据就调它一下），把进行中的输出实时推到终端 UI 上。注意这是<strong>推给人看的，不是推给模型的</strong>——模型仍然只在命令结束后拿一次结果。<span class="src">BashTool.tsx:624, 663-666</span></li>
+    <li><strong>跑太久就自动转后台。</strong>命令超过阻塞预算（"阻塞预算" = harness 愿意干等它多久）会被自动挪到后台跑（代码里叫 <code>assistantAutoBackgrounded</code>），此时 tool_result 里塞的是一段 <code>backgroundInfo</code>：<em>"Command running in background with ID: … Output is being written to: &lt;path&gt;"</em>。输出继续往文件里写，模型被告知路径后自己找时机去读。模型也可以主动传 <code>run_in_background</code> 参数要求后台化。<span class="src">BashTool.tsx:606-615</span></li>
+  </ul>
+  <p>可以发现，<strong>后台任务和超长输出用的是同一招</strong>——都是"把数据放到磁盘上，给模型一个路径，让它自己回来取"。这不是巧合，这是 ClaudeCode 一以贯之的思路。</p>
+
+  <h2><span class="tag tag-cx">Codex</span>：中间省略 + 不落盘 + 模型自取</h2>
+
+  <p>Codex 的做法几乎处处相反：<strong>中间省略</strong>（保留头+尾，挖掉中间），计量单位默认是<strong>字节</strong>（策略可以切成 token），阈值更小（默认 10,000 字节），<strong>不给模型任何文件路径</strong>，全靠模型自己"加大预算重取"或者"重跑命令时自己加 head/tail/grep"。</p>
+
+  <p>下面几段是 Rust。语法陌生很正常，每段代码后面都会把用到的符号逐个点开；想系统补一下就翻 <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3</a>。但在动第一段代码之前，有<strong>一个 Rust 概念必须先立住</strong>，否则后面满屏的 <code>&amp;</code> 会一路绊住阅读——</p>
+
+  <div class="note">
+    <strong>Rust 的"所有权 / 借用"：<em>读</em>代码只需要知道两条。</strong><br><br>
+
+    <strong>规则一：每个值有且只有一个"所有者"，所有者一离开作用域，值就被销毁。</strong>也就是内存不用手动释放——出了花括号自动回收。这个思路本身不新鲜（C++ 里对象离开作用域时也会自动清理掉自己占的那块内存，是同一个套路），新鲜的是 Rust 把它写成了语言规则，由编译器强制执行。<br><br>
+
+    <strong>规则二：想用别人的值、又不想接管它的生死，就"借"。</strong>借来的东西写作 <code>&amp;T</code>，说白了就是引用：
+    <ul>
+      <li><code>&amp;T</code> = <strong>不可变借用</strong>（只能看，不能改，看完还回去）——相当于 <code>const T&amp;</code></li>
+      <li><code>&amp;mut T</code> = <strong>可变借用</strong>（能改）——相当于 <code>T&amp;</code></li>
+      <li>成员函数里的 <code>&amp;self</code> 就是 <code>this</code>——那个 <code>&amp;</code> 是在说"这个方法只借来读一下对象，不接管它的生死"</li>
+    </ul>
+
+    <strong>好消息：<em>读</em> Rust 代码时基本不会被所有权卡住</strong>（它主要在<em>写</em>的时候折磨人）。读的时候记住这条口诀就够了：<strong>看到 <code>&amp;</code> 念"引用"，看到 <code>mut</code> 念"可改"（Rust 变量默认不可变，跟 C/C++ 正好相反），看到 <code>.clone()</code> 念"拷一份"，然后往下读。</strong><br><br>
+
+    这两条先够用了。所有权还牵出一对叫 <code>String</code> / <code>&amp;str</code> 的孪生兄弟，但它俩要到后面才第一次出现，<strong>等真碰上了再讲，现在不必背。</strong>想看完整版：<a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · Rust 侧</a>。
+  </div>
+
+  <h3>先看"截断策略"这个类型</h3>
+  <p>Codex 把"该怎么截"这件事抽象成了一个叫 <code>TruncationPolicy</code>（截断策略）的类型。它只有两种形态：要么按<strong>字节</strong>算，要么按 <strong>token</strong> 算。</p>
+
+  <p>这个类型的原文只有十几行，但它把 Rust 好几个特色语法一次性堆在了一起。所以<strong>拆成四小步来看，一步只讲一两个新东西，最后再拼回完整原文</strong>——不用一口气吃下它。</p>
+
+  <h4>第一步：<code>enum</code>——Rust 的枚举是能装东西的</h4>
+  <pre><code>pub enum TruncationPolicy {
+    Bytes(usize),
+    Tokens(usize),
+}</code></pre>
+  <p><strong>这段在干什么。</strong>声明一个"二选一"的类型：一个 <code>TruncationPolicy</code> 值，要么是"按字节算、额度 N"，要么是"按 token 算、额度 N"。</p>
+  <p><strong>语法解读。</strong>这里有个坑：<strong>Rust 的 <code>enum</code> 跟 C/C++ 的 <code>enum</code> 不是一回事。</strong>C++ 的枚举值就是一堆整数常量（<code>Bytes = 0, Tokens = 1</code>），光秃秃的，不能挂数据。<strong>Rust 的枚举每个分支后面都能跟一坨自己的数据</strong>——<code>Bytes(usize)</code> 的意思是"Bytes 这个分支自带一个 <code>usize</code>"，所以实际的值长这样：<code>Bytes(10000)</code>、<code>Tokens(2500)</code>。<br>
+  拿 C 的东西比，最接近的是那种手写的<strong>"带 tag 的结构体"</strong>：一个结构体里放两样东西——一个整数 <code>tag</code> 记着"我现在是哪一种"，再一块内存存那一种对应的数据。规矩也完全一样：<strong>要取里面的数据，必须先看 tag 判断是哪一种，不能上来就当成某一种用。</strong>Rust 的 <code>enum</code> 就是把这套手写模式变成了语言内建的语法，并且由编译器强制在取值前先判断（下一步的 <code>match</code> 就是干这个的）。<br>
+  （<code>usize</code> 是一个无符号整数类型，专门用来表示长度、下标这类不可能为负的量——C 里的 <code>size_t</code> 是同一个角色；<code>pub</code> 就是 public，表示这个类型对模块外可见。）</p>
+
+  <h4>第二步：<code>impl</code>——把成员函数挂上去</h4>
+  <p>类型定义完了，得给它挂两个方法：<strong>不管当初是按字节还是按 token 定的预算，都能换算成另一个单位。</strong>（换算率写死在常量 <code>APPROX_BYTES_PER_TOKEN = 4</code>，就是粗暴地认为 1 token ≈ 4 字节；这个数前面在 context window 那节已经用过了。）先只看外壳，函数体留空：</p>
+  <pre><code>impl TruncationPolicy {
+    pub fn token_budget(&amp;self) -&gt; usize { /* …折合多少 token，下一步展开… */ }
+    pub fn byte_budget(&amp;self)  -&gt; usize { /* …折合多少字节，跟上面对称，Tokens → bytes 乘 4… */ }
+}</code></pre>
+  <p><strong>语法解读。</strong>C++ 把数据成员和成员函数<strong>写在同一对 class 花括号里</strong>；Rust 把它俩<strong>拆成两块写</strong>——数据在 <code>enum</code>/<code>struct</code> 里，行为在 <code>impl 类型名 { … }</code> 这个块里。<code>impl TruncationPolicy</code> 就念成"以下是 TruncationPolicy 的成员函数们"，仅此而已，没有别的玄机。</p>
+  <p><code>&amp;self</code> 就是上面那个所有权 note 里说的东西：相当于成员函数里的 <code>this</code>，前面那个 <code>&amp;</code> 表示"只是<strong>借来读一下</strong>这个对象，不接管它的生死"——整体等于一个 <strong><code>const</code> 成员函数</strong>。<strong>返回类型写在箭头 <code>-&gt;</code> 的后面</strong>，位置跟 C/C++ 写在函数名前面不一样，意思一模一样：<code>fn token_budget(&amp;self) -&gt; usize</code> 念作"这个函数返回一个 <code>usize</code>"。读的时候把箭头直接念成"返回"就行。</p>
+  <div class="note">
+    <strong>先埋个伏笔，免得后面被吓一跳：Rust 的 <code>impl</code> 有<em>两种</em>写法。</strong><br><br>
+    这里见到的 <code>impl TruncationPolicy { … }</code> 是第一种——<strong>给自己的类型挂成员函数</strong>，就是上面讲的。<br>
+    还有第二种长这样：<code>impl 某个接口 for 某个类型 { … }</code>，中间多一个 <code>for</code>，意思完全不同（是"让这个类型实现某个接口"）。本页最后讲 MCP 那个 <code>policy * 1.2</code> 时会正式碰到它，<a href="#trait">到那儿再展开讲</a>。<strong>现在只要记住：<code>impl</code> 后面<em>没有</em> <code>for</code> 的，就是普通成员函数，不用多想。</strong>
+  </div>
+
+  <h4>第三步：函数体里的 <code>match</code>——带解构的 switch</h4>
+  <p>现在展开 <code>token_budget</code> 的函数体。要回答"这个策略折合多少 token"，就得先看看手上这个值到底是 <code>Bytes</code> 还是 <code>Tokens</code>——这正是第一步说的"取数据前必须先判断是哪一种"：</p>
+  <pre><code>    pub fn token_budget(&amp;self) -&gt; usize {
+        match self {
+            TruncationPolicy::Bytes(bytes)     =&gt; approx_tokens_from_byte_count(*bytes) as usize,  // 字节 ÷ 4
+            TruncationPolicy::Tokens(tokens)   =&gt; *tokens,                                         // 本来就是 token，直接用
+        }
+    }</code></pre>
+  <p><strong>这段在干什么。</strong>如果我是 <code>Bytes(N)</code>，就把 N 除以 4 换成 token 数返回；如果我本来就是 <code>Tokens(N)</code>，直接把 N 还回去。</p>
+  <p><strong>语法解读，三个符号，一个一个来：</strong></p>
+  <ul>
+    <li><strong><code>match self { … }</code> ≈ <code>switch</code>，但强得多。</strong>普通 switch 只能按整数分支；<code>match</code> 在分支的同时能<strong>顺手把分支里装的数据解出来</strong>——<code>TruncationPolicy::Bytes(bytes)</code> 这一行的意思是"如果我是 Bytes 这一种，就把它肚子里那个数字取出来，起名叫 <code>bytes</code>，然后在箭头右边用"。换成"带 tag 的结构体"那套写法，得先判断 tag、再去取值，两步；Rust 一步。<br>
+    还有个白送的好处：<strong>编译器强制每个分支都写全</strong>，漏一个就编译不过（C++ 的 switch 漏了 case 顶多给个警告）。所以哪天有人给这个 enum 加了第三种策略，所有 <code>match</code> 都会立刻编译报错，逼着把新分支一个不落地处理掉——这在改老代码时非常救命。</li>
+    <li><strong><code>*bytes</code> 前面那个星号是解引用，≈ C++ 的 <code>*p</code>。</strong>为什么需要它？因为函数签名是 <code>&amp;self</code>（借来的），从借来的东西里解出来的 <code>bytes</code> 也是个引用（<code>&amp;usize</code>），得解一下才拿到那个 <code>usize</code> 数值本体。这就是"所有权/借用"规则在日常代码里最常见的痕迹——<strong>看到 <code>*</code> 念"取出本体"，往下读就行。</strong></li>
+    <li><strong><code>as usize</code> 就是把一个数字强制转成另一种数字类型。</strong>Rust 里两个不同的数字类型之间<strong>不会自动隐式转换</strong>（比 C++ 严得多——C++ 会悄悄把 <code>double</code> 截成 <code>int</code>），必须自己写 <code>as 目标类型</code> 明确要求。这里 <code>approx_tokens_from_byte_count()</code> 返回的是别的整数类型（<code>u64</code>），而函数要返回 <code>usize</code>，所以补一个 <code>as usize</code> 把它转过去。<strong>以后凡是看到 <code>x as T</code>，就念"把 x 强转成 T"。</strong>（C++ 里写 <code>static_cast</code> 是同一件事。）</li>
+  </ul>
+
+  <h4>第四步：头顶那行 <code>#[serde(...)]</code>——决定它在 JSON 里长什么样</h4>
+  <p>最后一块，是贴在 <code>enum</code> 头顶的一行"注解"：</p>
+  <pre><code>#[serde(tag = "mode", content = "limit", rename_all = "snake_case")]
+pub enum TruncationPolicy { /* …同第一步… */ }</code></pre>
+  <p><strong>语法解读。</strong><code>#[...]</code> 这种方括号语法叫<strong>属性（attribute）</strong>：<strong>一行贴在某个类型/函数头顶的标注</strong>。它本身<strong>不产生任何运行时代码</strong>，只是给编译器或某个库捎一句额外指示——"下面这个东西，请按这条规矩处理"。</p>
+  <p>这里的 <code>serde</code> 是 <strong>Rust 事实上的标准序列化库</strong>。<strong>"序列化"（serialize）就是把内存里的结构体变成能存盘、能走网络的字节流或 JSON 文本</strong>——就是手写的那种 <code>to_json()</code>；反过来把 JSON 读回结构体叫<strong>反序列化</strong>。这活儿一般得自己一个字段一个字段地写，或者上第三方库；而 Rust 里只要贴一行属性，serde 就在编译期把这两个函数<strong>生成</strong>出来。</p>
+  <p>那这行属性的具体效果是什么？它在规定这个 enum <strong>在 JSON 里长什么形状</strong>：<code>tag = "mode"</code> 说"用一个叫 mode 的字段记住当前是哪一种"，<code>content = "limit"</code> 说"用一个叫 limit 的字段装它肚子里那个数字"，<code>rename_all = "snake_case"</code> 说"分支名 <code>Bytes</code> 写进 JSON 时改成小写的 <code>bytes</code>"。合起来，内存里的 <code>TruncationPolicy::Bytes(10000)</code> 对应的 JSON 就是：</p>
+  <pre><code>{ "mode": "bytes", "limit": 10000 }</code></pre>
+  <p>记住这个形状——<strong>下一节那份服务端下发的配置文件里，它会一字不差地再出现一次。</strong></p>
+
+  <h4>拼回去：原文完整长这样</h4>
+  <p>四步都懂了，现在再看一遍完整原文，应该没有一个符号是陌生的了：</p>
+  <pre><code>#[serde(tag = "mode", content = "limit", rename_all = "snake_case")]
+pub enum TruncationPolicy {
+    Bytes(usize),
+    Tokens(usize),
+}
+impl TruncationPolicy {
+    pub fn token_budget(&amp;self) -&gt; usize {   // 想知道"折合多少 token"：Bytes → tokens 用 ÷4
+        match self {
+            TruncationPolicy::Bytes(bytes) =&gt; approx_tokens_from_byte_count(*bytes) as usize,
+            TruncationPolicy::Tokens(tokens) =&gt; *tokens,
+        }
+    }
+    pub fn byte_budget(&amp;self) -&gt; usize { /* …对称的另一半：Tokens → bytes 用 ×4… */ }
+}</code></pre>
+  <span class="src">codex-rs/protocol/src/protocol.rs:3282-3317 · 换算常量 APPROX_BYTES_PER_TOKEN = 4 @ codex-rs/utils/string/src/truncate.rs:4</span>
+
+  <h3>默认值从哪来：服务端下发的模型元数据</h3>
+  <p>那默认到底是多少？答案在 <code>models.json</code> —— 这是 Codex 的<strong>模型元数据表</strong>：每个模型一条记录，写着它的上下文窗口多大、支不支持某些特性、以及这里关心的截断策略。它由 <code>models-manager</code> 这个模块管理，<strong>可以从服务端拉取更新</strong>。</p>
+  <pre><code>"truncation_policy": { "mode": "bytes", "limit": 10000 }</code></pre>
+  <span class="src">codex-rs/models-manager/models.json:15-18（每个模型条目都是同一份）· 硬编码兜底 models-manager/src/model_info.rs:148</span>
+  <p>即<strong>默认 <code>Bytes(10_000)</code>，10 KB</strong>，折合约 2,500 个 token（拿前面那个 200k 窗口一比：一次命令输出只配占窗口的 1.25%）。如果服务端连不上，代码里还有一行硬编码兜底 <code>truncation_policy: TruncationPolicyConfig::bytes(10_000)</code>，保证永远有个值。</p>
+  <p>这里有个跟 ClaudeCode 的<strong>关键差别</strong>值得停一下：ClaudeCode 的阈值是<strong>本地静态常量 + 环境变量</strong>（要改得动操作员的机器）；Codex 的阈值是<strong>随模型下发的元数据</strong>——OpenAI 可以对某个模型单独下发一个更大的 limit，甚至把 <code>mode</code> 从 <code>bytes</code> 直接切成 <code>tokens</code>，客户端一行代码都不用改。这等于把"截多少"和"这个模型的上下文有多贵"直接绑在了一起，可以按模型逐个调。</p>
+
+  <h3>中间省略是怎么实现的</h3>
+  <p>真正动手截的是这几个函数，名字都相当直白：<code>split_budget</code>（把预算劈两半）、<code>split_string</code>（照着劈好的预算切字符串）、<code>assemble_truncated_output</code>（把头、标记、尾拼回去）。</p>
+
+  <div class="note">
+    <strong>下面这段代码里，<code>&amp;str</code> 和 <code>String</code> 第一次出现了——一对必须分清的孪生兄弟，就是前面那个所有权 note 里预告过的。</strong><br><br>
+    <code>String</code> = <strong>拥有</strong>的字符串：它自己申请、自己管着那块堆内存，相当于 <code>std::string</code>。<br>
+    <code>&amp;str</code> = <strong>借来</strong>的字符串视图：它不拥有任何内存，只是指向别人那块字符串里的一段，可以想成"一个指针 + 一个长度"。<br><br>
+    于是有个一眼可辨的规律：<strong>函数参数常写 <code>&amp;str</code></strong>（只读一下，不必拷贝），<strong>返回值常写 <code>String</code></strong>（这是新造出来的一块数据，交给调用方拥有）。满地的 <code>.to_string()</code> / <code>.clone()</code> 就是在说"我要一份自己拥有的拷贝"——下面第二行那个 <code>return s.to_string();</code> 正是这个意思：哪怕不需要截断、原样还回去，也得<strong>造一份新的</strong>，因为函数签名承诺还的是 <code>String</code>（拥有），而手上的 <code>s</code> 只是借来的。
+  </div>
+
+  <pre><code>fn truncate_with_byte_estimate(s: &amp;str, max_bytes: usize, use_tokens: bool) -&gt; String {
+    if s.len() &lt;= max_bytes { return s.to_string(); }
+    let (left_budget, right_budget) = split_budget(max_bytes);   // ★ 预算对半分
+    let (removed_chars, left, right) = split_string(s, left_budget, right_budget);
+    let marker = format_truncation_marker(use_tokens, removed_units(/* …参数省略… */));
+    assemble_truncated_output(left, right, &amp;marker)              // 头 + 标记 + 尾
+}
+
+fn split_budget(budget: usize) -&gt; (usize, usize) {   // 头一半、尾一半
+    let left = budget / 2;
+    (left, budget - left)
+}
+
+fn format_truncation_marker(use_tokens: bool, removed_count: u64) -&gt; String {
+    if use_tokens { format!("…{removed_count} tokens truncated…") }
+    else          { format!("…{removed_count} chars truncated…") }
+}</code></pre>
+  <span class="src">codex-rs/utils/string/src/truncate.rs:38-153（split_budget :126 · marker :131 · assemble :147）</span>
+  <p><strong>这段在干什么。</strong>没超预算就原样返回；超了就把预算<strong>对半分</strong>——一半给开头、一半给结尾，中间那大块整个挖掉，换成一句"这里删了 N 个字符"的标记，最后拼成 <code>头 + 标记 + 尾</code>。</p>
+
+  <p><strong>那个 <code>removed_units</code> 是干嘛的？</strong>它是这条链子上唯一一个名字不那么自解释的函数，单独说一句。关键在 <strong>unit（单位）</strong>这个词上：</p>
+  <ul>
+    <li>上一行的 <code>split_string</code> 除了切出 <code>left</code>（头）和 <code>right</code>（尾），还返回一个 <code>removed_chars</code>——<strong>中间被挖掉的那段有多少个字符</strong>。</li>
+    <li>但标记里要报的数字，<strong>未必是字符数</strong>：字节模式下报的是字符数（<code>…37000 chars truncated…</code>），token 模式下要报的是 token 数（<code>…9250 tokens truncated…</code>）。</li>
+    <li><code>removed_units</code> 干的就是这个换算：<strong>把"挖掉了多少字符"折算成"挖掉了多少个当前计量单位"</strong>——<code>use_tokens</code> 为真就 ÷4 换成 token 数，否则原样就是字符数。它算出来的这个数，就是最终标记里那个 N。</li>
+  </ul>
+  <p>所以这三行连起来读是：<em>切开 → 数一数中间丢了多少、折算成当前单位 → 拿这个数字拼出标记文字</em>。（函数参数我在上面折掉了，因为它无非就是把 <code>removed_chars</code> 和 <code>use_tokens</code> 递进去。）</p>
+
+  <p><strong>语法解读。</strong></p>
+  <ul>
+    <li><strong><code>(usize, usize)</code> 这种圆括号里排几个类型的写法，是"元组"</strong>——把几个值临时打包在一起返回，省得专门为它定义一个 struct。<code>split_budget</code> 的返回类型是 <code>(usize, usize)</code>，意思就是"一次还给你两个数"。<br>
+    接的时候写成 <code>let (left_budget, right_budget) = split_budget(max_bytes)</code>：等号左边也用一对括号，<strong>把包里的两个数各自接进一个变量</strong>——第一个进 <code>left_budget</code>，第二个进 <code>right_budget</code>。下一行 <code>let (removed_chars, left, right) = …</code> 同理，只是一次接三个。（Python 里 <code>a, b = f()</code> 是同一回事。）</li>
+    <li><code>split_budget</code> 和 <code>format_truncation_marker</code> 的函数体<strong>最后一行都没有分号</strong>——这是 Rust 的规矩：块里最后一个<strong>不带分号</strong>的表达式就是返回值，等于省掉了 <code>return</code>。（<code>if/else</code> 也是表达式，所以 <code>format_truncation_marker</code> 整个就是"求值出一个 String 然后返回"。）</li>
+    <li><code>format!("…{removed_count} chars truncated…")</code> 就是<strong>格式化拼字符串</strong>，跟 <code>sprintf</code> 干的是同一件事，只不过变量名直接写在花括号里、不用另起一串参数（Python 的 f-string 是一样的写法）。末尾那个 <code>!</code> 表示<strong>它是个宏、不是普通函数</strong>——宏在编译期展开，好处是格式串写错了（比如引用了一个不存在的变量名）当场编译不过，而不是运行时才炸。</li>
+    <li><code>&amp;marker</code> 传的是借用（marker 的类型是 <code>String</code>，前面加个 <code>&amp;</code> 就是"只借给你读，别拿走"），≈ C++ 传 <code>const std::string&amp;</code>，避免拷贝。</li>
+  </ul>
+  <p>所以：截断方向是 <strong>MIDDLE</strong>；插在正中间的<strong>标记原文</strong>是 <code>…&lt;被删数量&gt; chars truncated…</code>（字节模式）或 <code>…&lt;N&gt; tokens truncated…</code>（token 模式）。注意首尾那两个符号是中文风格的省略号 <code>…</code>，不是三个英文句点。</p>
+
+  <h3>再包一层：给模型的 Warning 抬头</h3>
+  <p>截断结果不会光秃秃地交出去，外面还包了一层格式化，在最前面加一个警告抬头，告诉模型"这段被动过手脚，原本有多大、一共多少行"。</p>
+  <pre><code>pub fn formatted_truncate_text(content: &amp;str, policy: TruncationPolicy) -&gt; String {
+    if content.len() &lt;= policy.byte_budget() { return content.to_string(); }
+    let original_token_count = approx_token_count(content);
+    let total_lines = content.lines().count();
+    let result = truncate_text(content, policy);
+    format!(
+        "Warning: truncated output (original token count: {original_token_count})\n\
+         Total output lines: {total_lines}\n\n{result}"
+    )
+}
+
+pub fn truncate_text(content: &amp;str, policy: TruncationPolicy) -&gt; String {
+    match policy {                                                     // 按策略分派
+        TruncationPolicy::Bytes(bytes)   =&gt; truncate_middle_chars(content, bytes),
+        TruncationPolicy::Tokens(tokens) =&gt; truncate_middle_with_token_budget(content, tokens).0,
+    }
+}</code></pre>
+  <span class="src">codex-rs/utils/output-truncation/src/lib.rs:12-30</span>
+  <p><strong>这段在干什么。</strong><code>formatted_truncate_text</code> = 截断 + 加抬头；<code>truncate_text</code> = 看策略是 Bytes 还是 Tokens，分派到对应的中间省略函数。<br>
+  <strong>语法解读。</strong>参数里的 <code>content: &amp;str</code> 就是"借来只读的字符串视图"，返回的 <code>String</code> 才是自己拥有一块内存的字符串（就是上面刚说的那对孪生兄弟）。<code>content.lines().count()</code> 是迭代器的链式调用：按行切开，再数有多少行。末尾那个 <code>.0</code> 是取元组的第 0 个元素——那个函数返回的是 <code>(String, ...)</code>，这里只要第一个字符串。<code>format!</code> 字符串里那个行尾的 <code>\</code> 是"续行"，把源码里的换行和缩进吃掉，纯粹为了排版好看。</p>
+  <p>模型最终收到的成品长这样——Warning 抬头，然后是"头 + 标记 + 尾"：</p>
+  <pre><code>Warning: truncated output (original token count: 41234)
+Total output lines: 8021
+
+&lt;前半部分内容&gt;…37000 chars truncated…&lt;后半部分内容&gt;</code></pre>
+
+  <h3>接到 shell 工具上的那一刀</h3>
+  <p>上面是通用的截断函数，那它到底在哪儿被 shell 工具调用？有两个入口，都在 <code>codex-rs/core/src/tools/mod.rs</code>。区别是：一个只给纯文本（走 Warning 抬头那条），另一个还会额外拼上退出码、耗时这些结构化信息。</p>
+  <pre><code>// :82 结构化版本：额外拼 Exit code / Wall time / Total output lines
+// 注：下面两个函数的参数类型被我折掉了（Rust 里参数类型是必写的，源码写着，是我删了）
+pub fn format_exec_output_for_model(exec_output /* …类型省略… */, truncation_policy /* …类型省略… */) -&gt; String {
+    let content = build_content_with_timeout(exec_output);
+    let total_lines = content.lines().count();
+    let formatted_output = truncate_text(&amp;content, truncation_policy);
+
+    let mut sections = Vec::new();
+    sections.push(format!("Exit code: {}", exec_output.exit_code));
+    sections.push(format!("Wall time: {duration_seconds} seconds"));
+    if total_lines != formatted_output.lines().count() {
+        sections.push(format!("Total output lines: {total_lines}"));   // ★ 只有真截断了才加这行
+    }
+    sections.push("Output:".to_string());
+    sections.push(formatted_output);
+    sections.join("\n")
+}
+
+// :109 纯字符串版本（走上面 formatted_truncate_text 的 Warning 抬头）
+pub fn format_exec_output_str(exec_output /* …类型省略… */, truncation_policy /* …类型省略… */) -&gt; String {
+    let content = build_content_with_timeout(exec_output);
+    formatted_truncate_text(&amp;content, truncation_policy)
+}</code></pre>
+  <span class="src">codex-rs/core/src/tools/mod.rs:80-117 · build_content_with_timeout :120</span>
+  <p><strong>这段在干什么。</strong>把一次命令执行的结果拼成给模型看的文本：退出码、墙上时钟耗时（wall time，就是真实流逝的时间）、被截断时补一行总行数，最后是 <code>Output:</code> 加正文。注意那个 <code>if total_lines != ...</code> 判断——<strong>只有真的截断了才补"总共多少行"这一行</strong>，没截断就不啰嗦。<br>
+  <strong>语法解读。</strong><code>let mut sections = Vec::new()</code> —— <code>Vec&lt;T&gt;</code> 就是动态数组（<code>std::vector&lt;T&gt;</code>），<code>mut</code> 是"这个变量可变"（Rust 里变量<strong>默认不可变</strong>，跟 C++ 默认可变正好反过来，想改就得显式写 <code>mut</code>）；<code>.push(...)</code> 就是 <code>push_back</code>；<code>sections.join("\n")</code> 是拿 <code>\n</code> 把数组里的字符串一条条接起来。<code>format!("Exit code: {}", x)</code> 里的 <code>{}</code> 是占位符，跟 printf 里的 <code>%d</code> 是同一个意思。</p>
+  <p>几个接线细节：</p>
+  <ul>
+    <li>经典 shell handler（"handler" = 接住某个工具调用、负责去执行它的那段代码；这里的 shell 指的是真 bash 进程那个 shell）里调的是：<code>format_exec_output_str(output, turn.model_info.truncation_policy.into())</code>。注意它取的是<strong>当前这个模型的</strong> <code>truncation_policy</code>（默认 <code>Bytes(10_000)</code>）——策略是跟着模型走的。<code>.into()</code> 是类型转换：<strong>"把手上这个值，转成目标函数要的那个类型"</strong>——目标类型由函数签名决定，编译器照着去找对应的转换规则，所以调用处不用写目标类型名。<span class="src">codex-rs/core/src/tools/handlers/shell.rs:232</span></li>
+    <li><code>build_content_with_timeout</code>：命令<strong>超时</strong>被杀掉时，它会在输出最前面加一行 <code>command timed out after {ms} milliseconds</code>，让模型知道"这不是命令跑完了，是被掐了"。</li>
+    <li><strong>MCP 工具的输出有 1.2× 余量。</strong>（<strong>MCP</strong> = Model Context Protocol，一套让第三方工具接进 agent 的标准协议——可以理解成"工具的 USB 接口"：照它的规矩实现一个服务，任何支持 MCP 的 agent 都能直接用上这个工具。工具是怎么递给模型的见 <a href="q2-tool-schema-wire.html">q2 · 工具 schema</a>。）这类工具返回的是结构化数据（JSON 之类），比纯文本更占地方，所以给它多 20% 额度：<code>truncate_function_output_payload(&amp;payload, self.truncation_policy * 1.2)</code>。<span class="src">codex-rs/core/src/tools/context.rs:146</span></li>
+  </ul>
+
+  <h3 id="trait">插播一个 Rust 概念：trait，以及那个 <code>policy * 1.2</code></h3>
+
+  <p>上面最后那行代码里藏了个东西，值得停下来看：<code>self.truncation_policy * 1.2</code>。</p>
+
+  <p><code>truncation_policy</code> 是前面拆了四步的那个 <code>TruncationPolicy</code>——一个自定义类型，不是数字。<strong>那凭什么能拿它去乘 1.2？</strong></p>
+
+  <p><strong>一句话：这就是运算符重载。</strong>跟在 C++ 里给自己的类写一个 <code>operator*(double)</code> 是同一件事、同一个目的——让"乘号"对这个类型也有意义（这里的意义是"预算放宽两成"）。唯一要适应的是 Rust 表达这件事的<em>写法</em>：它不是写一个叫 <code>operator*</code> 的特殊函数名，而是"实现一个叫 <code>Mul</code> 的 trait"。所以先把 trait 这个词垫平。</p>
+
+  <div class="note">
+    <strong>Rust 的 <code>trait</code>：说白了就是"接口"，以及"为什么这次 <code>impl</code> 后面多了个 <code>for</code>"</strong><br><br>
+
+    <strong>trait = 一份"函数清单"，也就是接口。</strong>它规定"想具备某项能力，你得实现这几个函数"（名字、参数、返回值都定死）。谁把清单上的函数都写出来了，谁就算具备了这项能力。<code>Mul</code> 这个 trait 的清单上只有一个函数：<code>mul</code>。<br><br>
+
+    <strong>先回忆前面见过的第一种 <code>impl</code>：</strong><br>
+    <code>impl TruncationPolicy { fn token_budget(&amp;self) … }</code><br>
+    —— 后面<strong>不带 <code>for</code></strong>，意思是"给我自己的类型挂几个成员函数"，就是 C++ class 花括号里那堆方法。这个已经很熟了。<br><br>
+
+    <strong>现在是第二种：</strong><br>
+    <code>impl Mul&lt;f64&gt; for TruncationPolicy { … }</code><br>
+    —— 后面<strong>带 <code>for</code></strong>。读法就照字面来：<strong>"为 TruncationPolicy 这个类型，实现 Mul 这份清单"</strong>，也就是"让它具备乘法能力"。<br><br>
+
+    <strong>跟 C++ 的区别在于位置：</strong>在 C++ 里，"这个类实现了哪个接口"必须写在类的声明里，想加一项能力就得回去改那个类。<strong>Rust 把"实现某个接口"挪到了类型外面，成了一个独立的代码块</strong>——好处是可以给<em>别人写的</em>类型实现<em>自己定义的</em> trait，一行都不用碰人家的源码。<br><br>
+
+    <strong>一句话记牢：<code>impl X { }</code> = 给 X 挂成员函数；<code>impl T for X { }</code> = 让 X 具备 T 这项能力。</strong>Rust 里所有的运算符重载、所有的"这个类型能被打印 / 能被克隆 / 能被 serde 序列化"，走的全是第二种。<br><br>
+
+    想看展开版：<a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · trait 那一节</a>。
+  </div>
+
+  <p>回到 <code>policy * 1.2</code>。规则很直接：<strong>一个类型只要实现了 <code>Mul</code>，编译器就允许对它写 <code>*</code> 号——看到 <code>a * b</code>，就自动翻译成 <code>a.mul(b)</code>，去调你写的那个函数。</strong>这跟 C++ 编译器看到 <code>a * b</code> 就去找 <code>operator*</code> 是一模一样的机制，只不过 Rust 把"可乘"这个能力起了个名字（<code>Mul</code>），而不是用一个特殊的函数名来表示。</p>
+
+  <p>那个尖括号 <code>&lt;f64&gt;</code> 回答的是"<strong>跟谁</strong>乘"——跟 <code>f64</code> 乘（<code>f64</code> = 64 位浮点数，就是 <code>double</code>）。所以 <code>impl Mul&lt;f64&gt; for TruncationPolicy</code> 完整读出来是：<em>"让 TruncationPolicy 支持'乘以一个浮点数'这个操作"</em>，一一对应于 C++ 里的 <code>TruncationPolicy operator*(double) const;</code>。</p>
+
+  <p>它内部做的事很朴素：把 <code>Bytes(10000)</code> 里的 10000 乘以 1.2、向上取整，变成 <code>Bytes(12000)</code>；<code>Tokens</code> 同理。于是调用处就能写成人话——<code>truncation_policy * 1.2</code>，"这个策略，放宽两成"。<span class="src">Mul 实现 codex-rs/protocol/src/protocol.rs:3319 · 调用处 codex-rs/core/src/tools/context.rs:146</span></p>
+
+  <h2 id="unified">unified_exec：那个"持久会话"到底是什么</h2>
+
+  <p>前面在数字表里剧透过一句，现在把它讲透。<code>unified_exec</code> 是 Codex 较新的那条执行路径，跟"跑一条命令、拿到输出、进程退出"的老路子不一样，它维护的是一个<strong>持久 PTY 会话</strong>。两个词拆开说：</p>
+  <ul>
+    <li><strong>PTY = 伪终端（pseudo-terminal）。</strong>给命令一个"假装是真终端"的环境。为什么需要？因为很多程序会调 <code>isatty()</code> 检查自己是不是在终端里——不是的话就关掉颜色、关掉进度条，甚至改变输出格式（最常见的例子：<code>ls</code> 直接跑有颜色，一旦接上管道 <code>ls | cat</code> 颜色就没了）。套一层 PTY，这些程序就会照常输出，模型看到的东西才跟人在终端里看到的一样。</li>
+    <li><strong>持久 = 这个会话一直活着。</strong>跑完一条命令进程不退出，可以看看输出、再往它的 stdin 里敲下一条——像人真的坐在终端前面一样。所以它能处理交互式程序（比如程序问 <code>Continue? [y/N]</code>，模型可以真的回一个 <code>y</code>）。</li>
+  </ul>
+  <div class="note">
+    <strong>名字对齐，这里必须说死（不然翻回去看表格时一定会犯嘀咕）：</strong><br><br>
+    Codex 源码和注释里管这个东西叫 <strong>live session</strong>（活着的会话）。本页前面数字表里那行"<a href="#numbers">持久会话环形缓冲 1MiB</a>"、下面代码注释里的"live 会话"、以及正文里的"持久 PTY 会话"——<strong>指的全是同一个东西</strong>，就是 <code>unified_exec</code> 维护的这个不退出的 bash 会话。三个说法，一件事。<br><br>
+    <strong>另外别跟 ClaudeCode 的"持久 shell"搞混。</strong>两者动机很像（都是让 <code>cd</code>/<code>export</code> 的效果跨命令保留），但它们是两个项目各自的实现，在本页里扮演的角色截然不同：ClaudeCode 的持久 shell 顺手承担了"把全量输出写进磁盘文件"这个活；Codex 的持久会话则<strong>什么都不写盘</strong>，只在内存里留一个 1MiB 的环形缓冲，挤掉就是挤掉了。<strong>这个差别，恰恰就是本页两条路线的分水岭。</strong>（两边的进程模型细节都在 <a href="q7-process-control.html">q7 · 进程控制</a>。）
+  </div>
+
+  <h3>模型可以自己要更多，但要不过策略</h3>
+  <p>持久会话跟前面最大的不同：改用 <strong>token 预算</strong>而不是字节，而且<strong>模型可以在工具参数里自己指定要多少</strong>——参数名叫 <code>max_output_tokens</code>。但别高兴太早：最终生效的是"模型要的"和"策略允许的"两者<strong>取小</strong>，模型永远突破不了策略上限。</p>
+
+  <figure>
+    <svg viewBox="0 0 780 176" role="img" aria-label="Codex unified_exec 预算取 min">
+      <defs>
+        <marker id="q3c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+      <g class="arrow">
+        <path d="M282 48 L358 80" marker-end="url(#q3c)"/>
+        <path d="M282 126 L358 96" marker-end="url(#q3c)"/>
+        <path d="M472 88 L538 88" marker-end="url(#q3c)"/>
+      </g>
+
+      <rect class="box-cx" x="30" y="26" width="252" height="46" rx="6"/>
+      <text class="lbl-cx" x="156" y="49" text-anchor="middle"><tspan x="156">模型 max_output_tokens</tspan><tspan x="156" dy="16">默认 10000（可加码）</tspan></text>
+
+      <rect class="box" x="30" y="104" width="252" height="46" rx="6"/>
+      <text class="lbl" x="156" y="127" text-anchor="middle"><tspan x="156">策略 token_budget()</tspan><tspan x="156" dy="16">默认 2500（10k字节÷4）</tspan></text>
+
+      <rect class="box-hi" x="360" y="65" width="112" height="46" rx="6"/>
+      <text class="lbl-hi" x="416" y="93" text-anchor="middle">.min()</text>
+
+      <rect class="box-cx" x="540" y="65" width="222" height="46" rx="6"/>
+      <text class="lbl-cx" x="651" y="88" text-anchor="middle"><tspan x="651">实际预算 → 中间省略</tspan><tspan x="651" dy="16">不能超策略上限</tspan></text>
+    </svg>
+    <figcaption>模型能开口要更多，但 <code>.min(策略预算)</code> 把它封在策略上限之内——典型的<a href="../foundations/f1-what-is-agent-harness.html">闸门</a>：模型只能提意图，额度由 harness 说了算</figcaption>
+  </figure>
+
+  <pre><code>const DEFAULT_MAX_OUTPUT_TOKENS: usize = 10_000;   // unified_exec/mod.rs:70
+
+fn model_output_max_tokens(&amp;self) -&gt; usize {
+    resolve_max_tokens(self.max_output_tokens)       // 模型给的；没给就回落到默认 10000
+        .min(self.truncation_policy.token_budget())  // ★ 与策略预算取 min
+}</code></pre>
+  <span class="src">codex-rs/core/src/tools/context.rs:409-411 · resolve_max_tokens @ unified_exec/mod.rs:177 · 默认常量 :70</span>
+  <p><strong>这段在干什么。</strong>模型要的预算 vs 策略允许的预算，取小的那个。<code>resolve_max_tokens</code> 内部就一句 <code>max_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)</code>——模型没传就用 10000。<br>
+  <strong>语法解读。</strong><code>a.min(b)</code> 就是取两者的较小值，只不过 Rust 把 <code>min</code> 写成挂在值上的方法，于是能链式接在上一个调用后面。<code>Option&lt;T&gt;</code> 是一个"<strong>要么装着一个 T，要么是空</strong>"的盒子——这里 <code>self.max_output_tokens</code> 的类型就是它，因为模型可能传了 <code>max_output_tokens</code>，也可能压根没传。<strong>关键是：拿它当数字用之前，必须先处理"空"的那种情况</strong>，编译器不许你跳过（这正是它比"用 -1 / null 表示没有"稳的地方）。<code>unwrap_or(默认值)</code> 就是最省事的处理法："有值就取值，没值就用这个默认"。函数签名里又见 <code>&amp;self</code>：只借来读，不接管。</p>
+  <p>而模型是怎么知道有 <code>max_output_tokens</code> 这个参数可用的？靠工具的 <a href="q2-tool-schema-wire.html">schema</a>（schema = 递给模型的"工具说明书"，写清这个工具叫什么、有哪些参数、每个参数干嘛用的——本质上就是一段 JSON 描述，跟着请求一起发给模型；详见 <a href="q2-tool-schema-wire.html">q2</a>）。Codex 在 schema 里是这么写的，<strong>这就是模型读到的原文</strong>：</p>
+  <pre><code>"max_output_tokens": "Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy."</code></pre>
+  <span class="src">codex-rs/core/src/tools/handlers/shell_spec.rs:52-56</span>
+  <p>注意末尾那句 <em>"larger requests may be capped by policy"</em>（要更多也可能被策略砍掉）——它<strong>如实告诉了模型这里有个封顶</strong>，而不是偷偷截掉让模型以为自己拿到了全部。这是个很有品的细节。</p>
+
+  <h3>持久（live）会话里的两个缓冲上限</h3>
+  <p>会话一直开着，输出一直在流进来，所以内部还需要两个护栏（对应最前面那张表的第②③类，跟"给模型看多少"无关）：</p>
+  <pre><code>// codex-rs/core/src/unified_exec/mod.rs:71-72
+pub(crate) const UNIFIED_EXEC_OUTPUT_MAX_BYTES: usize = 1024 * 1024;   // 1 MiB：live 会话最多缓这么多
+pub(crate) const UNIFIED_EXEC_OUTPUT_MAX_TOKENS: usize = UNIFIED_EXEC_OUTPUT_MAX_BYTES / 4;  // = 262,144 token
+
+// codex-rs/core/src/unified_exec/async_watcher.rs:35
+const UNIFIED_EXEC_OUTPUT_DELTA_MAX_BYTES: usize = 8192;   // 8 KB：每次增量推送的块上限</code></pre>
+  <span class="src">codex-rs/core/src/unified_exec/mod.rs:71-72 · async_watcher.rs:35</span>
+  <p><strong>这段在干什么。</strong>三个常量：持久会话内存里最多缓 1MiB 输出、折算成 token 是 262,144、每次往外推的增量块最多 8KB。<br>
+  <strong>语法解读。</strong><code>const X: usize = ...</code> 就是一个编译期常量（写成 C++ 大概是 <code>const size_t X = ...</code>），注意<strong>类型写在名字后面、用冒号隔开</strong>——这是 Rust 通篇的写法。<code>pub(crate)</code> 是可见性修饰——"本 crate（crate = Rust 的一个编译单元、一个库）内部可见，外部不可见"，介于 <code>public</code> 和"藏在 .cpp 里谁也看不见"之间。</p>
+  <p>那 1 MiB 的缓冲不是普通队列，是一个 <strong>head/tail 环形缓冲</strong>（<code>unified_exec/head_tail_buffer.rs</code>）：<strong>头尾各留一块，写满了从中间挤掉。</strong>——注意，这跟给模型截断时用的是<strong>同一个思路</strong>，从内存缓冲到最终输出，Codex 一路都在贯彻"保住两头"。而且如果这个缓冲真的挤掉过数据，最终交给模型的文本前面会额外再加一句标记：<code>... {omitted_bytes} bytes omitted ...</code>（<code>format_output_omission_marker</code>，mod.rs:181）——依然是那个原则：<strong>丢了东西，一定要告诉模型丢了多少。</strong></p>
+
+  <h3>Codex 的"流式"：不是推给模型，是让模型自己来拉</h3>
+  <p>最后一块拼图。持久会话里，模型不是一次性拿到全部输出的，而是<strong>反复来拉</strong>：</p>
+  <ul>
+    <li><code>exec_command</code> 有个 <code>yield_time_ms</code> 参数——"这次先跑这么久，然后不管完没完，都先把手头的输出还给我"。schema 里写着 <em>"Defaults to 10000 ms; effective range is 250-30000 ms"</em>（默认 10 秒，有效范围 0.25~30 秒）。<span class="src">shell_spec.rs:48</span></li>
+    <li><code>write_stdin</code> 可以继续往这个还活着的会话里敲输入（比如程序在问 <code>Continue? [y/N]</code>），并再等一段时间收结果。</li>
+    <li>会话内部每次增量推送的块最大 8 KB（上面那个 <code>DELTA_MAX_BYTES</code>）。</li>
+  </ul>
+  <p>所以 Codex 的"流式"跟 ClaudeCode 的 <code>onProgress</code> 完全不是一码事：ClaudeCode 是<strong>程序把进度推给人看</strong>，Codex 是<strong>模型主动分多次把输出拉走</strong>。这非常符合它的整体哲学——不替模型做主，把控制权（要多少、还要不要、要不要继续输入）交给模型自己。</p>
+
+  <h2>直接对照</h2>
+
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode</span></h4>
+      <p><strong>不丢数据。</strong>全量永远落盘，模型只看开头 30k + 2KB 预览，需要更多就拿着路径回去 FileRead / tail。代价：多层文件管理逻辑 + 磁盘占用。</p>
+      <span class="src">head-keep · 字符 · 30k 默认 · 64MiB 磁盘</span>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex</span></h4>
+      <p><strong>模型自驱。</strong>头尾都保住（错误常在尾、命令回显在头），中间丢了就真丢；要更多就调大 <code>max_output_tokens</code> 重取，或者重跑命令时自己加 head/tail/grep。代价：可能丢中间；好处：无状态、无清理。</p>
+      <span class="src">middle-elide · 字节/token · 10k 默认 · 1MiB 环形</span>
+    </div>
+  </div>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>维度</th><th>ClaudeCode (TS)</th><th>Codex (Rust)</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>计量单位</td><td><strong>字符数</strong></td><td><strong>字节</strong>（可切 token；默认 bytes）</td></tr>
+        <tr><td>默认阈值</td><td><strong>30,000 字符</strong> <code>BASH_MAX_OUTPUT_DEFAULT</code>（≈7.5k token，占 200k 窗口的 3.75%）</td><td><strong>10,000 字节</strong>（models.json，≈2.5k token，占 1.25%）</td></tr>
+        <tr><td>上限 / 谁能调</td><td>上限 150k；环境变量 <code>BASH_MAX_OUTPUT_LENGTH</code>（<strong>操作员</strong>）+ GrowthBook 远程 flag</td><td>服务端<strong>按模型下发</strong> <code>truncation_policy</code>；持久会话里<strong>模型</strong>可传 <code>max_output_tokens</code></td></tr>
+        <tr><td>截断方向</td><td><strong>HEAD</strong>（留开头，丢尾）</td><td><strong>MIDDLE</strong>（留头+尾，挖中间）</td></tr>
+        <tr><td>截断标记原文</td><td><code>... [N lines truncated] ...</code> / <code>... [output truncated - NKB removed]</code> / <code>Preview (first 2.0KB)</code></td><td><code>…N chars/tokens truncated…</code>（正中）+ 抬头 <code>Warning: truncated output (original token count: N)</code></td></tr>
+        <tr><td>写文件让模型读</td><td><strong>有</strong>：全量落盘 ≤64MiB，给一段 <code>&lt;persisted-output&gt;</code> 含路径 + 2KB 预览</td><td><strong>无</strong>：只塞标记，不给任何文件路径</td></tr>
+        <tr><td>磁盘 / 内存上限</td><td>磁盘 64MiB · 内存 32MiB（<code>2^25</code>）</td><td>持久（live）会话 1MiB 环形缓冲（头尾保留）</td></tr>
+        <tr><td>模型能否要更多</td><td>不能（只有操作员改 env）</td><td><strong>能</strong>：<code>max_output_tokens</code>，但被 <code>.min(策略预算)</code> 封顶</td></tr>
+        <tr><td>流式 / 增量</td><td><code>onProgress</code> 推给 <strong>UI</strong> 看 + 超时自动转后台写文件</td><td>8KB delta 块 + <code>yield_time_ms</code> / <code>write_stdin</code>，<strong>模型</strong>多次拉取</td></tr>
+        <tr><td>通用工具层</td><td><code>DEFAULT_MAX_RESULT_SIZE_CHARS = 50_000</code>，<strong>所有</strong>工具超阈值都落盘</td><td>MCP 结构化输出给 <code>truncation_policy * 1.2</code> 的余量</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2>为什么会分道扬镳</h2>
+  <p><strong>head 还是 middle？这是在赌"信息藏在哪儿"。</strong>ClaudeCode 赌的是"重要的东西在开头"——编译、安装、测试的输出通常是自上而下读的，关键报错往往靠前；就算尾部丢了也不慌，<strong>反正全量都躺在磁盘上</strong>，想要尾部就 <code>tail</code> 一下那个文件。Codex 赌的是"shell 输出首尾都要命"——命令回显、启动信息在<strong>开头</strong>，真正的错误和退出码在<strong>结尾</strong>，掐掉哪头都可能掐掉答案，所以两头都保住。它不落盘，中间丢了就是真丢了，但换来的是实现极简、一次文件 IO 都不用做。</p>
+  <p><strong>落盘还是不落盘？这是在赌"谁来补救"。</strong>ClaudeCode 选"零数据丢失"：完整输出永远存着，模型拿到路径后能精确二次读取（配合 <code>FileRead</code> 的 <code>offset</code>/<code>limit</code>，想读第几行读第几行）。代价是多了一整套文件生命周期管理——写、link、64MiB 截断、判断冗余可删。Codex 选"模型自驱"：不给任何文件路径，模型要么把 <code>max_output_tokens</code> 调大重取，要么自己重跑一遍命令、这次记得加 <code>| tail -50</code> 或者 <code>| grep error</code>。代价是可能永久丢掉中间那段，好处是彻底无状态、没有任何清理负担。<br>
+  说白了，一个赌"存下来总没错"，一个赌"要不到就让模型自己再要一次"。而 Codex 敢这么赌，其实是<strong>在赌模型足够聪明</strong>——聪明到看见 <code>…37000 chars truncated…</code> 会主动想到"我该换个命令重跑"。这个赌注在几年前是不成立的。</p>
+  <p><strong>共同点其实更值得记，四条：</strong></p>
+  <ul>
+    <li><strong>(a) 都让图片走旁路，根本不参与截断。</strong>一张图片在文本里就是一长串 base64 编码，从中间砍一刀，剩下的是谁也解不开的垃圾数据——半张图不是"信息少了一半"，而是"完全没信息"。所以两边都在截断逻辑的最前面把图片整个放行。</li>
+    <li><strong>(b) 都有一个"内部大缓冲上限"用来防 OOM</strong>（32MiB / 1MiB），而且这个数<strong>远远大于</strong>给模型的阈值。</li>
+    <li><strong>(c) 都把"给模型的量"（30k / 10k）设得比物理能承载的量小三个数量级。</strong>再说一遍这句本页最该带走的话：<strong>截断是为了省 token，不是为了省内存。</strong></li>
+    <li><strong>(d) 都在截断标记里如实报告"丢了多少"</strong>（行数 / 字符 / KB / token），从不静悄悄地截。</li>
+  </ul>
+
+  <h2>可以内化什么</h2>
+  <div class="note">
+    <ul>
+      <li><strong>"截断"其实是三个独立决策，别混为一谈：</strong>截多少（阈值）、从哪截（head / tail / middle）、丢掉的数据去哪（落盘 / 蒸发 / 让模型重取）。两个 harness 的阈值都不大，真正拉开差距的是后两个。</li>
+      <li><strong>给模型的阈值 ≪ 物理上限。</strong>30k/10k 是为了省上下文窗口（占 200k token 窗口的 3.75% / 1.25%），不是内存不够——32MiB / 64MiB / 1MiB 那几层才是防崩溃的兜底。设计时把"为省 token 的裁剪"和"为防崩溃的兜底"分成两套数字，别指望一个数字扛两件事。</li>
+      <li><strong>截断方向要贴合数据形态。</strong>日志、编译输出的关键信息在头 → head-keep 够用；交互式 shell 首尾都是信号（回显在头、退出码和报错在尾）→ middle-elide 更稳。没有普适答案，取决于截的是什么数据。</li>
+      <li><strong>"落盘 + 给路径"能把一次性截断变成可恢复的按需读取。</strong>只要留下完整副本和一个句柄（文件路径，或者一个"再要多点"的参数），模型就能自己把缺的补回来——这是把<strong>有损压缩降级成惰性加载</strong>的通用套路，值得偷。</li>
+      <li><strong>永远在截断标记里报告"丢了多少"。</strong><code>[N lines truncated]</code>、<code>…N chars truncated…</code>、<code>... N bytes omitted ...</code> —— 让模型知道自己看到的是残片，它才会决定要不要重取。<strong>沉默的截断最危险：模型会对着半截输出信心十足地下结论。</strong></li>
+    </ul>
+  </div>
+
+  <div class="rel">
+    <h4>相关</h4>
+    <ul>
+      <li><a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 怎么被调用（token / context window / tool_result）</a></li>
+      <li><a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · TS/Rust 语法速览（所有权 / Option / match）</a></li>
+      <li><a href="../concepts/03-tool-registry.html">03 · Tool Registry</a></li>
+      <li><a href="../deep-dives/q7-process-control.html">q7-process-control（持久 shell / 持久 PTY 会话的进程模型）</a></li>
+    </ul>
+  </div>
+
+  <div class="foot">
+    源码分析基于 <a href="https://github.com/Rito-w/ClaudeCode">Rito-w/ClaudeCode</a> 与 <a href="https://github.com/openai/codex">openai/codex</a>。
+  </div>
+
+</div>
+</body>
+</html>

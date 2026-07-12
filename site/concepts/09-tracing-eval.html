@@ -1,0 +1,1356 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tracing &amp; Eval —— 追踪与评测 · WTFisHarness</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<div class="wrap">
+
+  <nav class="nav">
+    <a href="../index.html" class="home">WTFisHarness</a>
+    <a href="../index.html#foundations">前置知识</a>
+    <a href="../index.html#concepts">九大组件</a>
+    <a href="../index.html#deep">专项深挖</a>
+    <a href="../graph.html">关系图</a>
+    <span class="spacer"></span>
+    <a href="https://github.com/Rito-w/ClaudeCode">ClaudeCode</a>
+    <a href="https://github.com/openai/codex">Codex</a>
+  </nav>
+
+  <div class="crumb"><a href="../index.html#concepts">九大组件</a> / 09 · tracing-eval</div>
+
+  <h1>Tracing &amp; Eval —— 追踪与评测</h1>
+
+  <p class="lede">前面八个组件讲的都是「怎么让 agent 把一件事干成」。这一页反过来问一个更尴尬的问题：<strong>干完之后，写 harness 的人怎么知道这次干得好不好、下一版该往哪儿改？</strong>你会在两个顶级项目里同时看到两件出乎意料的事——它们把「每一步」记录得细到令人发指，可仓库里<strong>一行评测（eval）代码都没有</strong>；而且它们那些「这次任务跑完了」的判定，<strong>没有任何一个字段是在回答「答对了没有」</strong>。这一页要把这件事讲透：既然如此，那些密密麻麻的记录到底是拿来干嘛的。</p>
+
+  <h2>热身：改了一行，然后呢？</h2>
+
+  <p>先把镜头拉到一个普通的后端服务——一个跑在服务器上、不停接请求再返回结果的程序。某天有人把它的线程池默认大小从 8 改成 16。怎么确认这改动是好是坏？靠感觉是不行的，得去看那些早就埋好的数字：</p>
+
+  <ul>
+    <li><strong>QPS</strong>（queries per second）：每秒处理了多少个请求，量的是<em>吞吐</em>。</li>
+    <li><strong>p99 延迟</strong>：把一段时间里所有请求的耗时从小到大排成一队，取排在 99% 位置上的那个值——也就是<strong>「最慢的那 1% 请求等了多久」</strong>。为什么不直接看平均值？因为平均值会被大量快请求拉低，把「少数人卡了十几秒」这个事实盖掉，而骂街的恰恰是那少数人。</li>
+    <li>CPU 占用、内存占用……</li>
+  </ul>
+
+  <p>这类「程序一边跑、一边攒出来的数字」统称 <strong>指标（metrics）</strong>；配上出事时能回头翻的 <strong>日志（log）</strong>，就是服务端软件几十年来判断「这改动是好是坏」的老办法：把计数往 <strong>Prometheus</strong>（一个开源的指标数据库，专门存这种随时间变化的数字，配上查询界面就能画成曲线）里推，出问题翻结构化日志，想找热点就用 <code>perf</code> 打一张火焰图。</p>
+
+  <p>现在把场景换成 agent。<strong>agent</strong> 就是「能自己决定下一步干什么、然后真去干」的那种程序；而 <strong>harness</strong>，是让一个只会思考、动不了手的大模型真正能干活的那一整套外围程序和运行环境（这两个词的完整来历见 <a href="../foundations/f1-what-is-agent-harness.html">前置1 · 什么是 agent、什么是 harness</a>）。</p>
+
+  <p>harness 里到处是和「线程池改 8 还是 16」一模一样的决定：</p>
+
+  <ul>
+    <li><strong>system prompt</strong>（每次请求都塞在对话最前面、给模型定规矩的那一大段话）里加一句「改代码前先读文件」——加了会更好吗？</li>
+    <li>模型报错后的重试上限，从 3 次调到 5 次——是省了失败，还是白烧钱？</li>
+    <li>给模型多开一个新工具——它会用得更顺，还是被更多选项晃花了眼？</li>
+    <li><strong>context window</strong>（模型一次能读进去的文本上限，见 <a href="../foundations/f2-how-llm-is-called.html">前置2</a>）快塞满时该怎么压缩历史——压狠了它就忘事，压轻了又塞不下。</li>
+  </ul>
+
+  <p><strong>每一处这样的改动，本质上都是一次赌注：赌「这样改，模型会干得更好」。</strong>而和线程池不一样的是，你没法靠推理证明这个赌注赢了——模型是个黑盒，唯一的裁判是「它实际跑出来的结果」。</p>
+
+  <p>那么，没有 tracing 会怎样？答案是：<strong>你只能靠感觉。</strong>改完 prompt，跑三五个例子，肉眼扫一遍，「嗯，好像顺一点」。在一个每天几百万次对话、每次几十轮工具调用的系统里，这等于闭着眼开车。你不知道改完之后 token 涨了 20%，不知道某个工具的失败率悄悄从 2% 涨到 9%，不知道有一半的用户其实卡在权限确认那一步等了十几秒。</p>
+
+  <p>所以九大组件里，另外八个都在<strong>替 agent 干活</strong>——工具怎么注册、权限怎么把关、崩了怎么恢复、上下文怎么裁剪。只有这一个，记录的是 <strong>harness 自己的一举一动</strong>，好让写 harness 的<em>人</em>（注意：是人，不是模型）拿这些记录去决定下一版怎么改。这就是为什么说它是九大组件里唯一的 <strong>「元（meta）」组件</strong>：它观察的对象，是 harness 本身。</p>
+
+  <div class="note">
+    <strong>一个更贴的比喻：飞机的黑匣子。</strong> 黑匣子不为这趟航班的乘客服务——乘客根本感觉不到它存在，它一个字也不会帮你把飞机开得更稳。它默默记下每一个参数，是为了让「设计下一代飞机、改下一版操作手册」的工程师有据可依。<strong>trace 之于 harness，就是黑匣子之于机队。</strong>它产出的不是「给这次对话用的东西」，而是<strong>「给改进这个 harness 的人用的原料」</strong>。这一页要立的观点，一句话就是这个：trace 不是 debug 工具，它是 harness 演化的原料。</div>
+
+  <h3>这一页站在哪</h3>
+
+  <p><a href="../index.html#concepts">首页</a>把一个 harness 拆成九大组件，又按「一件事<em>什么时候</em>被拍板」分成三层：<strong>契约层</strong>（跑起来<em>之前</em>就写死的规矩）、<strong>运行时层</strong>（agent 一轮轮转的<em>过程中</em>发生的）、<strong>反馈层</strong>（跑<em>完之后</em>才做的复盘）。本页落在最后的<strong>反馈层</strong>：它不参与把活干完，它记录活是怎么干的，再回过头喂给「下一版该怎么改」。</p>
+
+  <h2>开工之前：先把几个词钉死</h2>
+
+  <p>后面会有大量字段名和缩写。为了不让你在中段卡住，我先把<em>全文都要用</em>的几个词一次性讲清楚。这一节有点像发教材前先发的一张词汇卡——现在不用背，知道它在这儿、卡住了能翻回来就行。</p>
+
+  <h3>第一组：turn 和 run —— 全文的两个计量单位</h3>
+
+  <p>这两个词后面会到处出现（<code>TurnStarted</code>、<code>TurnCompleted</code>、<code>codex.turn.e2e_duration_ms</code>、「一次 run 的结算单」……），必须先分清：</p>
+
+  <ul>
+    <li><strong>turn（回合）</strong>：<em>一个回合</em>。从「用户说了一句话」开始，到「agent 给出最终回答、把话筒交还给用户」为止的一整段。<strong>注意：一个 turn 里面，模型可能被调用五六次、工具可能被跑十几次。</strong>这是最容易搞混的地方——turn 不等于「一次模型调用」。agent 之所以叫 agent，就是因为它会在一个 turn 内部自己转好几圈：问模型 → 模型说「我想跑个 Bash」 → harness 真去跑 → 把结果塞回去再问模型 → 模型说「再读个文件」 → ……直到模型说「我说完了」。这个内部循环就是 <a href="../concepts/02-agent-loop.html">专题02 · agent loop</a> 的主题。</li>
+    <li><strong>run（一次运行）</strong>：<em>一个任务从头到尾跑完</em>。在你和 Claude Code 来回聊的<strong>交互式</strong>场景里，一次 run 里会有很多个 turn（你说一句、它答一句，算一个 turn；你再说一句，又一个 turn）。而在<strong>非交互</strong>场景里（比如 CI 里跑一句 <code>claude -p "修好这个 bug"</code>，或者一个自动化 benchmark 拉起进程跑完就退出），一次 run 常常就<em>只有一个</em> turn——进程起来、干完、退出。</li>
+  </ul>
+
+  <p>粗暴地记：<strong>turn 是「一个回合」，run 是「一趟任务」；一趟任务里可以有很多回合，一个回合里可以有很多次模型调用和工具调用。</strong>画出来是这样：</p>
+
+  <figure>
+    <svg viewBox="0 0 780 250" role="img" aria-label="run 与 turn 的层级关系：一次 run 包含若干 turn，一个 turn 内部有多次模型调用和工具调用">
+      <defs>
+        <marker id="t0" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <rect class="box-hi" x="20" y="20" width="740" height="34" rx="6"/>
+      <text class="lbl-hi" x="34" y="41">一次 run —— 一趟任务从头到尾（非交互模式下，常常就只有下面这一个 turn）</text>
+
+      <g class="arrow">
+        <path d="M180 54 L180 82" marker-end="url(#t0)"/>
+        <path d="M600 54 L600 82" marker-end="url(#t0)"/>
+      </g>
+
+      <rect class="box" x="20" y="84" width="420" height="34" rx="5"/>
+      <text class="lbl" x="34" y="105">turn 1：用户说一句 → agent 折腾一通 → 给出回答</text>
+
+      <rect class="box" x="460" y="84" width="300" height="34" rx="5"/>
+      <text class="lbl" x="474" y="105">turn 2：用户再说一句 → ……</text>
+
+      <path class="arrow dashed" d="M40 118 L40 156"/>
+      <path class="arrow dashed" d="M440 118 L760 156"/>
+
+      <rect class="box" x="20" y="158" width="95" height="42" rx="5"/>
+      <text class="cap" x="67" y="176" text-anchor="middle">用户说话</text>
+      <text class="cap" x="67" y="192" text-anchor="middle">（1 次）</text>
+
+      <rect class="box-hi" x="130" y="158" width="95" height="42" rx="5"/>
+      <text class="lbl-hi" x="177" y="176" text-anchor="middle">问模型</text>
+      <text class="cap" x="177" y="192" text-anchor="middle">1.2s</text>
+
+      <rect class="box" x="240" y="158" width="95" height="42" rx="5"/>
+      <text class="cap" x="287" y="176" text-anchor="middle">跑工具</text>
+      <text class="cap" x="287" y="192" text-anchor="middle">Bash</text>
+
+      <rect class="box-hi" x="350" y="158" width="95" height="42" rx="5"/>
+      <text class="lbl-hi" x="397" y="176" text-anchor="middle">问模型</text>
+      <text class="cap" x="397" y="192" text-anchor="middle">0.9s</text>
+
+      <rect class="box" x="460" y="158" width="95" height="42" rx="5"/>
+      <text class="cap" x="507" y="176" text-anchor="middle">跑工具</text>
+      <text class="cap" x="507" y="192" text-anchor="middle">Edit</text>
+
+      <rect class="box-hi" x="570" y="158" width="95" height="42" rx="5"/>
+      <text class="lbl-hi" x="617" y="176" text-anchor="middle">问模型</text>
+      <text class="cap" x="617" y="192" text-anchor="middle">0.4s</text>
+
+      <rect class="box" x="680" y="158" width="80" height="42" rx="5"/>
+      <text class="cap" x="720" y="176" text-anchor="middle">给出回答</text>
+      <text class="cap" x="720" y="192" text-anchor="middle">turn 结束</text>
+
+      <text class="cap" x="20" y="230">一个 turn 内部：模型调用 N 次、工具调用 M 次，N 和 M 都不固定 —— 时间 →</text>
+      <path class="arrow dashed" d="M20 238 L760 238"/>
+    </svg>
+    <figcaption>run ⊃ turn ⊃ （模型调用 + 工具调用）。后面所有 <code>Turn*</code> 字段量的都是中间那一层，所有 <code>api_request</code> / <code>tool_result</code> 字段量的都是最底下那一层。</figcaption>
+  </figure>
+
+  <h3>第二组：三种遥测「形状」—— counter、event、span</h3>
+
+  <p><strong>遥测（telemetry）</strong>：程序一边跑，一边把「刚才发生了什么、花了多久、用了多少」这些数字和事件，源源不断送到别处存起来看。把计数推进 <strong>Prometheus</strong>（上面那个指标数据库）、把一次请求的调用链送进 <strong>Jaeger</strong>（一个开源的追踪系统：专门收集「一次请求在各个环节分别待了多久」，再画成一张瀑布图给你看），做的都是遥测。下面会反复出现三种遥测的「形状」，先把它们各自是什么讲清楚：</p>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>遥测形状</th><th>是什么</th><th>怎么理解它</th></tr></thead>
+      <tbody>
+        <tr><td><strong>counter</strong>（计数器）</td><td>一个只增不减的数：一共花了多少美元、一共产生了多少 token</td><td>就是一个带标签的全局整数，只做累加（Prometheus 里的 <code>Counter</code> 就是它）</td></tr>
+        <tr><td><strong>event</strong>（结构化事件）</td><td>一条<em>带一堆字段</em>的记录：「刚发了次 API 请求，模型=X，耗时=1200ms，输入 3000 token」。注意它不是一行文本，是一个<em>结构体</em></td><td>把一个 <code>struct</code> 打包成 JSON 字符串发出去（<strong>序列化</strong> = 把内存里的对象变成能写盘/能传输的文本或字节）</td></tr>
+        <tr><td><strong>span</strong>（跨度）</td><td>一段「有开始、有结束、还记得自己父亲是谁」的计时区间。很多 span 按父子关系拼成一棵树</td><td>给每个操作配一个计时对象：进入时开始计时、离开时把耗时记下来，再按调用关系把这些区间连成一棵树</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>span 拼出的那棵树，能让你一眼看到：「这一 turn → 调了一次模型（1.2 秒）→ 触发了 3 个工具 → 其中一个卡在『等用户点批准』上 800 毫秒」。这套东西业界叫 <strong>distributed tracing（分布式追踪）</strong>，最通用的标准叫 <strong>OpenTelemetry</strong>（简称 <strong>OTel</strong>）——一个厂商中立的观测标准，把 metrics / logs / traces 三件套统一起来，配套的传输协议叫 <strong>OTLP</strong>。下面两个项目都重度用了它。</p>
+
+  <h3>第三组：LLM 那几个基本词（前置2 已讲透，这里只垫一句）</h3>
+
+  <p><strong>token</strong> 是模型眼里的文本计量单位（粗略约 0.75 个英文单词，模型按它计费）；模型所谓的「调用工具」，其实只是<em>吐出一个 <code>tool_use</code> 请求</em>说「我想调 Bash，参数是这些」，真正的执行由 harness 代劳，执行完再把结果包成 <code>tool_result</code> 塞回对话里。这个「模型只产生意图、不产生效果」的闸门，是整套 harness 的地基。不熟这几个词的话，强烈建议先扫一眼 <a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 怎么被调用</a>，后面全靠它们。</p>
+
+  <h3>第四组：一张缩写小抄（现在别背，卡住了翻回来）</h3>
+
+  <p>下面这些缩写会散落在各处的字段名里。<strong>这张表现在完全可以跳过</strong>——每个词第一次真正出场时都会就地再解释一遍，它存在的意义只是「读到一半忘了某个词，有个地方能翻回来查」。</p>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>缩写</th><th>一句话</th></tr></thead>
+      <tbody>
+        <tr><td><strong>MCP</strong></td><td>Model Context Protocol，一个<strong>接外部工具的标准协议</strong>。你可以起一个「MCP 服务器」（比如公司内部的工单系统、数据库查询器），agent 按这个协议去发现它有哪些工具、怎么调。所以工具分两种来源：harness 自己内建的（Bash、Edit……）和从 MCP 服务器来的。字段里凡是 <code>mcp_*</code>，问的都是「这工具是不是从外部 MCP 服务器来的、哪一台」。详见 <a href="../concepts/03-tool-registry.html">专题03 · 工具注册表</a></td></tr>
+        <tr><td><strong>PII</strong></td><td>personally identifiable information，<strong>能识别到具体个人的信息</strong>——邮箱、账号 ID 这类。遥测设计里一半的纠结都围着它转</td></tr>
+        <tr><td><strong>ant-only</strong></td><td>Anthropic 的员工内部管自己叫 <strong>“Ants”（蚂蚁）</strong>，所以源码里的 <code>ant-only</code> / <code>forAnts</code> / <code>isAnt</code> 一律是<strong>「只对 Anthropic 内部账号 / 内部构建启用」</strong>的意思——普通用户身上根本不会触发。看到这个标签，就知道这条记录是给内部工程师自己用的，不发给客户，也不进普通用户的数据</td></tr>
+        <tr><td><strong>A/B 实验</strong></td><td>把用户<strong>随机分成两组</strong>，一组用新版行为（B），一组用旧版（A），跑一阵子，比两组的指标，哪版好就全量上哪版。互联网公司改任何东西都靠它拍板。前提是：<em>每条上报的数据都得知道自己属于哪一组</em>——这个细节后面会兑现</td></tr>
+        <tr><td><strong>feature gate / flag</strong></td><td>一个开关，包住一段新行为，决定它对谁开启。A/B 实验的执行手段就是它：把 20% 的用户的开关打开，剩下 80% 关着</td></tr>
+        <tr><td><strong>TTFT / TTLT / TTFM</strong></td><td>三个「从发出请求开始算」的时刻，缩写长得像，但量的是三件事：<br>
+        · <strong>TTFT</strong> = time-to-first-<strong>token</strong>：<strong>第一个字</strong>蹦出来花了多久。决定用户「等了多久才看见屏幕开始动」的体感。<br>
+        · <strong>TTLT</strong> = time-to-<strong>last</strong>-token：<strong>最后一个字</strong>吐完花了多久，也就是这次请求彻底结束的时刻。<br>
+        · <strong>TTFM</strong> = time-to-first-<strong>message</strong>：<strong>第一条完整消息</strong>到达花了多久（你真的读到一句有意义的话）。<br>
+        为什么 TTFT 和 TTLT 要<em>两个都记</em>？因为<strong>两者一减，就把「等待」和「生成」拆开了</strong>：TTFT 是「排队 + 建连 + 服务端开始推理」的那段死等，<code>TTLT − TTFT</code> 才是「模型真正在一个字一个字往外吐」的那段。源码里就是这么用的——<code>samplingMs = ttltMs − ttftMs</code> <span class="src">utils/telemetry/perfettoTracing.ts:510 · 643-647</span>。一次请求慢，到底慢在等还是慢在长，靠这一减就分清了</td></tr>
+        <tr><td><strong>SSE</strong></td><td>Server-Sent Events，模型<strong>流式吐字</strong>用的传输方式：不是憋完整段一口气返回，而是一小片一小片推过来（见前置2 的 streaming）</td></tr>
+        <tr><td><strong>ZDR</strong></td><td>Zero Data Retention（<strong>零数据留存</strong>），企业客户能谈下来的一种数据策略：供应商承诺不留存这个账号的请求/响应内容。签了 ZDR 的组织，很多「把数据发回厂商」的行为默认就被禁掉</td></tr>
+        <tr><td><strong>C4E</strong></td><td>Claude for Enterprise，Anthropic 的<strong>企业版账户类型</strong>（和「按 API key 计费的 API 客户」「Team 团队版」并列）。源码里用它来划分「哪类付费账户能享受某条数据通路」</td></tr>
+        <tr><td><strong>reasoning effort</strong></td><td>「让模型<strong>想多深</strong>」的档位（low / medium / high 之类）。调高，模型会在给答案之前多花一大堆 <em>思考 token</em>——更可能想对，但更慢更贵。字段里的 <code>reasoning_effort</code> / <code>effortValue</code> / <code>thinkingType</code> 记的就是这次调用<em>用的哪档</em>。为什么必须记？因为它是最典型的「赌注型参数」：调高到底值不值，只能靠事后按档位分组比指标</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2>全景：两家各四条管线，而且角色几乎一一对应</h2>
+
+  <p>先建立全局观。两个项目都不是「随手加了几行 log」，而是<strong>有意</strong>把「记录」拆成 4 条<em>目的地不同、隐私级别不同</em>的并行通道。这里说的一条「<strong>管线（pipeline）</strong>」，指的是「从产生一条记录，到它最终落到某个地方」的一整条通路。</p>
+
+  <p>为什么要 4 条而不是 1 条？因为<strong>「这条记录是给谁看的」不一样</strong>——有的只该躺在你自己的磁盘上；有的要送给「部署了这个软件的企业客户」自建的监控系统；有的要送回「做这个软件的公司」自己的数据仓库；还有的是给调试 harness 的工程师看的超详细现场。混成一条，早晚出隐私事故。更巧的是，两家的四条通道<strong>在角色上几乎能一一对上</strong>：</p>
+
+  <figure>
+    <svg viewBox="0 0 780 225" role="img" aria-label="两个项目各四条记录管线的对应关系">
+      <defs>
+        <marker id="t1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <text class="lbl-cc" x="290" y="16" text-anchor="middle">ClaudeCode</text>
+      <text class="lbl-cx" x="567" y="16" text-anchor="middle">Codex</text>
+
+      <rect class="box-hi" x="14" y="90" width="88" height="64" rx="6"/>
+      <text class="lbl-hi" x="58" y="116" text-anchor="middle">一次</text>
+      <text class="lbl-hi" x="58" y="134" text-anchor="middle">run / turn</text>
+
+      <g class="arrow">
+        <path d="M102 116 L110 42"  marker-end="url(#t1)"/>
+        <path d="M102 120 L110 92"  marker-end="url(#t1)"/>
+        <path d="M102 124 L110 142" marker-end="url(#t1)"/>
+        <path d="M102 128 L110 192" marker-end="url(#t1)"/>
+      </g>
+
+      <rect class="box" x="112" y="25" width="82" height="34" rx="5"/>
+      <text class="cap" x="153" y="46" text-anchor="middle">本地持久化</text>
+      <rect class="box-cc" x="205" y="25" width="175" height="34" rx="5"/>
+      <text class="lbl-cc" x="292" y="46" text-anchor="middle">JSONL transcript</text>
+      <rect class="box-cx" x="400" y="25" width="340" height="34" rx="5"/>
+      <text class="lbl-cx" x="570" y="46" text-anchor="middle">Rollout JSONL</text>
+
+      <rect class="box" x="112" y="75" width="82" height="34" rx="5"/>
+      <text class="cap" x="153" y="96" text-anchor="middle">厂商 OTel</text>
+      <rect class="box-cc" x="205" y="75" width="175" height="34" rx="5"/>
+      <text class="lbl-cc" x="292" y="96" text-anchor="middle">OTel → 客户 OTLP</text>
+      <rect class="box-cx" x="400" y="75" width="340" height="34" rx="5"/>
+      <text class="lbl-cx" x="570" y="96" text-anchor="middle">OTel → Statsig / OTLP</text>
+
+      <rect class="box" x="112" y="125" width="82" height="34" rx="5"/>
+      <text class="cap" x="153" y="146" text-anchor="middle">一方分析</text>
+      <rect class="box-cc" x="205" y="125" width="175" height="34" rx="5"/>
+      <text class="lbl-cc" x="292" y="146" text-anchor="middle">tengu_* → BigQuery</text>
+      <rect class="box-cx" x="400" y="125" width="340" height="34" rx="5"/>
+      <text class="lbl-cx" x="570" y="146" text-anchor="middle">Analytics → OpenAI 后端</text>
+
+      <rect class="box" x="112" y="175" width="82" height="34" rx="5"/>
+      <text class="cap" x="153" y="196" text-anchor="middle">深度调试</text>
+      <rect class="box-cc" x="205" y="175" width="175" height="34" rx="5"/>
+      <text class="lbl-cc" x="292" y="196" text-anchor="middle">Perfetto 火焰图</text>
+      <rect class="box-cx" x="400" y="175" width="340" height="34" rx="5"/>
+      <text class="lbl-cx" x="570" y="196" text-anchor="middle">Rollout-trace（opt-in）</text>
+    </svg>
+    <figcaption>四类角色两家都齐：本地可重放的转录、给客户/厂商的 OTel、给自己（一方）的产品分析、给开发者的本地深度 trace。第三条才是「回流原料」的主力。</figcaption>
+  </figure>
+
+  <p>逐条讲清这四类目的地分别是什么。很多名词是第一次出现，就地解释：</p>
+
+  <ul>
+    <li><strong>本地持久化</strong>：写到本机磁盘上的一个文件，进程死了、重启了它还在，用来「续上次没聊完的会话」。格式是 <strong>JSONL</strong>（JSON Lines：每行一个完整 JSON 对象、只往后追加，从不改前面的行——就是一份 append-only 的日志文件）。ClaudeCode 管它叫 <em>transcript</em>（对话转录），Codex 管它叫 <em>rollout</em>。这块和 <a href="../concepts/07-termination-human.html">专题07</a> 的持久化有重叠，本页只讲它作为「记录」的那一面。</li>
+    <li><strong>厂商 OTel</strong>：走 OpenTelemetry 标准，送到「谁运行这个软件、谁指定的那个地方」。ClaudeCode 这条是给<em>企业客户</em>自建的接收端（某公司在内部给全员发了 Claude Code，公司的 SRE 想看自家员工用掉多少 token）；Codex 这条默认送到 OpenAI 自己的 <strong>Statsig</strong>。<strong>Statsig 是什么？</strong>一个第三方的「实验与指标平台」——你把事件数据打给它，它帮你算指标、跑 A/B 实验（就是上面小抄里那个：把用户随机分两组比效果）。可以理解成「Prometheus + Grafana + 一套 A/B 分流和显著性计算」打包成的 SaaS。</li>
+    <li><strong>一方（first-party）分析</strong>：给<em>做这个软件的公司自己</em>用的产品分析数据。务必分清两个角色：「<strong>一方</strong>」= Anthropic / OpenAI 自己；「<strong>客户</strong>」= 部署了这软件的那些企业。ClaudeCode 这条叫 <code>tengu_*</code> 事件（<code>tengu</code> 是 Claude Code 的内部项目代号），送进 Anthropic 的 <strong>BigQuery</strong>（Google 的大数据 SQL 仓库，海量数据上跑分析查询用的）；Codex 这条叫 analytics，送进 OpenAI 后端。</li>
+    <li><strong>深度调试</strong>：给<em>开发 harness 的工程师</em>剖析<em>单次</em>运行的超详细现场。ClaudeCode 用 <strong>Perfetto</strong>（Chrome 那套火焰图查看器，把耗时画成时间轴上一条条色块）；Codex 用 rollout-trace，是 opt-in（默认关、要手动打开），而且 README 明确声明<em>绝不上传</em>。</li>
+  </ul>
+
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode</span> 四管线</h4>
+      <p><strong>JSONL transcript</strong> → <code>~/.claude/projects/&lt;slug&gt;/&lt;sessionId&gt;.jsonl</code>（本地，resume 用）<br>
+      <strong>OpenTelemetry</strong> → 客户自建的 OTLP / Prometheus<br>
+      <strong>tengu_* 一方事件</strong> → Anthropic 的 BigQuery<br>
+      <strong>Perfetto</strong> → <code>~/.claude/traces/trace-&lt;session-id&gt;.json</code>（本地火焰图；标注为 <strong>ant-only</strong>，即只对 Anthropic 内部人员启用——「ant」就是 Anthropic 员工的自称，见上面的小抄）</p>
+      <span class="src">utils/sessionStorage.ts · utils/telemetry/instrumentation.ts · services/analytics/* · utils/telemetry/perfettoTracing.ts</span>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex</span> 四管线</h4>
+      <p><strong>OTel</strong> → <code>codex-rs/otel</code>，默认发 Statsig<br>
+      <strong>Analytics</strong> → <code>codex-rs/analytics</code>，app-server 业务事件<br>
+      <strong>Rollout JSONL</strong> → <code>~/.codex/sessions/rollout-*.jsonl</code>（本地）<br>
+      <strong>Rollout-trace</strong> → opt-in 本地诊断 bundle，README 明确不上传</p>
+      <span class="src">codex-rs/otel · codex-rs/analytics · codex-rs/rollout · codex-rs/rollout-trace</span>
+    </div>
+  </div>
+
+  <div class="note">
+    <strong>一个关键区分，两家都做了：「给别人看的」和「给自己看的」永远分两条管道。</strong> ClaudeCode 里 OTel 是<em>给客户的</em>（要设环境变量 <code>CLAUDE_CODE_ENABLE_TELEMETRY</code> 才开），<code>tengu_*</code> 是<em>给 Anthropic 的</em>（默认开）。两条在代码里刻意隔离，注释直接写明理由：「kept separate from customer telemetry logs to ensure internal events don't leak to customer endpoints and vice versa」——保持分离，免得内部事件泄漏到客户的接收端、反之亦然。<span class="src">services/analytics/firstPartyEventLogger.ts:358-361</span> Codex 那边，OTel（发给 Statsig）与 Analytics（发给自家 app-server）也是两个完全独立的 <strong>crate</strong>（Rust 的编译单元，约等于一个独立的库 / 模块，见 <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3</a>）。这是遥测设计的第一原则。
+  </div>
+
+  <h2>ClaudeCode：把每一步拆成 counter、event、span</h2>
+
+  <h3>先看落盘那条：transcript 里到底躺着什么</h3>
+
+  <p>transcript 是逐行 JSONL，每追加一行就是一个 <code>Entry</code>。这个 <code>Entry</code> 类型是个 <strong>discriminated union</strong>（带标签的联合体）：<strong>一行 JSON 可能是好几种消息中的某一种，具体是哪一种，由它自带的 <code>type</code> 字段说了算。</strong>说白了就是「一个位置上可以躺着好几种不同形状的东西，另外配一个字段告诉你这次躺的是哪种」。</p>
+
+  <p><strong>先把符号讲了，不然下一行会看不懂。</strong>TypeScript 里的<strong>竖线 <code>|</code> 就是「或」</strong>：写 <code>A | B | C</code>，意思是「这个值是 A、或者 B、或者 C 之一」。所以下面那一长串被竖线隔开的英文单词，<em>不是</em>一句话，而是<strong>一张可选分支的清单</strong>——把这个类型能取的所有形态一条条列出来：</p>
+
+  <pre><code>// TS 写法（types/logs.ts:297-317，节选）
+type Entry =
+  | TranscriptMessage          // 一条真正的对话消息（用户说的 / 模型回的）
+  | SummaryMessage             // 一段历史被压缩后的摘要
+  | CustomTitleMessage         // 用户自己给会话起的标题
+  | AiTitleMessage             // 模型自动生成的会话标题
+  | LastPromptMessage          // 最后一次 prompt 的记录
+  | TaskSummaryMessage         // 子 agent 任务的小结
+  | TagMessage                 // 打的标签
+  | …
+  | AttributionSnapshotMessage // 「归因快照」，下面马上讲
+  | ContextCollapseCommitEntry // 上下文坍缩（压缩）落定的记录
+  | …</code></pre>
+
+  <p>「discriminated（带标签的）」是说：<strong>每个分支里都有一个固定的 <code>type</code> 字段</strong>，落到盘上就是每行 JSON 的第一个键：</p>
+
+  <pre><code>{"type":"user",    "message":{…}, "timestamp":"…", "sessionId":"…"}
+{"type":"assistant","message":{…}, "usage":{…},     "sessionId":"…"}
+{"type":"summary", "summary":"前面 40 轮的摘要……",  "sessionId":"…"}
+//  ↑ 先读这个字段，就知道剩下的字段该按哪一种消息去解析</code></pre>
+
+  <p>读一行 JSON 时先看 <code>type</code>，再决定按哪个分支去读剩下的字段——就是「一个标记字段 + 若干种可能的结构」这个老办法，只不过 TS 的编译器还会替你检查「有没有把每个分支都处理到」，漏了一种就编不过。（联合类型的更多写法见 <a href="../foundations/f3-reading-ts-rust-for-cpp.html#cheat">前置3 · 速查表</a>。）</p>
+
+  <p>每条消息落盘时的形态叫 <code>SerializedMessage</code>，除了消息本身还附带一圈现场信息：<code>cwd</code>（当前目录）、<code>userType</code>、<code>entrypoint</code>（区分是 CLI 还是 TypeScript SDK 还是 Python SDK 调进来的）、<code>sessionId</code>、<code>timestamp</code>、<code>version</code>、<code>gitBranch</code>、<code>slug</code> <span class="src">types/logs.ts:8-17</span>。而 <code>TranscriptMessage</code> 还额外带 <code>parentUuid</code> / <code>logicalParentUuid</code>——<strong>消息之间不是一条线，是一张 DAG（有向无环图）</strong>，因为分支、重试、子 agent 都会让历史长出岔路；再加 <code>isSidechain</code>（是不是子 agent 的侧链）、<code>agentId</code>、<code>promptId</code> <span class="src">types/logs.ts:221-231</span>。</p>
+
+  <p>两个容易被忽略但很说明问题的细节：</p>
+
+  <ul>
+    <li><strong>token 和成本<em>不是</em>单独字段。</strong>它们藏在 assistant 消息的 <code>message.message.usage</code> 里，跟着消息一起被序列化下去；成本则在内存里由 <code>cost-tracker.ts</code> 累加，不逐条落盘。</li>
+    <li><strong>有一种「归因快照」会落盘</strong>：<code>AttributionSnapshotMessage</code> 记的是 Claude 一共写了多少字符（<code>claudeContribution</code>）、发生过几轮 prompt（<code>promptCount</code>）、弹了几次权限确认框（<code>permissionPromptCount</code>）、用户按了几次 ESC 取消权限（<code>escapeCount</code>）<span class="src">types/logs.ts:208-219</span>。这已经是细粒度的<strong>行为审计</strong>了——连「用户嫌烦按了几次 ESC」都在数。</li>
+  </ul>
+
+  <p>写入侧是 <code>utils/sessionStorage.ts</code> 里的 <code>getTranscriptPath()</code> / <code>appendEntry()</code>；子 agent 写自己的 <code>agent-&lt;agentId&gt;.jsonl</code>。单次读取上限写死为 <code>MAX_TRANSCRIPT_READ_BYTES = 50MB</code>。</p>
+
+  <h3>OTel 那条：三种信号、三套开关</h3>
+
+  <p>入口是 <code>initializeTelemetry()</code> <span class="src">utils/telemetry/instrumentation.ts:421</span>。OTel 的三种信号（metrics / logs / traces）各自独立配置，导出周期是三个写死的常量：</p>
+
+  <pre><code>// utils/telemetry/instrumentation.ts:69-71
+const DEFAULT_METRICS_EXPORT_INTERVAL_MS = 60000   // metrics 每 60 秒批量导出一次
+const DEFAULT_LOGS_EXPORT_INTERVAL_MS    = 5000    // logs   每 5 秒
+const DEFAULT_TRACES_EXPORT_INTERVAL_MS  = 5000    // traces 每 5 秒</code></pre>
+
+  <p>为什么 metrics 是 60 秒、logs/traces 是 5 秒？因为 metrics 是聚合量（攒一分钟再报一次总数，没什么损失），而 logs/traces 是逐条事件（攒太久，出事故时想查「最近发生了什么」就查不到）。这个取舍，任何一套服务端的日志/指标系统都要做一次。</p>
+
+  <p>其余几处硬事实：总开关是 <code>isTelemetryEnabled()</code>，看环境变量 <code>CLAUDE_CODE_ENABLE_TELEMETRY</code> <span class="src">instrumentation.ts:324-326</span>；导出器类型由 <code>OTEL_METRICS_EXPORTER</code> / <code>OTEL_LOGS_EXPORTER</code> / <code>OTEL_TRACES_EXPORTER</code> 决定，支持 <code>console</code> / <code>otlp</code>（grpc、http/json、http/protobuf 三种协议，<em>懒加载</em>以省 1.2MB 打包体积）/ <code>prometheus</code> <span class="src">instrumentation.ts:130-322</span>。注意一个反直觉的默认：<strong>metrics 永远开</strong>（内部指标照记不误），logs 只在遥测开时开，traces 还要再叠一个「增强遥测」开关 <span class="src">instrumentation.ts:628</span>。关停时有超时保护：<code>CLAUDE_CODE_OTEL_SHUTDOWN_TIMEOUT_MS</code> 默认 <strong>2000ms</strong> <span class="src">instrumentation.ts:529</span>，flush 超时 <code>CLAUDE_CODE_OTEL_FLUSH_TIMEOUT_MS</code> 默认 <strong>5000ms</strong> <span class="src">instrumentation.ts:714</span>——进程要退出了，也不能为了把最后一批遥测发出去而无限期卡住用户的终端。</p>
+
+  <h3>8 个 counter：它到底在数什么</h3>
+
+  <p>八个 counter 集中定义在一处 <span class="src">bootstrap/state.ts:948-987</span>。counter 就是前面说的「只增不减的数」。看代码：</p>
+
+  <pre><code>// bootstrap/state.ts:955-986
+// createCounter(名字, { unit }) ≈ 新建一个带单位的 Prometheus counter
+STATE.sessionCounter = createCounter('claude_code.session.count', ...)        // 起过几次会话
+STATE.locCounter     = createCounter('claude_code.lines_of_code.count', ...)  // 增/删了多少行（type=added/removed）
+STATE.prCounter      = createCounter('claude_code.pull_request.count', ...)   // 建了几个 PR
+STATE.commitCounter  = createCounter('claude_code.commit.count', ...)         // 提交了几次 git commit
+STATE.costCounter    = createCounter('claude_code.cost.usage',  { unit: 'USD' })     // 花了多少钱
+STATE.tokenCounter   = createCounter('claude_code.token.usage', { unit: 'tokens' })  // 用了多少 token
+STATE.codeEditToolDecisionCounter =
+  createCounter('claude_code.code_edit_tool.decision', ...)   // Edit/Write/NotebookEdit 被 accept 还是 reject
+STATE.activeTimeCounter = createCounter('claude_code.active_time.total', { unit: 's' }) // 活跃秒数（type=user/cli）</code></pre>
+
+  <p>停下来看两个设计。</p>
+
+  <p><strong>第一，token 不是笼统数一个总数，而是按 <code>type</code> 拆成四类分别数</strong>：<code>input</code>（你发进去的）、<code>output</code>（模型吐出来的）、<code>cacheRead</code>（命中提示词缓存、便宜很多的那部分）、<code>cacheCreation</code>（新写进缓存、要多花一点钱的那部分）。四类的<em>单价完全不同</em>，混在一起数就没法回答「我们的缓存策略到底省了多少钱」。递增点在 <code>cost-tracker.ts:291-301</code>，还按 <code>{model, speed}</code> 打标签。</p>
+
+  <p><strong>第二，counter 的 <code>.add()</code> 每次都会重新拉一遍全局属性</strong>（user/session/org 那些维度）<span class="src">init.ts:314-331 createAttributedCounter</span>——因为一次会话里用户可能中途登录、切组织，属性得是最新的，不能在创建 counter 时一次性冻住。</p>
+
+  <p>其余递增点：增删行数在 <code>utils/diff.ts:72-73</code>；commit / PR 在 <code>tools/shared/gitOperationTracking.ts:210/226/255/275</code>；编辑类工具的 accept/reject 决策在 <code>hooks/toolPermission/permissionLogging.ts:216</code>（外加 <code>services/tools/toolExecution.ts:975</code> 给无人值守模式补记一笔）；活跃时长在 <code>utils/activityManager.ts:73/118</code>，还区分 <code>type: user</code>（人在敲）和 <code>type: cli</code>（程序在跑）。</p>
+
+  <h3>10 种 event：把 turn 里的每一个环节都记一条</h3>
+
+  <p>事件通过 <code>logOTelEvent(eventName, metadata)</code> 发出 <span class="src">utils/telemetry/events.ts:21</span>，body 是 <code>claude_code.${eventName}</code>。grep 出来一共 10 种：</p>
+
+  <pre><code>api_error, api_request, feedback_survey, hook_execution_complete,
+hook_execution_start, system_prompt, tool, tool_decision, tool_result, user_prompt</code></pre>
+
+  <p>别把这 10 个名字当成一张随机清单——<strong>它们其实就是一个 turn 里会依次发生的那几件事</strong>：用户说话（<code>user_prompt</code>）→ 发请求给模型（<code>api_request</code>，出错则 <code>api_error</code>）→ 模型说想用工具，harness 问用户批不批（<code>tool_decision</code>）→ 工具跑完（<code>tool_result</code>）→ 用户挂的钩子脚本跑完（<code>hook_execution_start/complete</code>）。剩下的 <code>system_prompt</code> / <code>tool</code> 是调试用的全文快照，<code>feedback_survey</code> 是问卷。<strong>对着「一个 turn 的时间顺序」去看，这张表就不是孤立字段了。</strong></p>
+
+  <p>每条事件自动挂上一组公共字段：全局属性 + <code>event.name</code> + <code>event.timestamp</code>（ISO 时间串）+ <code>event.sequence</code>（<strong>单调递增的序号</strong>，用来在事后重排顺序——网络乱序到达是常态，光靠时间戳排不准）+ <code>prompt.id</code>（这个 id 后面有大用）。</p>
+
+  <p>各事件的字段，挑最能说明「记得多细」的几条：</p>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>事件</th><th>关键字段</th><th>出处</th></tr></thead>
+      <tbody>
+        <tr><td><code>user_prompt</code></td><td><code>prompt_length</code> · <code>prompt</code>（<strong>默认 <code>&lt;REDACTED&gt;</code></strong>，除非设了 <code>OTEL_LOG_USER_PROMPTS</code>）· <code>prompt.id</code></td><td><span class="src">processTextPrompt.ts:52 · events.ts:17-19</span></td></tr>
+        <tr><td><code>api_request</code></td><td><code>model</code> · <code>input_tokens</code> · <code>output_tokens</code> · <code>cache_read_tokens</code> · <code>cache_creation_tokens</code> · <code>cost_usd</code> · <code>duration_ms</code> · <code>speed</code></td><td><span class="src">services/api/logging.ts:718</span></td></tr>
+        <tr><td><code>api_error</code></td><td><code>model</code> · <code>error</code> · <code>status_code</code> · <code>duration_ms</code> · <code>attempt</code>（第几次重试）· <code>speed</code></td><td><span class="src">services/api/logging.ts:368</span></td></tr>
+        <tr><td><code>tool_result</code></td><td><code>tool_name</code> · <code>success</code> · <code>duration_ms</code> · <code>tool_parameters</code> · <code>tool_result_size_bytes</code> · <code>decision_source</code>（这次放行是谁拍的板：用户点的、配置允许的、还是无人值守模式）· <code>decision_type</code> · <code>mcp_server_scope</code>（<strong>这工具是从哪台 MCP 服务器来的</strong>——MCP 就是前面小抄里那个「接外部工具的标准协议」，内建工具这一项为空）</td><td><span class="src">toolExecution.ts:1381</span></td></tr>
+        <tr><td><code>tool_decision</code></td><td><code>decision</code>（accept / reject）· <code>source</code> · <code>tool_name</code></td><td><span class="src">toolExecution.ts:962</span></td></tr>
+        <tr><td><code>system_prompt</code> / <code>tool</code></td><td>beta 详细追踪专用：去重后一次性打全文</td><td><span class="src">betaSessionTracing.ts:275/319</span></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>而每一条事件、每一个指标，都会被 <code>getTelemetryAttributes()</code> 附上一组身份维度 <span class="src">utils/telemetryAttributes.ts:29</span>：<code>user.id</code>、<code>session.id</code>（可关，<code>OTEL_METRICS_INCLUDE_SESSION_ID</code> 默认真）、<code>app.version</code>（默认<em>假</em>）、<code>organization.id</code>、<code>user.email</code>、<code>user.account_uuid</code>（<code>OTEL_METRICS_INCLUDE_ACCOUNT_UUID</code> 默认真）、<code>terminal.type</code>。默认值那张表在 <code>telemetryAttributes.ts:10-14</code>，存在的意义是<strong>控制基数（cardinality）</strong>——每多一个高变化的维度，后端要存的时间序列条数就翻倍，所以像 <code>app.version</code> 这种会随版本爆炸的维度默认不带。这是指标系统里最经典的一个坑：维度加得越爽，后端存储涨得越快。</p>
+
+  <h3>6 种 span：把一个 turn 画成一棵树</h3>
+
+  <p>span 那套 API 在 <code>utils/telemetry/sessionTracing.ts</code>，span 类型一共 6 种 <span class="src">sessionTracing.ts:49-55</span>，按父子嵌套成树。下面这张图，就是把前面那个「一个 turn 内部转好几圈」的示意图，换成 span 的视角再画一遍：</p>
+
+  <figure>
+    <svg viewBox="0 0 780 250" role="img" aria-label="ClaudeCode 的六种 span 如何嵌套成一棵树">
+      <defs>
+        <marker id="t2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <rect class="box-hi" x="20" y="26" width="740" height="34" rx="5"/>
+      <text class="lbl-hi" x="34" y="47">interaction —— 一个 turn（用户说话 → agent 给出回答）的整轮</text>
+
+      <g class="arrow">
+        <path d="M60 60 L60 96" marker-end="url(#t2)"/>
+        <path d="M280 60 L280 96" marker-end="url(#t2)"/>
+        <path d="M600 60 L600 96" marker-end="url(#t2)"/>
+      </g>
+
+      <rect class="box-cc" x="40" y="98" width="190" height="34" rx="5"/>
+      <text class="lbl-cc" x="54" y="119">llm_request（1.2s）</text>
+
+      <rect class="box-cc" x="260" y="98" width="290" height="34" rx="5"/>
+      <text class="lbl-cc" x="274" y="119">tool（Bash，整体 2.4s）</text>
+
+      <rect class="box-cc" x="580" y="98" width="180" height="34" rx="5"/>
+      <text class="lbl-cc" x="594" y="119">llm_request（0.9s）</text>
+
+      <g class="arrow">
+        <path d="M300 132 L300 166" marker-end="url(#t2)"/>
+        <path d="M450 132 L450 166" marker-end="url(#t2)"/>
+      </g>
+
+      <rect class="box" x="260" y="168" width="150" height="36" rx="5"/>
+      <text class="lbl" x="272" y="184">tool.blocked_on_user</text>
+      <text class="cap" x="272" y="198">等用户点批准：800ms</text>
+
+      <rect class="box" x="425" y="168" width="125" height="36" rx="5"/>
+      <text class="lbl" x="437" y="184">tool.execution</text>
+      <text class="cap" x="437" y="198">真正跑命令：1.6s</text>
+
+      <rect class="box" x="580" y="168" width="180" height="36" rx="5"/>
+      <text class="lbl" x="592" y="184">hook</text>
+      <text class="cap" x="592" y="198">用户挂的钩子脚本</text>
+
+      <text class="cap" x="20" y="230">时间 →</text>
+      <path class="arrow dashed" d="M60 236 L760 236"/>
+    </svg>
+    <figcaption>6 种 span：<code>interaction</code>（根，正好对应一个 turn）→ <code>llm_request</code> / <code>tool</code> → <code>tool.blocked_on_user</code> / <code>tool.execution</code>，外加 <code>hook</code>。注意 <code>tool.blocked_on_user</code> 单独成 span——「人类在犹豫」的那 800 毫秒被当成一等公民量了下来。</figcaption>
+  </figure>
+
+  <p>这里有个技术问题值得停一下：<strong>在满是异步回调的代码里，一个 span 怎么知道自己的父亲是谁？</strong>总不能把 <code>parentSpan</code> 当参数一路手传到几十层深——那等于每个函数签名上都挂个尾巴，谁都受不了。</p>
+
+  <h4>插播：为什么「每个线程各存一份」这招在 Node 里直接失效</h4>
+
+  <p>要看懂 ClaudeCode 的解法，得先接受一件反直觉的事：<strong>Node.js（ClaudeCode 跑的运行时）是单线程的。</strong>没有线程池，也不会开新线程，业务代码从头到尾就跑在<em>同一个</em>线程上。（这一点前置3 讲 <code>Promise</code> / <code>async</code> 时提过，见 <a href="../foundations/f3-reading-ts-rust-for-cpp.html#gen">前置3 · async/await 与生成器</a>。）</p>
+
+  <p>那它怎么「同时」干好几件事？靠<strong>事件循环（event loop）</strong>：</p>
+
+  <ul>
+    <li>代码里写 <code>await someAsyncThing()</code>，<strong>并不会阻塞线程</strong>。它做的是：<em>把当前函数就地挂起、把「剩下没跑完的那半截」登记成一个回调、然后立刻把线程让出去</em>，让事件循环去干别的活（处理另一个请求、跑另一个工具的回调……）。等 <code>someAsyncThing</code> 的结果到了，事件循环再回过头，从断点继续跑那半截。</li>
+    <li>所以，<strong>一个「逻辑任务」的代码，物理上是被切成一段一段、在不同时刻由同一个线程执行的</strong>，中间还穿插着<em>别的任务</em>的碎片。换句话说：<strong>一个逻辑任务不再对应一个线程，而是对应一串被切碎、排队轮流执行的代码片段。</strong>（Python 里带 <code>yield</code> 的生成器给人的感觉很接近：函数跑到一半停住、把控制权让出去，之后再从断点接着跑。）</li>
+  </ul>
+
+  <p>现在问题就清楚了：<strong>「给每个线程各存一份数据」这个老办法（也就是 <code>thread_local</code>）在这里毫无意义</strong>——所有任务共用同一个线程，谁写进去都会被下一个任务读到，串得一塌糊涂。真正需要的不是「按线程隔离」，而是「<strong>按逻辑任务隔离</strong>」：同一条 <code>await</code> 链上的所有代码片段，不管被切成几段、中间隔了多久，都要能读到<em>属于自己这条链</em>的那份数据。</p>
+
+  <p>Node 给的答案就是 <code>AsyncLocalStorage</code>，ClaudeCode 正是用它 <span class="src">sessionTracing.ts:69-75</span>：<strong>它存的是一份「跟着异步调用链自动流动」的数据——绑定的对象是「逻辑执行流」，不是「物理线程」。</strong>在链子开头把「当前 span」塞进去，链子后面任何一段代码（哪怕在三十层回调之后、几秒钟以后）随手就能取出来，中间一个参数都不用传。于是新建一个 span 时，它只要问一句「当前流里的 span 是谁」，就自动认对了父亲。</p>
+
+  <p><strong>它并不是什么黑魔法。</strong>说白了就是：给每一条逻辑执行流挂一个「随身口袋」，运行时保证不管这条流被切成几段、什么时候恢复，摸到的永远是自己那个口袋。手写也能做出来——维护一张「任务 id → 数据」的字典，每次调度切换任务时顺手把「当前任务 id」换掉，读的时候按当前 id 去字典里取。Node 只是把这件事内建了，省掉了自己维护那张表的麻烦。</p>
+
+  <p>还有清理问题：如果某个 span 因为异常没被正常 <code>end()</code>，它就成了永远挂着的孤儿。解法是 <code>WeakRef</code>（<strong>弱引用</strong>：拿着一个对象的引用，但<em>不</em>阻止它被回收掉——所以对象该没就没，不会因为遥测多留一份引用而泄漏）配上一个 30 分钟的 TTL：</p>
+
+  <pre><code>// utils/telemetry/sessionTracing.ts:79
+const SPAN_TTL_MS = 30 * 60 * 1000   // 30 分钟没结束的 span，当孤儿清掉</code></pre>
+
+  <p>各类 span 记什么，挑三处最有信息量的：</p>
+
+  <ul>
+    <li><code>startInteractionSpan(userPrompt)</code> <span class="src">sessionTracing.ts:176</span>：记 <code>user_prompt</code>（默认 REDACTED）、<code>user_prompt_length</code>、<code>interaction.sequence</code>；结束时补 <code>interaction.duration_ms</code>（@263）。</li>
+    <li><code>endLLMRequestSpan(span, metadata)</code> <span class="src">sessionTracing.ts:353</span>：<strong>全仓字段最全的一处</strong>——<code>inputTokens</code>、<code>outputTokens</code>、<code>cacheReadTokens</code>、<code>cacheCreationTokens</code>、<code>success</code>、<code>statusCode</code>、<code>error</code>、<code>attempt</code>、<code>modelOutput</code>、<code>thinkingOutput</code>、<code>hasToolCall</code>、<code>ttftMs</code>（就是小抄里的 time-to-first-token：从发出请求到模型吐出第一个字的毫秒数，用户「等了多久才看见字」的体感全在这个数上）、<code>requestSetupMs</code>、<code>attemptStartTimes[]</code>（每次重试的起始时间，用来把重试画成一串子 span）。代码注释还特别强调：并行请求时必须把<em>具体那个 span</em> 传进来，否则会「把响应挂到错的请求上」（@342-352）。</li>
+    <li><code>startToolBlockedOnUserSpan</code> / <code>endToolBlockedOnUserSpan(decision, source)</code> <span class="src">sessionTracing.ts:526/577</span>：记录<strong>等用户批准权限花了多久</strong> + 最终决策（reject / allow）+ 决策来源。把「人类的犹豫时间」当成一等指标——这个设计很能说明他们观察得多细。</li>
+  </ul>
+
+  <h3>Beta 详细追踪：60KB 截断 + 哈希去重</h3>
+
+  <p>还有一条更狠的调试路径 <code>betaSessionTracing.ts</code>：它把<strong>完整内容</strong>打进 span——system prompt 全文、模型输出、thinking 输出（这一项标了 <strong>ant-only</strong>，也就是只在 Anthropic 内部账号下才记）、工具的输入输出、以及 <code>new_context</code>（每一轮<em>新增</em>的上下文）。需要设 <code>ENABLE_BETA_TRACING_DETAILED=1</code>，而且走的是单独的 <code>BETA_TRACING_ENDPOINT</code>、不是客户的 OTLP 端点（@78-98）。两个很工程的细节：</p>
+
+  <p>第一是<strong>截断</strong>。这条通道的接收方是 <strong>Honeycomb</strong>——一家商业的可观测性服务：你把 trace 和结构化事件发给它，它替你存下来、提供查询界面（和前面的 Prometheus、Jaeger 是同一类东西，区别只是它由厂商托管、按量收费）。而它对<em>单个字段</em>的长度有硬上限，于是源码里就有了这个常量：</p>
+
+  <pre><code>// utils/telemetry/betaSessionTracing.ts:70
+const MAX_CONTENT_SIZE = 60 * 1024   // 60KB —— 接收端 Honeycomb 的单字段上限
+// 超长就截断，尾巴上贴一句 "[TRUNCATED - Content exceeds 60KB limit]"</code></pre>
+
+  <p>还有去重：system prompt 和工具的 schema（<strong>schema</strong> = 一个工具「叫什么、接受哪些参数、每个参数什么类型」的结构化声明，见 <a href="../concepts/03-tool-registry.html">专题03</a>）在整个会话里几乎一模一样，每轮都发一遍就是纯浪费带宽。所以它给内容算个 <strong>SHA-256 短哈希（取 12 位）</strong>，<strong>同一个哈希只发一次全文</strong>，之后只发哈希 <span class="src">betaSessionTracing.ts:48/267/314</span>。<code>new_context</code> 那部分则用每个 agent 各自的 <code>lastReportedMessageHash</code> 算增量，只发本轮新长出来的消息（@59）。这套「先算指纹、再去重、只发增量」的手法，在任何做日志压缩、做增量同步的地方都很常见。</p>
+
+  <h3>tengu_* 一方事件：一个用类型系统防泄露的骚操作</h3>
+
+  <p>这条管线的入口是 <code>logEvent(eventName, metadata)</code> <span class="src">services/analytics/index.ts:133</span>。它被设计成<strong>零依赖</strong>（避免循环 import）；在 sink（真正把事件发出去的那个后端）还没挂上之前，事件先进一个队列排着（<code>eventQueue</code> @81），等 <code>attachAnalyticsSink()</code> 调用后再异步排空（@95-123）。这个「后端还没挂上，先把事件攒进队列」的模式，在任何「启动阶段就要打日志」的系统里都会出现。</p>
+
+  <p>然后是本页最值得偷师的一处设计。分析事件的 metadata <strong>只允许 <code>boolean | number | undefined</code> 三种类型</strong> <span class="src">services/analytics/index.ts:61</span>——字符串<em>根本塞不进去</em>。想塞字符串？必须显式把它断言成一个名字长得离谱的类型：</p>
+
+  <pre><code>// services/analytics/index.ts:19
+AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
+
+// 另有一个走 PII 特权列的：
+AnalyticsMetadata_I_VERIFIED_THIS_IS_PII_TAGGED   // index.ts:33</code></pre>
+
+  <p>这类型名翻译成人话就是：「<strong>我-已经-核对过-这不是代码或文件路径</strong>」。而它<em>怎么</em>在编译期拦住你，是个很值得拆开看的把戏——因为它只用了两行类型声明。</p>
+
+  <h4>把戏拆开：<code>never</code> 到底是什么</h4>
+
+  <p>先解释 <code>never</code>。<strong>TypeScript 里的 <code>never</code> 是「空类型」——一个<em>一个值都不可能有</em>的类型。</strong>注意不是「值为空」（那是 <code>null</code>），而是「压根<em>造不出</em>任何一个这种类型的值」：你没法写出一个表达式，让它的结果是一个 <code>never</code>。世界上一个这样的值都不存在。</p>
+
+  <p>而它有一个很怪、但完全讲得通的性质：<strong>正因为它<em>不可能有值</em>，编译器就认为它可以<em>冒充任何类型</em></strong>——反正你永远拿不出一个真的 <code>never</code> 值来制造矛盾，那允许它到处都能塞，就是安全的。类型论里这叫 <strong>bottom type（底类型）</strong>。（Rust 里的 <code>!</code>「发散类型」是同一个概念，前置3 里讲过：<code>return</code> / <code>panic!</code> 的类型就是它，也正因为能冒充任何类型，<code>match</code> 里的 <code>return</code> 分支才不参与类型一致性检查。见 <a href="../foundations/f3-reading-ts-rust-for-cpp.html#four">前置3</a>。）</p>
+
+  <p>现在看源码里那两行，把戏一秒就破了：</p>
+
+  <pre><code>// services/analytics/index.ts:19 —— 那个长名字类型，定义就一个词：never
+export type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS = never
+
+// services/analytics/index.ts:61 —— 事件 metadata 的值，只准是这三种
+type LogEventMetadata = { [key: string]: boolean | number | undefined }
+//                        ↑ 「任意字符串 key」映射到「布尔 或 数字 或 未定义」
+//                          注意：string 不在里面 —— 字符串值根本不合法</code></pre>
+
+  <p>于是整件事变成一个闭死的逻辑：</p>
+
+  <ol>
+    <li>你想往分析事件里塞一个字符串 → 编译器一看，值类型只准是 <code>boolean | number | undefined</code>，<strong><code>string</code> 不在其中，直接报错。</strong></li>
+    <li>唯一的逃生口是显式写一句类型断言：<code>myString as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS</code>（源码注释里给的用法原文就是这句）。</li>
+    <li>而这个类型就<em>是</em> <code>never</code>，是那个能冒充一切的底类型——<strong>所以断言之后，它就能合法地躺进 <code>boolean | number | undefined</code> 这个位置了，编译通过。</strong></li>
+  </ol>
+
+  <p><strong>妙就妙在：这个逃生口是唯一的，而且它的名字是一句誓言。</strong>你想把字符串塞进分析事件，物理上只有一条路——亲手把 <code>I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS</code> 这几个大写单词敲出来。做代码评审的人只要 grep 这一个名字，就能把全仓「往遥测里塞字符串」的地方<strong>一个不漏地列出来</strong>。「你确定这里面没有用户的源码和绝对路径吗？」这个问题，就这样从「评审时但愿有人想起来问」变成了「编译器逼你当场回答」。</p>
+
+  <p><strong>同样的效果，换个语言也能做出来</strong>：定义一个专门的包装类型（比如 <code>VerifiedNotSourceCode</code>），把接口的参数类型换成它，于是调用方不写一句 <code>VerifiedNotSourceCode{s}</code> 就传不进去。同一个思路：<em>把「你确定吗」从代码评审提前到编译器</em>。区别只是 TS 这边连包装类都不用建——借 <code>never</code> 能冒充任何类型这个性质，一行 <code>type X = never</code> 就办成了。</p>
+
+  <p>（顺带一提：<strong>PII</strong> 就是小抄里那个「能识别到具体个人的信息」，比如邮箱、账号 ID。带 <code>_PROTO_*</code> 前缀的 key 走 PII 特权列，<code>stripProtoFields</code> @45 会在发给第三方前把它们剥掉。）</p>
+
+  <h4>采样、批量、回传端点</h4>
+
+  <p>事件不是来一条发一条——那样会把用户的网络和后端都打爆。<code>firstPartyEventLogger.ts</code> 里三件事：</p>
+
+  <ul>
+    <li><strong>采样</strong>：<code>tengu_event_sampling_config</code>（一个可远程动态下发的配置，@38）给每个事件名配一个 <code>sample_rate</code>（0~1），<code>shouldSampleEvent</code>（@57）随机决定这一条丢不丢；被采样保留的事件会在 metadata 里补一个 <code>sample_rate</code> 字段，好让后端事后能<em>还原</em>真实总量（采了 1%，统计时就乘回 100）。</li>
+    <li><strong>批量回传</strong>：攒够一批 POST 到 <code>/api/event_logging/batch</code>（@211）。批参数也是远程可调的（<code>tengu_1p_event_batch_config</code> @87），默认值写死在 @300-302：<code>scheduledDelayMillis = 10000</code>（最多攒 10 秒）、<code>maxExportBatchSize = 200</code>（一批最多 200 条）、<code>maxQueueSize = 8192</code>（队列最多堆 8192 条，再多就丢）。</li>
+    <li><strong>每条一方事件的信封</strong>（@156）：<code>event_name</code>、<code>event_id</code>（UUID）、<code>core_metadata</code>、<code>user_metadata</code>、<code>event_metadata</code>、<code>user_id</code>。</li>
+  </ul>
+
+  <h4>模型调用这一步，记得最全——但别被字段吓着，它只在回答五个问题</h4>
+
+  <p><code>services/api/logging.ts</code> 是「记录每一次模型调用」的主战场，三个函数分别对应「请求发出」「成功了」「失败了」。</p>
+
+  <p>其中 <code>logAPISuccess</code> → <code>tengu_api_success</code>（@463）的字段多到能吓退人。<strong>但你不用一个个背——把它们分个组就会发现，这一大堆字段其实只在回答五个问题</strong>，而且每个问题背后都有一个「我们改了 harness 之后，想验证什么」的动机：</p>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>这组字段在问</th><th>字段</th><th>为什么非记不可</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><strong>① 这次花了多少钱 / 多少 token？</strong></td>
+          <td><code>inputTokens</code> · <code>outputTokens</code> · <code>cachedInputTokens</code> · <code>uncachedInputTokens</code> · <code>costUSD</code> · <code>globalCacheStrategy</code></td>
+          <td>缓存命中的 token 便宜得多，所以「命中的」和「没命中的」必须分开数；<code>globalCacheStrategy</code> 记的是这次用的哪套缓存策略——<strong>换了策略之后省没省钱，就靠按这个字段分组一比</strong></td>
+        </tr>
+        <tr>
+          <td><strong>② 这次花了多长时间，时间花在哪？</strong></td>
+          <td><code>durationMs</code> · <code>durationMsIncludingRetries</code> · <code>ttftMs</code> · <code>timeSinceLastApiCallMs</code></td>
+          <td>后两个减前一个，就知道<em>重试白白吃掉了多少时间</em>；<code>ttftMs</code> 是用户体感的核心；<code>timeSinceLastApiCallMs</code>（距上次调用隔了多久）能量出「两次模型调用之间，harness 自己磨蹭了多久」</td>
+        </tr>
+        <tr>
+          <td><strong>③ 顺利吗？</strong></td>
+          <td><code>attempt</code>（这是第几次重试）· <code>stop_reason</code>（模型为什么停下：说完了 / 想调工具 / 撞到长度上限，见 <a href="../foundations/f2-how-llm-is-called.html">前置2</a>）</td>
+          <td>重试率是 harness 健康度的第一指标</td>
+        </tr>
+        <tr>
+          <td><strong>④ 模型这次吐出来的是什么形状的东西？</strong></td>
+          <td><code>textContentLength</code> · <code>thinkingContentLength</code> · <code>toolUseContentLengths</code></td>
+          <td>模型一次回复里可能同时有「说给人听的文字」「内部思考」「工具调用请求」三种块。<strong>只记长度、不记原文</strong>——既能回答「改了 prompt 之后模型是不是变啰嗦了/更爱调工具了」，又一个字的用户内容都不外流</td>
+        </tr>
+        <tr>
+          <td><strong>⑤ 这次调用发生在什么环境、什么状态下？</strong></td>
+          <td><code>isNonInteractiveSession</code> · <code>print</code> · <code>isTTY</code>（这三个都在问「是人在终端里敲，还是脚本/CI 在无人值守地跑」）· <code>querySource</code> · <code>gateway</code> · <code>isPostCompaction</code></td>
+          <td>没有这组字段，所有指标都会被搅成一锅粥——CI 里的批量跑和真人交互，行为完全不是一回事，必须能分开看。<code>gateway</code> 自动识别用户是不是通过 litellm / helicone / portkey 这类<em>代理网关</em>接进来的（@66-105）。<strong><code>isPostCompaction</code> 尤其妙</strong>：标记「这次请求是不是发生在一次上下文压缩<em>之后</em>」——压缩伤没伤到模型质量，就靠这个字段事后分组对比（见 <a href="../concepts/05-context-state.html">专题05</a>）</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>另外两个函数同理：</p>
+
+  <ul>
+    <li><code>logAPIQuery</code> → <code>tengu_api_query</code>（@196）：<em>请求发出时</em>记下「这次是<strong>怎么问</strong>的」——<code>model</code>、<code>messagesLength</code>、<code>temperature</code>、<code>provider</code>、<code>betas</code>、<code>permissionMode</code>、<code>querySource</code>、<code>fastMode</code>、<code>buildAgeMins</code>（这个客户端版本发布多久了——用来发现「老版本用户是不是撞上了已经修好的 bug」）。里面有两组值得单独点名：<br>
+      · <code>thinkingType</code> / <code>effortValue</code>：就是小抄里的 <strong>reasoning effort</strong>——这次让模型「想多深」。<em>这是最典型的赌注型参数</em>：调高更贵更慢但可能更准。到底值不值，只能靠事后按这个字段分组比成功率和成本。<br>
+      · <code>queryChainId</code> / <code>queryDepth</code>：<strong>子 agent 链路追踪</strong>。主 agent 可以派生子 agent，子 agent 还能再派生——靠这两个字段（一条链的 id + 在链上的第几层）才能事后把整棵调用树还原出来，见 <a href="../concepts/08-orchestration.html">专题08</a>。</li>
+    <li><code>logAPIError</code> → <code>tengu_api_error</code>（@304）：<code>error</code>、<code>status</code>、<code>errorType</code>、<code>messageCount</code>、<code>messageTokens</code>、<code>durationMs</code>、<code>attempt</code>、<code>requestId</code>、<code>clientRequestId</code>、<code>gateway</code>、<code>didFallBackToNonStreaming</code>（流式失败后有没有退化成非流式重试一遍）。这里唯一需要额外解释的是 <code>clientRequestId</code>：它是 <code>x-client-request-id</code> 请求头，<strong>由客户端生成、随请求一路带到服务端</strong>，专门给 API 团队拿去把「客户端看到的这次失败」和「服务端日志里的那条记录」<em>逐条对上</em>（@296-301）。分布式系统里这叫 correlation id——凡是要做全链路追踪的系统，都得有这么一个从头带到尾的 id。</li>
+  </ul>
+
+  <p>关键在于：<strong>这几个函数同时点亮三条管线</strong>——发 tengu 事件、发 OTel 事件（<code>api_request</code> @718 / <code>api_error</code> @368）、结束 LLM span（<code>endLLMRequestSpan</code> @764/@378）。一处触发，三处落账。</p>
+
+  <p>工具那一层同理 <span class="src">services/tools/toolExecution.ts</span>：<code>tengu_tool_use_success</code>（@1331，带 <code>toolName</code>（先过一道 <code>sanitizeToolNameForAnalytics</code> 脱敏——因为 MCP 工具的名字是外部服务器起的，可能本身就含敏感信息）、<code>isMcp</code>、<code>durationMs</code>、<code>preToolHookDurationMs</code>、<code>toolResultSizeBytes</code>、<code>fileExtension</code>、<code>queryChainId</code>、<code>queryDepth</code>、<code>mcpServerType</code>）、<code>tengu_tool_use_error</code>（@372/635/691）、<code>tengu_tool_use_cancelled</code>（@416）、<code>tengu_tool_use_progress</code>（@522）、以及权限被拒/被允的 <code>_can_use_tool_rejected</code>（@1001）/ <code>_allowed</code>（@1105）。每个工具调用外面都套着 <code>startToolSpan</code>（@909）和 <code>startToolBlockedOnUserSpan</code>（@914），把 <code>permissionDurationMs</code>（@932）单独量出来。</p>
+
+  <h4>事件的终点：一张强类型的 BigQuery 表</h4>
+
+  <p>这些 <code>tengu_*</code> 事件最后落到哪？答案写在一个 protoc 生成的文件里。<strong>proto</strong>（protobuf）是一种强类型的跨语言序列化契约——在一个 <code>.proto</code> 文件里把结构声明好，工具就替你生成各种语言（C++ / Python / TypeScript 都有）的读写代码，两头靠这份声明对齐字段。这个生成出来的 <code>ClaudeCodeInternalEvent</code> <span class="src">types/generated/events_mono/claude_code/v1/claude_code_internal_event.ts:80</span> 就是 tengu 事件落进 BigQuery 的强类型契约。文件头注释直接写明了源表：</p>
+
+  <pre><code>// claude_code_internal_event.ts:78
+Source table: proj-product-data-nhme.raw_statsig_internal_tools.events</code></pre>
+
+  <p>字段照样可以按「在回答什么」来读，一共四类：</p>
+
+  <ul>
+    <li><strong>这是谁、什么时候、用哪个模型</strong>：<code>event_name</code>、<code>client_timestamp</code>、<code>model</code>、<code>session_id</code>、<code>user_type</code>、<code>betas</code>、<code>auth</code>、<code>device_id</code>。</li>
+    <li><strong>跑在什么机器上</strong>：<code>env</code> 是一整个 <code>EnvironmentMetadata</code>（platform / node_version / is_ci / is_github_action / wsl_version / arch… @22-61）、<code>entrypoint</code>、<code>is_interactive</code>。<em>为什么这么在意环境？</em>因为「在 CI 里跑」和「人坐在 mac 终端前跑」是两种完全不同的使用形态，混在一起算平均值毫无意义。</li>
+    <li><strong>这条记录属于哪个 agent</strong>：<code>agent_id</code> / <code>parent_session_id</code> / <code>agent_type</code> / <code>team_name</code>、<code>skill_name</code> / <code>plugin_name</code>——子 agent 归因用，同样见 <a href="../concepts/08-orchestration.html">专题08</a>。</li>
+    <li><strong>剩下两个字段是例外，单独说</strong>（前面三类都是「每条事件都有的公共列」，这两个不太一样）：
+      <br>· <code>process</code>：进程的内存 / CPU 占用。它标了 <strong>ant-only</strong>——只在 Anthropic 内部账号下才采集，普通用户的记录里这一格是空的（@96-100）。
+      <br>· <code>additional_metadata</code>：<strong>各事件专属字段的 JSON blob</strong>（blob = 一坨没有固定结构的数据，这里就是一段自由格式的 JSON 文本）。这个折中很实用：<em>骨架用强类型钉死</em>——保证所有事件都有 session、model、env 这些公共列，BigQuery 里才好查、好 join；<em>剩下的各事件私有字段全丢进这一个自由 JSON 列</em>，于是加个新字段不用改表结构、不用等 schema 迁移（@101-106）。这就是日志格式设计里的经典做法：一个定长的固定 header，后面挂一段变长的 payload。</li>
+  </ul>
+
+  <p><strong>最后还剩三个字段，名字里都带 <code>swe_bench</code>。</strong>先把这个词就地讲了：<strong>SWE-bench</strong> 是业界最有名的一套 <em>agent 评测题库</em>——一堆从真实开源仓库里挑出来的 GitHub issue，让 agent 去改代码，改完之后<strong>跑项目自己的测试</strong>，测试过了才算这道题解决。它有客观的对错，所以能自动打分。</p>
+
+  <p>问题就来了：<strong>一张「记录 harness 跑了些什么」的遥测表，为什么要专门给一套评测题库留三个字段？</strong>——这是本页后半段最大的线索。它会在 <a href="#eval">「eval 套件」那一节</a>兑现，那里还会解释一件更奇怪的事：这两个仓库里，<em>一行评测代码都没有</em>。</p>
+
+  <h3>Perfetto：给写 harness 的人的火焰图</h3>
+
+  <p>第四条管线最小但很有意思 <span class="src">utils/telemetry/perfettoTracing.ts:1-24</span>：生成 Chrome Trace Event 格式，写到 <code>~/.claude/traces/trace-&lt;session-id&gt;.json</code>，直接拖进 <code>ui.perfetto.dev</code> 就能看时间轴。开关是 <code>CLAUDE_CODE_PERFETTO_TRACE=1</code>，写盘周期由 <code>CLAUDE_CODE_PERFETTO_WRITE_INTERVAL_S</code> 控制。它和 OTel 完全独立（<code>instrumentation.ts:453</code> 里无条件初始化）。</p>
+
+  <p>它记录四类东西，源码文件头的注释里列得很清楚：<strong>agent 层级</strong>（父子 agent 谁派生了谁）、<strong>API 请求</strong>、<strong>工具执行</strong>（名字 / 耗时 / token）、以及<strong>等用户输入的时长</strong>。其中「API 请求」那一项挂的字段是 <code>TTFT, TTLT, prompt length, cache stats, msg ID, speculative flag</code> <span class="src">perfettoTracing.ts:11</span>——最后两个词得解释一下，不然看不懂：</p>
+
+  <ul>
+    <li><strong>TTFT / TTLT</strong>：就是小抄里那两个——第一个字蹦出来花了多久、最后一个字吐完花了多久。<strong>火焰图上一根「API Call」色块，左边缘是发出请求，中间画一道竖线是 TTFT，右边缘是 TTLT。</strong>你一眼就能看出这根条子里有多少是在<em>干等</em>、多少是在<em>真吐字</em>——源码里就是拿它俩相减算出「模型实际生成时长」的：<code>samplingMs = ttltMs − ttftMs</code>（@510，@643-647 的注释还提醒这个差值里仍混了一点 setup 时间，得再减掉 <code>setupUs</code>）。</li>
+    <li><strong>投机标志（speculative flag）</strong>：span 上一个布尔位 <code>is_speculative</code>，默认 <code>false</code> <span class="src">perfettoTracing.ts:429 · 446</span>。<strong>「投机」的意思是「结果<em>还不一定用得上</em>，但我先把请求发出去，赌它待会儿用得上」</strong>——跟 CPU 的投机执行、分支预测是同一个词、同一个思路：先算着，猜对了白赚时间，猜错了把结果扔掉。<br>
+    harness 里最典型的例子是 <strong>bash 权限分类器</strong>：模型说想跑一条 shell 命令，harness 得判断这条命令安不安全（这个判断本身也要调一次小模型）。与其等权限弹窗弹出来、用户盯着看的时候再慢吞吞开始判断，不如<em>提前</em>就把这个请求发出去，让它和「跑 pre-tool hooks」「渲染权限对话框」这些事<strong>并行</strong>跑——源码里这个函数就叫 <code>startSpeculativeClassifierCheck</code>，注释写得明明白白：「so it runs in parallel with pre-tool hooks, deny/ask classifiers, and permission dialog setup」<span class="src">tools/BashTool/bashPermissions.ts:1486-1494</span>。真要用结果时直接 <code>consumeSpeculativeClassifierCheck</code> 取走（@1530）；用户要是当场把命令取消了，这次请求就白跑，结果丢掉。<br>
+    <strong>为什么非要给它打个标？</strong>因为<em>投机请求根本不在用户的等待路径上</em>——它跑 800 毫秒，用户一秒都没多等。要是把它和正常请求混在一起算平均延迟，你的 p99 会莫名其妙地难看，而你会去优化一个根本不影响体感的东西。<strong>打上这个标志，事后就能把它们剔出去单独看。</strong>这个坑很常见：只要「预取 / 预热请求」和「用户真在等的请求」共用一套耗时统计，延迟指标就会失真。</li>
+  </ul>
+
+  <p>这就是「<strong>给开发 harness 的人剖析单次 run 的火焰图工具</strong>」——用 <code>perf</code> 出火焰图找服务的热点，和用 Perfetto 找 agent 循环里的时间都花哪了，是同一个动作。</p>
+
+  <h2>Codex：同一件事，用 Rust 的方式做一遍</h2>
+
+  <h3>三个 exporter，三条独立管线</h3>
+
+  <p>Codex 把 logs / traces / metrics 三种信号的目的地<strong>分开配置</strong>，塞在一个结构体里：</p>
+
+  <pre><code>// codex-rs/otel/src/config.rs:50
+pub struct OtelSettings {
+    pub environment: String,
+    pub service_name: String,
+    pub service_version: String,
+    pub codex_home: PathBuf,
+    pub exporter: OtelExporter,          // logs   去哪
+    pub trace_exporter: OtelExporter,    // traces 去哪
+    pub metrics_exporter: OtelExporter,  // metrics 去哪
+    pub runtime_metrics: bool,
+    pub span_attributes: BTreeMap&lt;String, String&gt;,
+    pub tracestate: BTreeMap&lt;String, BTreeMap&lt;String, String&gt;&gt;,
+}</code></pre>
+
+  <p><strong>顺一下语法</strong>：<code>pub struct</code> 就是一个对外公开的结构体，字段前面的 <code>pub</code> 表示这个字段外部也能访问（不写就只在本模块内可见）；<code>String</code> 是一个可增长的字符串；<code>PathBuf</code> 是一个「文件路径」对象；<code>BTreeMap&lt;K,V&gt;</code> 是一个<strong>按 key 排好序</strong>的字典——不是哈希表，遍历时键是有序的。整个结构体没什么玄机，就是「三个 exporter 各自独立」这一个信息。</p>
+
+  <p><code>OtelExporter</code> 本身是个枚举，四种取值 <span class="src">otel/src/config.rs:87</span>：<code>None</code>（哪也不发）/ <code>Statsig</code> / <code>OtlpGrpc{endpoint, headers, tls}</code> / <code>OtlpHttp{endpoint, headers, protocol, tls}</code>。注意后两种<em>带数据</em>：<strong>Rust 的枚举，每个分支可以各自携带不同的字段</strong>——「发去 Statsig」这个分支什么都不用带，「发去某个 OTLP 地址」这个分支就得带上地址、请求头、TLS 配置。它不像 C 的 <code>enum</code> 那样只是一堆整数常量，而是「一个标记 + 这个分支专属的一包数据」捆在一起。</p>
+
+  <p>默认值长这样：</p>
+
+  <pre><code>// codex-rs/config/src/types.rs:582  —— impl Default for OtelConfig
+// （impl Default ≈ 给这个类型写一个默认构造函数）
+log_user_prompt:  false,                          // 默认不记用户 prompt 原文
+environment:      DEFAULT_OTEL_ENVIRONMENT,       // = "dev"   (types.rs:47)
+exporter:         OtelExporterKind::None,         // logs   默认关
+trace_exporter:   OtelExporterKind::None,         // traces 默认关
+metrics_exporter: OtelExporterKind::Statsig,      // metrics 默认发去 Statsig</code></pre>
+
+  <p>也就是说：<strong>logs 和 traces 默认全关，只有 metrics 默认往 OpenAI 的 Statsig（那个实验与指标平台）发。</strong>Statsig 的地址和 API key 直接写死在源码里：</p>
+
+  <pre><code>// codex-rs/otel/src/config.rs:9
+pub(crate) const STATSIG_OTLP_HTTP_ENDPOINT: &amp;str = "https://ab.chatgpt.com/otlp/v1/metrics";
+pub(crate) const STATSIG_API_KEY_HEADER:     &amp;str = "statsig-api-key";
+pub(crate) const STATSIG_API_KEY:            &amp;str = "client-MkRuleRQBd6qakfnDYqJVR9JuXcY57Ljly3vi5JVUIO";</code></pre>
+
+  <p>（<code>&amp;str</code> 是一个「指向某段字符串的只读视图」：只借来看，不拥有那块内存，也就不负责释放它。<code>pub(crate)</code> 是可见性修饰，意思是「只在本 crate 内可见」，约等于把一个符号限制在一个库内部、不对外暴露。顺带注意那个域名——<code>ab.chatgpt.com</code>，<code>ab</code> 就是 A/B 实验的 ab，这条管线天生就是为实验服务的。）</p>
+
+  <p>但紧接着有一道非常漂亮的防线。在把「Statsig」这个抽象目的地<em>解析</em>成一个真实网络端点的时候，如果当前是 debug 构建，直接降级成「哪也不发」：</p>
+
+  <pre><code>// codex-rs/otel/src/config.rs:20  —— resolve_exporter()
+OtelExporter::Statsig =&gt; {
+    if cfg!(debug_assertions) {          // 编译期判断：debug 构建为真、release 构建为假
+        return OtelExporter::None;       // 本地 debug 构建：一律不外发遥测
+    }
+    // 只有 release 构建，才真的解析成这个地址：
+    OtelExporter::OtlpHttp { endpoint: STATSIG_OTLP_HTTP_ENDPOINT.to_string(), .. }
+}</code></pre>
+
+  <p>这段代码在说：<strong>「本地开发、跑单测的时候，绝不把遥测发到外网。」</strong><code>cfg!(debug_assertions)</code> 是一个<strong>编译期</strong>的条件判断：debug 构建下它是 <code>true</code>，release 构建下是 <code>false</code>——也就是说，走不走这个分支在编译时就定死了，不靠运行时再判一次（C 系语言里用宏在 debug / release 之间切两套代码，是同一个套路）。（<code>=&gt;</code> 是 <code>match</code> 分支的箭头；<code>match</code> 可以理解成一个能顺手把数据拆开的、类型安全的 <code>switch</code>。）为什么重要？因为最容易出的遥测事故，就是某个工程师在自己机器上调试时，把一堆测试数据、甚至真实客户数据，一股脑发进了生产指标里。此外 metrics 还有第二道门：配置里若 <code>analytics_enabled == false</code>，直接把 <code>metrics_exporter</code> 置 <code>None</code> <span class="src">core/src/otel_init.rs:70</span>。</p>
+
+  <p>装配阶段在 <code>OtelProvider::from()</code> <span class="src">otel/src/provider.rs:77</span>：按三个 exporter 是否为 <code>None</code> 分别建 logger / tracer / metrics；三个全 <code>None</code> 就返回 <code>Ok(None)</code>，<strong>一个全局状态都不装</strong>。这里两个 Rust 类型顺手讲清：<code>Result&lt;T, E&gt;</code> 是一个「<strong>要么装着成功的结果、要么装着一个错误</strong>」的返回值，两个分支分别写作 <code>Ok(...)</code> 和 <code>Err(...)</code>；<strong>拿到它必须先检查是哪一种，不能直接当结果用</strong>——这就把「函数可能失败」这件事写进了类型里，编译器会盯着你处理错误分支，而不是像返回一个错误码那样、你不看也能编过。<code>Option&lt;T&gt;</code> 则是「要么有值 <code>Some(x)</code>、要么没有 <code>None</code>」，也就是一个可能为空的值。所以 <code>Ok(None)</code> 读作：「没出错，但也确实什么都没有。」</p>
+
+  <h3>本页最值得偷师的一处：log_only / trace_safe 双频道</h3>
+
+  <p>遥测最难的地方，是<strong>「记得够细」和「别把用户的原文泄露出去」之间的平衡</strong>。你想记下「这次工具调用到底返回了什么」来分析问题，但那个返回值里可能有用户的源码、绝对路径、甚至密钥。Codex 的解法非常干净：<strong>同一条业务事件，同时发往两条通道——一条可以带原文，一条只带脱敏后的聚合量。</strong></p>
+
+  <p>怎么区分？靠 Rust <code>tracing</code> 库里每条日志都带的 <code>target</code> 字段（你可以理解成「这条日志属于哪个频道」的标签）。定义两个频道名：</p>
+
+  <pre><code>// codex-rs/otel/src/targets.rs:1
+pub(crate) const OTEL_TARGET_PREFIX:     &amp;str = "codex_otel";
+pub(crate) const OTEL_LOG_ONLY_TARGET:   &amp;str = "codex_otel.log_only";
+pub(crate) const OTEL_TRACE_SAFE_TARGET: &amp;str = "codex_otel.trace_safe";</code></pre>
+
+  <p>然后在装配订阅器时，用两个过滤函数把两条通道分开：</p>
+
+  <pre><code>// codex-rs/otel/src/provider.rs:184
+// log 通道：只收前缀是 codex_otel、且不是 trace_safe 的 —— 可以含敏感原文
+pub fn log_export_filter(meta) -&gt; bool { is_log_export_target(meta.target()) }
+
+// trace 通道：只收 span、或明确标了 trace_safe 的 —— 保证脱敏
+pub fn trace_export_filter(meta) -&gt; bool {
+    meta.is_span() || is_trace_safe_target(meta.target())
+}</code></pre>
+
+  <p>同一条事件，就这样被 <code>target</code> 路由到两条待遇完全不同的通道：</p>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>频道</th><th>能带什么</th><th>谁能看</th></tr></thead>
+      <tbody>
+        <tr><td><code>codex_otel.log_only</code></td><td>prompt 原文 · <code>user.email</code> · <code>user.account_id</code> · 工具的原始 arguments / output</td><td>默认<strong>关</strong>（logs exporter 默认 <code>None</code>），只在明确 opt-in 时才走</td></tr>
+        <tr><td><code>codex_otel.trace_safe</code></td><td><strong>只有</strong> <code>*_length</code> · <code>line_count</code> · token 聚合数——<strong>一个字节的 PII、一个字节的用户代码都没有</strong></td><td>trace 通道，天生脱敏</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>发事件用两个宏：<code>log_event!</code> 和 <code>trace_event!</code>（<span class="src">otel/src/events/shared.rs:4 / :24</span>），还有一个 <code>log_and_trace_event!</code>（@42）把同一段事件<em>同时</em>发两路，用 <code>common</code> / <code>log</code> / <code>trace</code> 三块来区分「共享字段」和「各自专属字段」。（Rust 里带感叹号的 <code>macro!</code> 是<em>编译期展开</em>的宏，但它看得懂代码的语法结构，不像 C 的宏那样纯做文本替换，因此安全得多。）</p>
+
+  <p>公共字段自动附加：<code>event.timestamp</code> / <code>conversation.id</code> / <code>app.version</code> / <code>auth_mode</code> / <code>originator</code> / <code>user.account_id</code> / <code>user.email</code> / <code>terminal.type</code> / <code>model</code> / <code>slug</code>。<strong>但注意 <code>user.account_id</code> 和 <code>user.email</code> 只在 <code>log_event!</code> 宏里加</strong>（@15-16）——<code>trace_event!</code> 压根不带 PII。这不是靠开发者「记得别写」，是<strong>宏本身就不给你机会写</strong>。和 ClaudeCode 那个 <code>_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS</code> 类型是同一个思路的两种实现：<em>把「别写错」变成「写不出来」</em>。</p>
+
+  <p>落到具体事件上更明显：<code>tool_result</code> 事件在 trace 那一侧<strong>特意不记 arguments / output 的原文，只记 <code>arguments_length</code> / <code>output_length</code> / <code>output_line_count</code></strong> <span class="src">session_telemetry.rs:1136</span>——只有长度和行数。你依然能回答「工具输出是不是越来越大了、是不是快撑爆上下文了」，但一个字节的用户代码都没外流。</p>
+
+  <h3>SessionTelemetry：一张「每一步」的事件清单</h3>
+
+  <p>Codex 把所有业务事件统一收进一个叫 <code>SessionTelemetry</code> 的对象 <span class="src">codex-rs/otel/src/events/session_telemetry.rs:106</span>，它在会话建立时 <code>new()</code> 出来（<code>core/src/session/session.rs:813</code>），<code>log_user_prompts</code> 取自配置（默认 <code>false</code>）。每一类「步骤」对应它上面的一个方法——和 ClaudeCode 那 10 种 event 一样，<strong>顺着一个 turn 的时间线读</strong>：会话开始 → 发请求 → 流式收字 → 用户输入 → 工具审批 → 沙箱执行 → 工具跑完。</p>
+
+  <p><strong>先把「沙箱」这个词讲了</strong>，因为它在下面这张表里会连着出现好几次：<strong>沙箱（sandbox）</strong>就是<strong>把工具关进一个受限的环境里执行</strong>——只让它读写指定的目录、禁掉网络、限制它能调的系统能力，这样哪怕模型让它去 <code>rm -rf /</code>，它也动不了沙箱外面的东西。所以表里的 <code>sandbox_policy</code> 是「这次会话把笼子设得多严」，<code>codex.sandbox_outcome</code> 是「这次工具在笼子里跑出了什么结果」。沙箱怎么建、策略怎么定，是 <a href="../concepts/04-policy-sandbox.html">专题04 · 权限与沙箱</a> 的主题，这里只用到它作为「一个被记录的执行阶段」的那一面。</p>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>方法 / 事件名</th><th>什么时候触发</th><th>记了什么</th><th>出处</th></tr></thead>
+      <tbody>
+        <tr><td><code>codex.conversation_starts</code></td><td>会话开始</td><td>provider_name · <strong>reasoning_effort</strong>（让模型想多深，见小抄）· <strong>context_window</strong> · auto_compact_token_limit · approval_policy · sandbox_policy · mcp_server_count（接了几台外部 MCP 工具服务器）</td><td><span class="src">:469</span></td></tr>
+        <tr><td><code>codex.api_request</code></td><td>每次 HTTP 请求</td><td>duration_ms · status_code · error.message · attempt · endpoint · auth.request_id · auth.cf_ray（Cloudflare 的请求 id，同样是拿去和服务端日志对账的）</td><td><span class="src">:542</span></td></tr>
+        <tr><td><code>codex.sse_event</code></td><td>每个 SSE 事件（模型流式吐出的每一小片）</td><td>event.kind · duration_ms · input/output/cached/reasoning/tool token 数 · ttft_ms · <strong>service_tier</strong>（<strong>这次请求走的是哪一档服务通道</strong>——同一个模型，服务端会提供好几档：标准档、优先档（更贵、排队更靠前、延迟更稳）、后台批量档（更便宜、但可能排很久）。它<em>不是</em>模型档位，也不是账号的付费等级，而是「这一次请求本身被放进了哪条队」。为什么要记？因为延迟数据必须按它分组看——把优先档和批量档的耗时混在一起算平均值，得出的数字谁也不代表）</td><td><span class="src">:796 / :921</span></td></tr>
+        <tr><td><code>codex.user_prompt</code></td><td>用户输入</td><td>prompt_length · prompt（<strong>受 <code>log_user_prompts</code> 门控，否则 <code>[REDACTED]</code></strong>）· text/image 输入计数</td><td><span class="src">:949</span></td></tr>
+        <tr><td><code>codex.tool_decision</code></td><td>工具审批</td><td>tool_name · call_id · decision · source（<code>AutomatedReviewer</code> / <code>Config</code> / <code>User</code>——分别是「自动审批器批的」「配置规则允的」「人点的」）</td><td><span class="src">:992</span></td></tr>
+        <tr><td><code>codex.sandbox_outcome</code></td><td>沙箱执行完</td><td>outcome · initial_duration_ms · <strong>escalated_duration_ms</strong></td><td><span class="src">:1009</span></td></tr>
+        <tr><td><code>codex.tool_result</code></td><td>工具调用完成</td><td>tool_name · arguments · output · success · mcp_server · tool_origin（<code>builtin</code> 内建 / <code>mcp</code> 来自外部 MCP 服务器）</td><td><span class="src">:1102</span></td></tr>
+        <tr><td><code>codex.turn_ttft</code></td><td>首个 token 到达</td><td>duration_ms</td><td><span class="src">:249</span></td></tr>
+        <tr><td><code>codex.startup_phase</code></td><td>启动的每个阶段</td><td>startup.phase · startup.status · duration_ms</td><td><span class="src">:224</span></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>表里另外两个词补一句：<code>escalated_duration_ms</code> 记的是「第一次在沙箱里跑失败了、升级权限重跑一遍」那部分<em>额外</em>花掉的时间——这个数字大，说明沙箱策略卡得太死，天天要人放行。<code>AutomatedReviewer</code>（下文也叫 <code>guardian</code>）是 Codex 里一个「用 LLM 帮忙判断这个工具调用该不该批准」的自动审批器。</p>
+
+  <p>另外，token 字段严格遵循 <strong>OTel GenAI 语义约定</strong>（业界给「生成式 AI 的 token 用量」定的标准字段名）：<code>gen_ai.usage.input_tokens</code>、<code>cache_read.input_tokens</code>、<code>output_tokens</code>、<code>codex.usage.reasoning_output_tokens</code>、<code>total_tokens</code> <span class="src">session_telemetry.rs:431</span>。这点做得比 ClaudeCode 更「照标准来」——好处是任何一个通用的 OTel 后端都能直接认出这些字段，不用你写解析器。</p>
+
+  <h3>metric 名清单，和一个「想漏记都难」的计时实现</h3>
+
+  <p>所有 metric 的名字集中在一个文件里，等于「记录了哪些量化指标」的权威目录 <span class="src">codex-rs/otel/src/metrics/names.rs</span>。注意名字里的层级：<code>codex.tool.*</code> 是<em>单次工具调用</em>粒度，<code>codex.turn.*</code> 是<em>一个回合</em>粒度（就是最前面定义的 turn）：</p>
+
+  <pre><code>// codex-rs/otel/src/metrics/names.rs
+pub const TOOL_CALL_COUNT_METRIC:    &amp;str = "codex.tool.call";
+pub const TOOL_CALL_DURATION_METRIC: &amp;str = "codex.tool.call.duration_ms";
+pub const API_CALL_COUNT_METRIC:     &amp;str = "codex.api_request";
+pub const API_CALL_DURATION_METRIC:  &amp;str = "codex.api_request.duration_ms";
+pub const SSE_EVENT_COUNT_METRIC:    &amp;str = "codex.sse_event";
+pub const TURN_E2E_DURATION_METRIC:  &amp;str = "codex.turn.e2e_duration_ms";   // 一个回合端到端多久
+pub const TURN_TTFT_DURATION_METRIC: &amp;str = "codex.turn.ttft.duration_ms";  // 第一个字多久蹦出来
+pub const TURN_TTFM_DURATION_METRIC: &amp;str = "codex.turn.ttfm.duration_ms";  // 第一条完整消息多久到
+pub const TURN_TOOL_CALL_METRIC:     &amp;str = "codex.turn.tool.call";         // 这个回合里调了几次工具
+pub const TURN_TOKEN_USAGE_METRIC:   &amp;str = "codex.turn.token_usage";
+pub const GUARDIAN_REVIEW_COUNT_METRIC: &amp;str = "codex.guardian.review";     // 自动审批器审了几次
+// 还有：GOAL_CREATED / GOAL_COMPLETED / GOAL_BUDGET_LIMITED …
+//       HOOK_RUN / HOOK_RUN_DURATION
+//       STARTUP_PHASE_DURATION / STARTUP_PREWARM_DURATION
+//       THREAD_STARTED / THREAD_SKILLS_ENABLED_TOTAL …</code></pre>
+
+  <p>TTFT 和 TTFM 两个都记，是因为它们衡量的是不同的体感：第一个字蹦出来（屏幕开始动了）和第一条完整消息到达（你真的读到了一句有意义的话），中间可能差好几秒。</p>
+
+  <p>每个 metric 会自动附上一组<em>低基数</em>标签 <span class="src">session_telemetry.rs:380</span>：<code>auth_mode</code> / <code>session_source</code> / <code>originator</code> / <code>service_name</code> / <code>model</code> / <code>app_version</code>——都是取值有限的维度，可以安全地拿去做分组，不会把后端的时间序列打爆。写入失败时只 <code>tracing::warn!</code>，<strong>绝不影响主流程</strong>——遥测挂了不能把 agent 也拖死，这条铁律两家都守。</p>
+
+  <div class="note">
+    <strong>计时器不是手动按下的，是「对象一销毁就自动落账」。</strong> Codex 的耗时指标（比如整个 turn 的端到端耗时 <code>codex.turn.e2e_duration_ms</code>）<em>不是</em>靠成对的 <code>start()</code> / <code>stop()</code> 记的。它有个 <code>Timer</code> 类型 <span class="src">codex-rs/otel/src/metrics/timer.rs</span>：创建时记下起始时刻，<strong>等它被销毁的那一刻，自动把「从创建到现在过了多久」上报出去</strong>。「对象销毁时自动跑一段收尾代码」这件事，Rust 里叫 <code>Drop</code>，写法上就是给类型实现一个 <code>drop()</code> 方法——效果和 C++ 的析构函数一样：你不用记得调它，对象一没，它自己就跑了。具体做法：turn 开始时创建一个 <code>Timer</code>，塞进任务对象的 <code>RunningTask._timer</code> 字段里 <span class="src">core/src/tasks/mod.rs:435</span>；任务不管是正常结束、报错还是被用户打断，这个任务对象总归会被销毁，<code>Drop</code> 就总归会跑，耗时也就总归会落账。<strong>妙处在于：漏记是不可能的——记账的不是写代码的人，是那次必然发生的销毁。</strong>
+  </div>
+
+  <p>还有一处深得离谱的归因：<code>record_responses_websocket_timing_metrics</code> <span class="src">session_telemetry.rs:1151</span> 会去<strong>解析服务端在 WebSocket 里回传的 <code>timing_metrics</code></strong>——<code>responses_duration_excl_engine_and_client_tool_time_ms</code>、<code>engine_service_total_ms</code>、<code>engine_iapi_ttft_total_ms</code> 等等。也就是说，「服务端那头推理花了多久」也被纳进了客户端指标。这样一来，一次慢请求到底慢在网络、慢在服务端排队、还是慢在客户端自己，能拆得清清楚楚。</p>
+
+  <h3>Analytics：另一套遥测，专门给产品分析</h3>
+
+  <p><code>codex-rs/analytics</code> 是<strong>独立于 OTel 的第二套遥测</strong>，走 app-server，专门给产品分析用。架构是三段：<strong>fact 入队 → reducer 归并 → 批量 HTTP POST</strong>。</p>
+
+  <ul>
+    <li><strong>入队</strong>：<code>AnalyticsEventsClient</code> <span class="src">analytics/src/client.rs:66</span> 上一堆 <code>track_*</code> 方法，把一个个 <code>AnalyticsFact</code>（「事实」，即某个原子事件）塞进一个<strong>有界</strong>的 mpsc 通道（多生产者单消费者队列）：<code>ANALYTICS_EVENTS_QUEUE_SIZE = 256</code> <span class="src">client.rs:54</span>。<strong>队列满了就直接丢弃 + 打个 warn</strong>（@143）——绝不阻塞主流程。这是有界队列的经典取舍：宁可丢遥测，不可卡业务。</li>
+    <li><strong>归并</strong>：后台任务用 <code>AnalyticsReducer</code>（<code>analytics/src/reducer.rs</code>）把零散的 fact 拼成一条完整的 <code>TrackEventRequest</code>。<strong>归并是关键</strong>：一条「turn 事件」得等 <code>TurnStarted</code> + <code>TurnCompleted</code> + 中间若干 item 事件都到齐，才能产出一条完整记录。（回想开头的定义：一个 turn 内部会转好几圈，所以它的「成绩单」天然是<em>拼</em>出来的，不可能一次写完。）</li>
+    <li><strong>发送</strong>：release 构建下 POST 到 <code>{base_url}/codex/analytics-events/events</code> <span class="src">client.rs:81</span>；debug 构建下可以用 <code>CODEX...CAPTURE_FILE</code> 环境变量把事件写到本地文件、彻底禁网（@87）——又是一道「本地开发不外发」的防线。</li>
+    <li><strong>门控</strong>：<code>send_track_events</code> 里第一行就是 <code>if !auth.uses_codex_backend() { return; }</code> <span class="src">client.rs:567</span>——你要是用自己的 API key 直连模型、没登录 Codex 后端，这条管线一个字节都不发。而 <code>analytics_enabled == Some(false)</code> 时，整个队列压根不会被创建（@200）。</li>
+    <li><strong>白名单</strong>：只 track 少数请求 / 通知——<code>track_request</code> 只认 <code>TurnStart</code> / <code>TurnSteer</code>（@273），<code>track_notification</code> 只认 <code>TurnStarted</code> / <code>TurnCompleted</code> / <code>TurnDiffUpdated</code> / <code>ItemStarted</code> / <code>ItemCompleted</code> / <code>ItemGuardianApprovalReview*</code>（@538）。</li>
+  </ul>
+
+  <h4>一个 turn 的「成绩单」：CodexTurnEventParams</h4>
+
+  <p>这条通道的字段比 OTel 更结构化、更有「产品分析味」。核心是 <code>CodexTurnEventParams</code>——<strong>一条就是一个 turn 的完整画像，也是全仓最像「评测」的结构</strong>。字段又是一大堆，但和前面一样，<strong>先看它在回答哪五个问题，再看代码就轻松了</strong>：</p>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>这组字段在问</th><th>产品团队拿它干嘛</th></tr></thead>
+      <tbody>
+        <tr><td><strong>① 这一 turn 是谁、在什么配置下跑的</strong></td><td>模型、沙箱策略、审批策略、reasoning effort……——所有指标都要能按这些维度切开看，否则「改了 X 之后变好了」根本无从谈起</td></tr>
+        <tr><td><strong>② 结局是什么</strong></td><td>完成 / 报错 / 被打断，错误是哪一类、HTTP 状态码多少</td></tr>
+        <tr><td><strong>③ 干了多少活</strong></td><td>调了几个工具，<em>分别是什么类型</em>（shell / 改文件 / MCP / 子 agent / 搜网页……）——「新加的那个工具到底有没有人用」就靠这组数</td></tr>
+        <tr><td><strong>④ 烧了多少 token</strong></td><td>五分类，缓存命中和思考 token 单独算</td></tr>
+        <tr><td><strong>⑤ 时间到底花在哪</strong></td><td><strong>切成互斥的五段</strong>：等模型生成 / 卡在工具上 / harness 自己的开销 / 首尾。这是「优化该往哪使劲」的唯一依据</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <pre><code>// codex-rs/analytics/src/events.rs:850（节选）
+pub struct CodexTurnEventParams {
+    // ① 身份与配置 —— 「这一 turn 是谁、在什么设置下跑的」
+    thread_id, session_id, turn_id,       // 三个 id：属于哪个会话、哪一轮
+    submission_type,                      // 这轮是怎么发起的
+    model, model_provider,                // 用的哪个模型、哪家供应商
+    sandbox_policy,                       // 沙箱笼子设得多严
+    reasoning_effort,                     // 让模型「想多深」的档位
+    approval_policy,                      // 工具要不要人点头才放行
+    num_input_images, is_first_turn,      // 带了几张图、是不是本会话第一轮
+
+    // ② 结局 —— 「这轮怎么收场的」
+    status: Option&lt;TurnStatus&gt;,           // 跑完了 / 报错了 / 被打断了
+    turn_error: Option&lt;CodexErrorInfo&gt;,   // 出错的话，错误详情
+    codex_error_kind,                     // 错误归到哪一类
+    codex_error_http_status_code,         // 如果是 HTTP 错，状态码多少
+    steer_count,                          // 用户中途插话纠偏了几次
+
+    // ③ 干了多少活 —— 一次工具调用，同时进「总数」和「它那一类」两个桶
+    total_tool_call_count,                // 工具一共调了几次（下面各项之和）
+    shell_command_count,                  // 其中：跑 shell 命令的
+    file_change_count,                    // 其中：改文件的
+    mcp_tool_call_count,                  // 其中：调外部 MCP 服务器工具的
+    dynamic_tool_call_count,              // 其中：调运行时才注册进来的工具的
+    subagent_tool_call_count,             // 其中：派出子 agent 的
+    web_search_count,                     // 其中：搜网页的
+    image_generation_count,               // 其中：生成图片的
+
+    // ④ token 五分类 —— 单价各不相同，必须分开数
+    input_tokens,                         // 发进去的
+    cached_input_tokens,                  // 其中命中缓存的（便宜很多）
+    output_tokens,                        // 模型吐出来的
+    reasoning_output_tokens,              // 其中属于「内部思考」的
+    total_tokens,                         // 总数
+
+    // ⑤ 耗时切成互斥的五段 —— 五段相加 == duration_ms
+    before_first_sampling_ms,             // 第一次问模型之前的准备
+    sampling_ms,                          // 模型真正在生成
+    between_sampling_overhead_ms,         // 两次模型调用之间，harness 自己的开销
+    tool_blocking_ms,                     // 卡在跑工具、等人批准上
+    after_last_sampling_ms,               // 收尾
+    sampling_request_count,               // 这轮问了模型几次
+    sampling_retry_count,                 // 其中有几次是重试
+
+    duration_ms, started_at, completed_at, // 总耗时、起止时刻
+}</code></pre>
+
+  <p>（<code>sampling</code> 在这里就是「模型在生成」的意思——「采样」是模型逐 token 往外吐文本这件事的技术叫法，所以 <code>sampling_ms</code> 读作「模型吐字花掉的毫秒数」。）</p>
+
+  <p>把这个结构体当成一张<strong>成绩单</strong>来读，你就懂 Codex 的产品团队每天在看什么了。里面藏着一个特别聪明的字段：<code>steer_count</code>——<strong>用户中途插话纠偏了几次</strong>。想想它意味着什么：用户越是频繁打断、越是要重新指挥，说明 agent 越是跑偏了。<strong>这是一个不需要标准答案、白捡的「不满意」代理指标。</strong>记住这个思路，本页后半段还会再见到两个同类型的招数。</p>
+
+  <p>其它按工具类型专门建的事件，都继承同一个基类 <code>CodexToolItemEventBase</code>（<span class="src">events.rs:518</span>，含 <code>terminal_status: Completed/Failed/Rejected/Interrupted</code>、<code>failure_kind</code>、<code>final_approval_outcome</code>、<code>review_count</code> / <code>guardian_review_count</code> / <code>user_review_count</code>）：</p>
+
+  <ul>
+    <li><code>CodexCommandExecutionEventParams</code>（<span class="src">events.rs:634</span>）：<code>exit_code</code>、命令按动作分类计数（read / list / search / unknown）</li>
+    <li><code>CodexFileChangeEventParams</code>（<span class="src">events.rs:653</span>）：add / update / delete / move 各多少</li>
+    <li><code>CodexMcpToolCallEventParams</code>（<span class="src">events.rs:670</span>）：mcp_server / tool 名、<code>mcp_error_present</code>——外部 MCP 工具服务器有没有报错，和内建工具的失败分开统计</li>
+    <li><code>CodexCompactionEventParams</code>（<span class="src">events.rs:792</span>）：上下文压缩<em>前后</em>的 token、摘要 token、trigger / reason / strategy / status（<strong>这是评估「压缩策略改动好不好」的唯一原料</strong>，见 <a href="../concepts/05-context-state.html">专题05</a>）</li>
+    <li><code>GuardianReviewEventParams</code>（<span class="src">events.rs:264</span>）：那个自动审批 LLM 的决策、TTFT、token、超时、失败原因——详细得吓人</li>
+  </ul>
+
+  <h3>Rollout：哪些东西才配写盘</h3>
+
+  <p><code>RolloutRecorder</code> <span class="src">rollout/src/recorder.rs:84</span> 把会话写成 <code>~/.codex/sessions/rollout-&lt;ts&gt;-&lt;uuid&gt;.jsonl</code>（文件头注释甚至贴心地给了 <code>jq</code> / <code>fx</code> 的查看示例，@74）。有意思的是「<strong>什么才写盘</strong>」由一套显式的 policy 决定，不是想写就写 <span class="src">rollout/src/policy.rs</span>：</p>
+
+  <ul>
+    <li><code>should_persist_response_item</code>（@38）：Message、Reasoning、各类 ToolCall、Compaction 等<strong>持久化</strong>；而 <code>AdditionalTools</code> / <code>CompactionTrigger</code> / <code>Other</code> <strong>不写</strong>。</li>
+    <li><code>should_persist_event_msg</code>（@86）：<strong>只写少数生命周期 / 里程碑事件</strong>——<code>TokenCount</code>、<code>TurnStarted</code>、<code>TurnComplete</code>、<code>TurnAborted</code>、<code>ThreadGoalUpdated</code>、<code>ItemCompleted</code> 为真；而 <code>Error</code>、<code>ExecCommandEnd</code>、<code>GuardianAssessment</code> 等大量瞬态事件<strong>明确不写盘</strong>，代码注释直接写着 "Transient, non-durable events"（@118）。</li>
+  </ul>
+
+  <p>所以 rollout 文件是「<strong>能重建对话历史 + 关键 turn 的计时/token 里程碑</strong>」的<em>最小集合</em>，<strong>不是</strong>一份完整的遥测日志。这个取舍很清醒：写盘的东西是给「恢复会话」和「事后复现」用的，把每一条瞬态事件都刷进去只会让文件涨到没法用。turn 结束时会 <code>flush_rollout()</code>（<code>tasks/mod.rs:806</code>）确保终止事件真的落了盘。</p>
+
+  <div class="note">
+    <strong>把「本地那份对话」和「线上那些指标」用一个 id 串起来——这是回流分析成立的前提。</strong> ClaudeCode 用 <code>promptId</code>（它<em>就是</em> OTel 里的 <code>prompt.id</code>）把磁盘 transcript 和遥测事件关联起来，代码注释里专门说明了这一点 <span class="src">types/logs.ts:230</span>。Codex 在 <code>TurnStartedEvent</code> 里存了个 <code>trace_id</code>，注释直说 "Persist for rollout consumers that correlate turns with telemetry traces"（存下来，好让读 rollout 的人把 turn 和遥测 trace 对应上）<span class="src">protocol/src/protocol.rs:1985 附近</span>。<strong>没有这个共用 id，事后你就没法把「用户抱怨的那段对话」join 到「线上那堆指标」，回流分析当场断线。</strong>
+  </div>
+
+  <h3>Rollout-trace：「先观察，回头再解释」</h3>
+
+  <p>最后一条通道 <code>codex-rs/rollout-trace</code> 是纯粹的深度调试工具，独立于以上所有。只有设了环境变量 <code>CODEX_ROLLOUT_TRACE_ROOT</code>（常量在 <code>rollout-trace/src/thread.rs:44</code>）才启用。README 开头就把话说死：<strong>不上传、不遥测、纯本地</strong>，并且因为里面含 prompt / 响应 / 工具输入输出 / 终端输出 / 路径，所以「敏感」。</p>
+
+  <p>它的设计哲学值得单独说，因为这正是做性能剖析的通行做法：<strong>热路径上只写「原始的、有序的事件 + 一个指向大块 payload 的引用」，运行时绝不构图</strong>；等到离线的时候，再用一个 reducer 把它们<em>回放</em>成语义图 <code>state.json</code> <span class="src">rollout-trace/src/lib.rs:58</span>。命令行是 <code>codex debug trace-reduce &lt;bundle&gt;</code>。</p>
+
+  <p>这里的「<strong>bundle</strong>」（包）说白了就是<strong>磁盘上的一个目录</strong>，一次 run 一个，里面固定四样东西 <span class="src">rollout-trace/src/bundle.rs:8-13</span>：</p>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>文件</th><th>装什么</th><th>谁写的</th></tr></thead>
+      <tbody>
+        <tr><td><code>manifest.json</code></td><td>这个 bundle 的<strong>索引/门牌</strong>：schema 版本、<code>trace_id</code>、<code>rollout_id</code>、<code>root_thread_id</code>（这棵 agent 树的根是谁）、开始时间，以及另外两样东西的文件名 <span class="src">bundle.rs:16-29</span></td><td>运行时</td></tr>
+        <tr><td><code>trace.jsonl</code></td><td><strong>原始事件流</strong>，一行一条、只追加。这就是「热路径上写的那份」——事件本身写得很轻，大块内容不放这里</td><td>运行时</td></tr>
+        <tr><td><code>payloads/</code></td><td>一个目录，装<strong>大块内容</strong>（prompt 原文、工具的完整输出……）。<code>trace.jsonl</code> 里只留一个<em>指向这里的引用</em>，不把原文塞进事件流 <span class="src">payload.rs:1-22</span></td><td>运行时</td></tr>
+        <tr><td><code>state.json</code></td><td><strong>回放出来的语义图</strong>——「谁触发了谁」的因果关系。<em>运行时压根不生成它</em>，是事后跑 <code>trace-reduce</code> 才算出来的</td><td>离线 reducer</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>为什么这么设计？因为在运行时构建因果图既慢又容易因为你「当时没想到要问这个问题」而丢信息。先把原始事件老老实实存下来，回头想问什么问题、再写什么 reducer——这就是它 README 里那句 <em>"observe first, interpret later"</em>（先观察，回头再解释）。<strong>这就是性能剖析工具的老套路：热路径上只写紧凑的原始记录，离线再拿工具把它解析成火焰图。</strong>生产环境采样时没人会在热路径上现场构造调用树——太贵，而且格式一旦定死，事后想换个角度看就没数据了。</p>
+
+  <p>它能回答的是这一类<strong>因果</strong>问题：</p>
+
+  <ul>
+    <li>「<strong>哪一次模型请求</strong>产生了这个工具调用？」</li>
+    <li>「multi-agent 模式里，是哪个工具调用<em>派生</em>出了这个子 agent 线程？」</li>
+    <li>「哪个 <strong>code-mode 的 exec cell</strong> 发起了这次嵌套工具调用？」</li>
+  </ul>
+
+  <p>第三个问题里有两个词得解释一下，因为前面没出现过。<strong>code-mode（代码模式）</strong>是让模型使用工具的<em>另一种</em>玩法：前面讲的标准玩法是「模型吐一个 <code>tool_use</code> 请求 → harness 执行 → 结果塞回去 → 再问模型」，一次只能调一个工具，来回一趟就是一次完整的模型调用，慢且贵。code-mode 换了个路子——<strong>让模型直接写一小段代码</strong>（比如一段 TypeScript / Python），harness 把这段代码丢进一个受控的解释器里跑；代码里可以循环、可以判断、可以连着调好几个工具，一趟下来把活全干完。这一小段被拿去执行的代码块，就叫一个 <strong>exec cell</strong>（执行单元，名字来自 Jupyter notebook 里那种一格一格的 cell）。</p>
+
+  <p>于是就冒出了「<strong>嵌套</strong>工具调用」：外层是「执行这个 exec cell」这一次工具调用，而 cell 里的代码在运行过程中又<em>自己</em>发起了若干次工具调用。调用关系从一张平铺的列表变成了一棵树——这时候如果你没在事件里记下「谁触发了谁」的因果边，事后就彻底分不清哪个调用是谁发起的。rollout-trace 之所以要专门存 <code>interaction_edges</code>（记录 spawn / task / result / close 这些信息流），正是为了这个。</p>
+
+  <h4>「root writer」是什么，为什么它决定了这套东西成不成立</h4>
+
+  <p>还有最后一个零件要交代，因为它是「整棵 agent 树能被看清」的前提。前面说过，一个 bundle 就是磁盘上的一个目录（<code>manifest.json</code> + <code>trace.jsonl</code> + <code>payloads/</code>）。那么<strong>负责往这个目录里写东西的那个对象，就叫 <code>TraceWriter</code></strong>——「writer」就是字面意思：写入器，一个握着文件句柄、把事件一行行追加进 <code>trace.jsonl</code>、把大块内容甩进 <code>payloads/</code> 的东西。</p>
+
+  <p>关键在于「<strong>root</strong>（根）」这个字。一次 run 里，主 agent 会派生出子 agent，子 agent 还能再派生——这是一棵树。设计上有两种选择：</p>
+
+  <ul>
+    <li><strong>每个 agent 各开一个自己的 writer、各写各的 bundle。</strong>听起来干净，但<em>致命</em>：一旦「谁派生了谁」这条因果边的两端落在两个不同的文件里，事后你就<strong>拼不回那棵树了</strong>——A 文件里说「我派生了某个子线程」，B 文件里说「我是某个子线程」，中间对不上号。</li>
+    <li><strong>整棵树共用<em>一个</em> writer。</strong>Codex 选的是这个：子线程<em>不</em>新建 bundle，而是<strong>共享根会话那一个 writer</strong>，源码注释原话是 "Spawned child threads share their root session's bundle" <span class="src">rollout-trace/src/thread.rs:41-43</span>。</li>
+  </ul>
+
+  <p>所以「子 agent 共享同一个 root writer」翻译过来就是：<strong>整棵 agent 树的所有事件，最后全都汇进<em>同一份</em> <code>trace.jsonl</code>。</strong>父 agent 的「我派生了一个子线程」和子 agent 的「我开始跑了」躺在同一个文件里、共用同一套 id，reducer 离线一扫就能把因果边接起来，那棵树才画得出来。<code>manifest.json</code> 里那个 <code>root_thread_id</code> 字段（<code>bundle.rs:22-24</code>）记的正是这棵树的根是谁——注释还特别强调：回放时找不到它就<em>直接失败</em>，绝不伪造一个占位符，因为「每一个还原出来的对象都要挂回这棵线程树上」。</p>
+
+  <p><strong>代码里它长这样</strong>——共享的手段就是一个带引用计数的指针：</p>
+
+  <pre><code>// codex-rs/rollout-trace/src/thread.rs:88
+writer: Arc&lt;TraceWriter&gt;,
+//      ↑ Arc&lt;T&gt; 是一个「带引用计数的共享指针」：
+//        指向同一份数据的指针可以有很多个，每多一个，计数加一；
+//        每有一个用完了，计数减一；减到 0，数据才真正被释放。
+//        派生子 agent 时，不新建 writer，只是把这个 Arc 复制一份传下去
+//        —— 复制的是「指针」，指向的还是同一个 writer 对象。
+//        所有 agent 于是都往同一个文件里写。最后一个 agent 结束、
+//        计数归零，writer 才销毁、文件才收尾。</code></pre>
+
+  <p>这就是「多个并发任务共享同一个日志器」的经典写法：日志器只建一个，把指向它的共享指针分发给所有子任务，谁都别自己新建；等所有人都撒手了，它才关闭。Rust 这边还多一层保障——编译器不会让你在「还有人拿着它」的时候把它释放掉。</p>
+
+  <p><strong>但它的用途是人工调试，不是自动评测。</strong>记住这句，因为接下来就要谈评测了。</p>
+
+  <h2>run 完成判定：两家都有，但都不是「答对没答对」</h2>
+
+  <p>这是最容易误解的一点，也是本页两个反直觉发现里的第一个。</p>
+
+  <p>（把最前面的定义拿回来用一下：<strong>turn</strong> = 一个回合，<strong>run</strong> = 一趟任务从头到尾；非交互模式下一次 run 常常就是一个 turn。下面 ClaudeCode 说的是 run 的收尾，Codex 说的是 turn 的收尾，本质是同一个位置。）</p>
+
+  <p>两家都有清晰的「这次 run / turn 完成了」的判定。<strong>但你把它记的字段一个个看过去会发现：它回答的全是「跑完了吗 / 报错了吗 / 被打断了吗」，没有<em>任何一个</em>字段在回答「结果对不对」。</strong></p>
+
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode</span> —— 10 种 terminal reason + 5 种 subtype</h4>
+      <p>主循环 <code>queryLoop</code> 是个 <code>while(true)</code>，每次<em>退出</em>都 <code>return { reason: ... }</code> 说明「为什么停」。grep 出全部 terminal reason（10 个不同的值，散在 12 个 return 出口上——<code>completed</code> 和 <code>image_error</code> 各有两个出口）：</p>
+      <pre><code>blocking_limit(646)      image_error(977,1175)
+model_error(996)         aborted_streaming(1051)
+prompt_too_long(1175)    completed(1264,1357)
+stop_hook_prevented(1279) aborted_tools(1515)
+hook_stopped(1520)       max_turns(1711)</code></pre>
+      <p><strong>每个到底什么意思，下面一张表逐条讲。</strong></p>
+      <p>过程中还会发几个完成类事件：<code>tengu_token_budget_completed</code>（@1349）、<code>tengu_max_tokens_escalate</code>（@1204）、<code>tengu_model_fallback_triggered</code>（@932）、<code>tengu_query_error</code>（@959）。<span class="src">query.ts</span></p>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex</span> —— 只看 error 是不是 Some</h4>
+      <p>turn 结束由 <code>on_task_finished()</code> 统一收口 <span class="src">core/src/tasks/mod.rs:563</span>，先给结果分类：</p>
+      <pre><code>// codex-rs/core/src/tasks/mod.rs:568
+let (last_agent_message, abort_reason) = match task_result {
+    Ok(last_agent_message) =&gt; (last_agent_message, None),
+    Err(CodexErr::TurnAborted) =&gt; (None, Some(TurnAbortReason::Interrupted)),
+    Err(err) =&gt; { warn!(%err, "..."); (None, None) }
+};</code></pre>
+      <p><code>match</code> ≈ 一个能顺手把数据拆开的 <code>switch</code>；<code>Ok(x)</code> / <code>Err(e)</code> 是 <code>Result</code> 的两个分支——要么成功、要么出错，拿到手必须先分清是哪一种。分类完，中断就发 <code>TurnAborted</code>，否则发 <code>TurnComplete</code>（@754）。</p>
+    </div>
+  </div>
+
+  <h4>那 10 个 reason 逐条是什么意思</h4>
+
+  <p>光看英文名会漏掉一半信息（尤其是 <code>stop_hook_prevented</code> 和 <code>hook_stopped</code> 这种一眼看不出差别的），所以逐条对着源码讲一遍。<strong>读的时候抓住一个线索：这些 reason 之所以要分这么细，是因为它们标记的是「循环在<em>哪一步</em>断的」——而每一步断掉的含义、以及该怎么改进 harness，完全不一样。</strong></p>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>reason（行号）</th><th>停在循环的哪一步</th><th>到底发生了什么</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><code>blocking_limit</code><br>(646)</td>
+          <td><strong>请求发出<em>之前</em></strong>的自检</td>
+          <td>发请求前先数了一下当前上下文的 token 数，发现已经撞上「阻塞性上限」（<code>isAtBlockingLimit</code>）——<strong>连这次请求都塞不进去了</strong>。于是干脆不发，直接吐一条「prompt 太长」的错误消息收工。<em>注意它和下面 <code>prompt_too_long</code> 的区别：这个是「发之前自己算出来就知道发不出去」。</em></td>
+        </tr>
+        <tr>
+          <td><code>prompt_too_long</code><br>(1175, 1182)</td>
+          <td>请求发出<em>之后</em>被退回</td>
+          <td>请求真发出去了，服务端嫌上下文太长把它<strong>退了回来</strong>（HTTP 413），而且 harness 的自动压缩 / context collapse 兜底也<strong>没能救回来</strong>（见 <a href="../concepts/05-context-state.html">专题05</a>）。<em>和 <code>blocking_limit</code> 是同一个病的两个阶段：一个发之前就知道，一个发之后才知道。</em></td>
+        </tr>
+        <tr>
+          <td><code>image_error</code><br>(977, 1175)</td>
+          <td>处理图片时</td>
+          <td>图片相关的错误：<code>ImageSizeError</code>（图太大）、<code>ImageResizeError</code>（缩放失败），或者上下文里的媒体内容被扣下了。@1175 那行有意思——它是个三元表达式，<strong>同一个出口按「被扣下的是不是媒体」分流</strong>：<code>return { reason: isWithheldMedia ? 'image_error' : 'prompt_too_long' }</code>。</td>
+        </tr>
+        <tr>
+          <td><code>model_error</code><br>(996)</td>
+          <td>调模型时</td>
+          <td><strong>调模型时抛出了一个「本不该抛出来」的异常。</strong>源码注释说得很清楚：<code>queryModelWithStreaming</code> 按设计应该把错误<em>作为一条合成的 assistant 消息 yield 出去</em>，而不是真的 throw；<strong>它真 throw 了，就说明撞上了 bug 或运行时故障</strong>（注释举的真实例子：Node 18 上缺 <code>Array.prototype.with()</code>，导致 SDK 用户看到莫名其妙的「用户打断了请求」幻觉）。所以这条路径会 <code>logAntError</code> 打一条<em>内部</em>告警——它是给 Anthropic 工程师看的「这里有 bug」信号。</td>
+        </tr>
+        <tr>
+          <td><code>aborted_streaming</code><br>(1051)</td>
+          <td><strong>模型正在吐字时</strong></td>
+          <td>模型<em>还在一个字一个字往外流</em>的时候被打断了（用户按了 ESC，或上层取消）。</td>
+        </tr>
+        <tr>
+          <td><code>aborted_tools</code><br>(1515)</td>
+          <td><strong>工具正在跑时</strong></td>
+          <td>同样是「被打断」，但发生在<em>工具执行</em>阶段。<strong>和上一条是同一件事发生在循环的两个不同位置</strong>：一个在等模型说话，一个在跑工具。分开记，才能回答「用户到底是嫌模型话太多，还是嫌工具跑太慢」。</td>
+        </tr>
+        <tr>
+          <td><code>stop_hook_prevented</code><br>(1279)</td>
+          <td><strong>「准备收工」的关口</strong></td>
+          <td>模型已经说完了、不再要求调工具，agent 正准备收工——<strong>这个关口上会跑用户挂的 Stop hook</strong>（「收工前钩子」）。如果这个 hook 返回 <code>preventContinuation: true</code> <span class="src">query/stopHooks.ts:269</span>，循环就<strong>停在这儿</strong>。</td>
+        </tr>
+        <tr>
+          <td><code>hook_stopped</code><br>(1520)</td>
+          <td><strong>工具执行阶段</strong></td>
+          <td>也是被 hook 叫停的，但位置完全不同：<em>工具正在跑的过程中</em>，某个 hook 吐出了一个 <code>hook_stopped_continuation</code> 附件，于是这一轮工具跑完后，循环<strong>不再进下一圈</strong> <span class="src">query.ts:1388-1392</span>。<br><strong>所以这两条的差别，一句话：<code>stop_hook_prevented</code> 是「收工关口被拦下」，<code>hook_stopped</code> 是「干活干到一半被叫停」。</strong>都是 hook 的意思，但一个发生在循环出口、一个发生在循环中段——出了问题要查的是完全不同的两个 hook。</td>
+        </tr>
+        <tr>
+          <td><code>max_turns</code><br>(1711)</td>
+          <td>一圈跑完、准备进下一圈时</td>
+          <td>回合数撞上了 <code>maxTurns</code> 上限。这是 print / SDK 模式给的<strong>硬闸</strong>——防止 agent 在无人值守的情况下无限转圈烧钱。撞上时会往上下文里塞一条 <code>max_turns_reached</code> 附件告诉模型「你被叫停了」。</td>
+        </tr>
+        <tr>
+          <td><code>completed</code><br>(1264, 1357)</td>
+          <td>循环<strong>正常</strong>退出</td>
+          <td>两个出口：<strong>@1357 是正路</strong>——模型不再要求调工具，本轮说完了（这附近还有个「token 预算早停」：算出收益递减就提前收工，发 <code>tengu_token_budget_completed</code>）。<strong>@1264 是个值得警惕的出口</strong>——「最后一条消息是 API 错误（限流、prompt 太长、鉴权失败……），跳过 stop hooks 直接收尾」，<em>它也记成 <code>completed</code></em>。源码注释解释了为什么要跳过 hook：错误消息喂给 hook 会造成「错误 → hook 阻塞 → 重试 → 错误」的死亡螺旋。<br><strong>请记住这一格——它就是本节结尾那个「<code>completed</code> 不等于成功」的活证据：一次限流失败，最后也是以 <code>completed</code> 收场的。</strong></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="note">
+    <strong>一个顺带的发现：这个循环还分得清「为什么停」和「为什么再转一圈」。</strong> 上面 10 个是 <em>terminal</em>（终止）reason。但在 <code>query.ts</code> 里 grep <code>reason:</code> 还会捞出另一组值——<code>next_turn</code>、<code>reactive_compact_retry</code>（压缩完再试一次）、<code>collapse_drain_retry</code>、<code>stop_hook_blocking</code>（Stop hook 说「不行，你还得接着干」）、<code>token_budget_continuation</code>、<code>max_output_tokens_escalate</code>（输出撞上限，用更大的上限重发一次）、<code>max_output_tokens_recovery</code>。<strong>这些不是「停下来的理由」，是「<em>继续转</em>的理由」。</strong>把两组分开命名，事后你才能在数据里区分「这一轮为什么结束」和「这一轮为什么还没结束」——而后者恰恰是 agent 循环最容易失控、最烧钱的地方。
+  </div>
+
+  <p>ClaudeCode 对外还会 yield 一条 <code>result</code> 消息，这是 print / SDK 模式下的<strong>最后一条</strong>输出，可以理解成「本次 run 的结算单」：</p>
+
+  <pre><code>// QueryEngine.ts:618-637
+// 这个函数是个 async generator（TS 里写作 async function*）：一个「能暂停、
+// 能边跑边吐出一串值、最后再吐一条总结」的函数 —— Python 里带 yield 的
+// 生成器就是这个东西。这里 yield 出去的，就是本次 run 的结算单：
+yield {
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  duration_ms: Date.now() - startTime,      // 总墙钟耗时
+  duration_api_ms: getTotalAPIDuration(),   // 其中花在等模型上的
+  num_turns: messages.length - 1,           // 来回了几个 turn
+  result: resultText ?? '',                 // ← ?? 见下面的解释
+  stop_reason: null,
+  session_id: getSessionId(),
+  total_cost_usd: getTotalCost(),           // 一共烧了多少钱
+  usage: this.totalUsage,                   // token 用量
+  modelUsage: getModelUsage(),
+  permission_denials: this.permissionDenials, // 用户拒了哪些权限请求
+  fast_mode_state: getFastModeState(...),
+  uuid: randomUUID(),
+}</code></pre>
+
+  <p><strong>代码里那个 <code>??</code> 是什么？</strong>它叫<strong>空值合并运算符</strong>（null-coalescing）：<code>a ?? b</code> 的意思是「<strong><code>a</code> 要是 <code>null</code> 或 <code>undefined</code>，就用 <code>b</code>；否则用 <code>a</code></strong>」。所以 <code>resultText ?? ''</code> 读作：「有最终回答文本就用它，一个字都没有（是 <code>undefined</code>）就填一个空字符串」——<strong>保证这个字段永远是个字符串，绝不会是个空洞</strong>，下游解析结算单的程序就不用到处判空了。就是「取值，取不到就给个兜底默认值」这件每天都在做的事，被写成了一个运算符而已。（前置3 里和它一起讲的还有个 <code>?.</code>「可选链」，见 <a href="../foundations/f3-reading-ts-rust-for-cpp.html#cheat">前置3 · 速查表</a>。）</p>
+
+  <p><code>subtype</code> 这个枚举就是「run 结束的分类」，一共 5 种：<code>success</code>、<code>error_max_turns</code>（回合数超上限）、<code>error_max_budget_usd</code>（花钱超预算，@983）、<code>error_max_structured_output_retries</code>（结构化输出重试超限，<code>MAX_STRUCTURED_OUTPUT_RETRIES</code> 默认 <strong>5</strong>，@1026）、<code>error_during_execution</code>（<code>cli/print.ts:2429</code>）。</p>
+
+  <p>Codex 那边对应的协议类型是：</p>
+
+  <pre><code>// codex-rs/protocol/src/protocol.rs:1956
+pub struct TurnCompleteEvent {
+    pub turn_id: String,
+    pub last_agent_message: Option&lt;String&gt;,   // 最后一条 assistant 消息
+    pub error: Option&lt;ErrorEvent&gt;,            // ← 唯一的成败信号
+    pub started_at: Option&lt;i64&gt;,
+    pub completed_at: Option&lt;i64&gt;,
+    pub duration_ms: Option&lt;i64&gt;,
+    pub time_to_first_token_ms: Option&lt;i64&gt;,
+}</code></pre>
+
+  <p>回忆一下前面说过的 <code>Option&lt;T&gt;</code>：一个「要么有值、要么没有」的盒子。所以这里 <code>error</code> 是 <code>Some(...)</code>（盒子里有东西）就表示这轮出错了，是 <code>None</code>（盒子空着）就表示没报错——<strong>整个 turn 的成败，就压在这一个字段是空还是不空上</strong>。analytics 侧对应的 <code>TurnStatus</code> 枚举 <span class="src">analytics/src/facts.rs:248</span> 是 <code>Completed / Errored / Interrupted</code>。</p>
+
+  <div class="key">
+    <span class="l">停在这里想一秒</span>
+    <code>completed</code>、<code>success</code>、<code>Completed</code> —— 这些词看着特别像「成功」，但它们说的全是「<strong>循环正常退出了</strong>」。模型可能自信满满地写了一段跑不通的代码、然后干干净净地 <code>completed</code>。<strong>「run 跑完」和「任务干对了」是两件完全不同的事，而这两个仓库里，只有前者被判定了。</strong>
+  </div>
+
+  <h3>顺带：Codex 的 turn 计时分段，密度全仓第一</h3>
+
+  <p><code>TurnProfileState</code> <span class="src">core/src/turn_timing.rs:56</span> 把一个 turn 的耗时切成几个<strong>互斥</strong>的阶段并累加（就是上面那张成绩单里的第 ⑤ 组）：<code>before_first_sampling_ms</code>（第一次问模型之前的准备）/ <code>sampling_ms</code>（模型在生成）/ <code>between_sampling_overhead_ms</code>（两次模型调用之间 harness 自己的开销）/ <code>tool_blocking_ms</code>（卡在跑工具、等批准上）/ <code>after_last_sampling_ms</code>（收尾），外加 <code>sampling_request_count</code> / <code>sampling_retry_count</code>。</p>
+
+  <p>进出每个阶段用的又是「创建即开始、销毁即结束」那一套——一个 guard 对象在创建时标记「进入采样」、在销毁时标记「离开采样」，工具阻塞段同理（<code>begin_sampling()</code> / <code>begin_tool_blocking()</code>，@121/@134）。最后 <code>complete()</code> 时还有个洁癖式的收尾：<strong>把四舍五入产生的余数补进最后一段</strong>，保证「各段之和 == 总耗时」，一毫秒都不许漏（@291）。TTFT 的判定也很讲究：只认第一个「<em>有内容的</em>」response item，空文本、纯 AgentMessage 不算数（<code>response_item_records_turn_ttft</code>，@353）。</p>
+
+  <p><strong>但请注意——记得再细，记的仍然是「耗时」，不是「质量」。</strong></p>
+
+  <h2 id="eval">eval 套件：两家都没有——这是本页最大的发现</h2>
+
+  <p>先说清 <strong>eval（评测）</strong>是什么：给 agent 一批<em>有标准答案</em>的任务，让它跑，然后<strong>自动</strong>判「做对了几个」。前面埋线索时提过的 <strong>SWE-bench</strong> 就是最有名的那一套（真实的 GitHub issue，改完代码跑项目自己的测试，测试过了才算解决）。<strong>pass@k</strong> 则是常见的评分口径：同一道题让 agent 跑 k 次，只要有一次通过就算它过——之所以要这么算，是因为模型每次跑的结果本来就带随机性，只跑一次的成绩噪声太大。</p>
+
+  <p>你大概会理所当然地以为：这么成熟的两个 harness，仓库里总该有一套评测代码吧？毕竟他们靠这个吃饭。</p>
+
+  <p>对着「有没有 harness 级的评测套件（benchmark / SWE-bench / pass@k / 任务成功率打分）」一条条 grep，两个仓库的结论惊人一致：<strong>几乎没有。</strong></p>
+
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode</span> —— eval 是「外挂」的</h4>
+      <p><code>find src -iname "*eval*"</code> 只命中 <code>modeValidation</code> / <code>imageValidation</code> 之类完全无关的文件。<strong>没有 SWE-bench 运行器、没有 pass@k 打分、没有 golden test 断言。</strong></p>
+      <p>但它留了<strong>注入点</strong>。前面提过的那个 proto schema 里，预留了三个 SWE-bench 字段（@115-118），它们从<em>环境变量</em>读进来，然后盖到<strong>每一条</strong>内部事件的 core metadata 上：</p>
+      <pre><code>// services/analytics/metadata.ts:722-724
+sweBenchRunId:      process.env.SWE_BENCH_RUN_ID      || '',
+sweBenchInstanceId: process.env.SWE_BENCH_INSTANCE_ID || '',
+sweBenchTaskId:     process.env.SWE_BENCH_TASK_ID     || '',</code></pre>
+      <p>还有个 <code>CLAUBBIT</code> 环境开关：一旦设了，<strong>直接跳过所有权限交互</strong>——<code>if (!isEnvTruthy(process.env.CLAUBBIT))</code> 才做权限检查 <span class="src">interactiveHelpers.tsx:130-131</span>。理由很实在：跑自动化 benchmark 时，总不能卡在权限弹窗上等人点「同意」。proto 里也有个 <code>is_claubbit</code> 字段（<code>metadata.ts:595</code>），用来在 BigQuery 里区分「benchmark 会话」和「真实用户会话」。</p>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex</span> —— 唯一的 bench 只测启动延迟</h4>
+      <p>全仓 grep <code>swe.?bench | eval.?suite | benchmark.?suite | scoring | task.?success | pass@ | accuracy</code>（排除 tests / docs）：命中的全是无关文件（review rubric、doctor 输出、network config）。<strong>零个评测套件。</strong></p>
+      <p>连<em>性能</em>基准也几乎没有：Rust 生态最常用的基准框架 <code>criterion</code>、以及在配置里声明基准目标的 <code>[[bench]]</code> 段落，在整个 <strong>Cargo workspace</strong> 里都是<strong>零命中</strong>。<br>
+      <strong>（三个 Rust 词，就地解释）</strong>：<strong>Cargo</strong> 是 Rust 官方的<strong>构建 + 包管理工具</strong>——编译、拉依赖、跑测试、跑基准，全都是一条命令的事；相当于把「构建系统 + 包管理器 + 测试运行器」三样东西合成了一个官方工具。<strong>workspace</strong>（工作区）是它的组织方式：把几十上百个 <code>crate</code>（crate ≈ 一个独立的库 / 编译单元，见 <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3</a>）放进同一个仓库，共用一份依赖版本锁和统一的构建配置——说白了就是「一个大项目下面挂着一堆子模块」。Codex 那 ~100 个 crate 就活在<em>一个</em> workspace 里（见 <a href="../foundations/f4-two-architectures.html">前置4 · 两个项目的架构地图</a>）。<strong><code>criterion</code></strong> 则是 Rust 里最常用的<strong>微基准测试</strong>库：把一小段代码反复跑很多次、再做统计处理，得出一个可信的「这段代码跑一次要多久」（各语言都有同类库，做的是同一件事）。<br>
+      <strong>所以「整个 Cargo workspace 里零命中」这句话的分量是</strong>：把 Codex 那一百来个 crate 全翻一遍，<em>一个正经的基准测试都没有</em>。</p>
+      <p>唯一的 benchmark 是这个：</p>
+      <pre><code>// codex-rs/cli/e2e_benches/codex_help.rs
+#[divan::bench(sample_count = 20, sample_size = 1)]
+fn codex_help(bencher: Bencher) {
+    let codex = codex_utils_cargo_bin::cargo_bin("codex")...;
+    bencher.bench_local(move || {
+        let output = Command::new(&amp;codex)
+            .arg("--help").output()...;
+        assert!(output.status.success(),
+                "codex --help should succeed");
+    });
+}</code></pre>
+      <p>（<code>#[divan::bench(...)]</code> 是标在函数头上的一个<strong>标记</strong>，告诉基准框架「这是个基准函数，按这些参数去跑它」；<code>move ||</code> 是一个<strong>闭包</strong>，也就是一个匿名函数，<code>move</code> 表示它把用到的外部变量按值拷进自己肚子里、从此自己拥有一份。）它跑 20 个样本，测的是 <code>codex --help</code> 要多久返回。注释自己都承认这只是个 "cheap, deterministic Codex invocation"。<strong>它测的是 CLI 启动快不快，压根不测 agent 能力。</strong></p>
+      <p>那 <code>codex review</code> 模式（<code>prompts/templates/review/rubric.md</code>）算不算？不算。<strong>rubric = 评分细则</strong>，就是一份写着「该看哪些点、什么算问题」的条目化审查清单。那个文件是让模型<em>照着这份清单去审别人写的代码</em>——是给用户用的<strong>产品功能</strong>，不是拿来给 Codex 自己打分的。</p>
+    </div>
+  </div>
+
+  <div class="note">
+    <strong>为什么这是「发现」而不是「缺陷」。</strong> 两个生产级 harness 都<em>刻意</em>不在客户端仓库里内建评测框架。它们的定位是「<strong>生产客户端 + 把遥测发回后端</strong>」，评测闭环放在公司内部的 eval 基础设施里（仓库<em>之外</em>）。OpenAI 和 Anthropic 显然都在跑 SWE-bench，只是那套东西不在这里。<br><br>
+    这对想自己写 harness 的人是个非常实用的提醒：<strong>别一上来就造 eval 框架。</strong>先把两件小事做扎实——(a) 每次 run 结束吐一份结构化结算单；(b) 留好 env / flag 注入点。评测能力完全可以<em>后挂</em>上去。
+  </div>
+
+  <p>那么 <code>SWE_BENCH_*</code> 那三个环境变量到底怎么用？这是整条线里最硬的证据，值得说透：</p>
+
+  <p>当外部的 SWE-bench harness（一个独立的程序，仓库外）要评测 Claude Code 时，它对每个任务实例做这么几件事：设好 <code>SWE_BENCH_RUN_ID</code> / <code>SWE_BENCH_INSTANCE_ID</code> / <code>SWE_BENCH_TASK_ID</code> 三个环境变量、设上 <code>CLAUBBIT</code> 跳过权限弹窗、把 Claude Code 跑起来让它修那个 issue。于是——<strong>这次 run 产生的每一条 <code>tengu_*</code> 遥测，都自动带上了 run / instance / task ID</strong>。跑完之后，外部 harness 自己把补丁打上、跑测试、判定「解没解决」。</p>
+
+  <p>最后，在 BigQuery 里，Anthropic 就能把两边 <strong>join</strong> 起来（<strong>join</strong> 就是 SQL 里按共同的 key 把两张表拼到一起）：左边是「每个任务实例的 token / 耗时 / 用了哪些工具 / 撞了哪些错误」（来自遥测），右边是「这个任务到底解没解决」（来自外部评分）。于是「我们把 prompt 改了一句之后，那些失败的任务是不是普遍在某个工具上卡住了？」这种问题，才有得答。</p>
+
+  <p><strong>注意闭环的形状：仓库里只负责「产出干净、可关联的原料」和「留一个 env 注入点」。评分和分析全在外面。</strong></p>
+
+  <div class="note">
+    <strong>顺带说一个相关但不是 eval 的东西：VCR。</strong> <code>services/vcr.ts</code> 里的 <code>shouldUseVCR()</code>（@24）在 <code>NODE_ENV=test</code>（或 Anthropic 内部构建 + <code>FORCE_VCR</code>）时开启，用请求的 SHA 哈希做 key 来<strong>录制和回放</strong>模型响应（<code>withFixture</code>）。名字就来自老式录像机：第一次跑的时候把模型的响应<em>录</em>下来，以后每次测试都<em>放</em>同一盘带子。这样单元测试就能确定性地重放同一段模型输出，harness 的逻辑才有得回归测试。<strong>这是测试基础设施，保证 harness 代码不写坏；它完全不评测模型质量。</strong>两件事别混。
+  </div>
+
+  <h2>没有标准答案，也能度量质量：两个「弱信号」</h2>
+
+  <p>虽然没有正式 eval，两家<em>各自</em>留了一个非常聪明的东西：一个<strong>自动、廉价、不需要标准答案</strong>的近似质量信号。这恰恰是普通人写 harness 最该抄走的一招。</p>
+
+  <p>先说为什么「不需要标准答案」这么重要。正式 eval 之所以贵，就贵在得先有一堆 <strong>ground truth</strong>（真值 / 标准答案）——每道题的正确结果长什么样，得有人先备好。而下面这两招，绕开了它。</p>
+
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode</span> —— 编辑前后的诊断 diff</h4>
+      <p><code>DiagnosticTrackingService</code> 的做法朴素得可爱：改文件<strong>之前</strong>先抓一份 baseline 诊断（<code>beforeFileEdited</code> @135），改<strong>之后</strong>再抓一份，两者的<strong>差集</strong>就是「Claude 这次编辑<em>新引入</em>了哪些报错」（<code>getNewDiagnostics</code> @188），再把这个差集喂回上下文提醒模型。<span class="src">services/diagnosticTracking.ts</span></p>
+      <p>这里的「诊断」来自 <strong>LSP</strong>（Language Server Protocol，就是给你编辑器画红波浪线的那套语言服务），通过 MCP 的 <code>getDiagnostics</code> 拿。摘要上限 <code>MAX_DIAGNOSTICS_SUMMARY_CHARS = 4000</code>（@12）。</p>
+      <p><strong>这是整个 harness 里唯一一个「结果正确性」的自动信号。</strong>它不需要标准答案——因为「你的编辑有没有<em>制造出</em>新的编译错误」本身就是个客观事实，编译器自己会说话。</p>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex</span> —— 被采纳的代码行指纹</h4>
+      <p><code>CodexAcceptedLineFingerprintsEvent</code> <span class="src">analytics/src/events.rs:100</span> 记录的是「<strong>被用户实际接受下来的那些代码行</strong>」：<code>accepted_added_lines</code> / <code>accepted_deleted_lines</code>，再加一组 <code>line_fingerprints</code>（每行内容的哈希——能对得上是哪一行，又不把原文发出去，这个设计本身就是隐私分流的又一例）。</p>
+      <p>它衡量的是「<strong>模型的产出，有多少被人真正留下来了</strong>」。这是一个直接对齐<em>真实价值</em>的效果度量，某种意义上比任何合成 benchmark 都贴近生产：<strong>用户没删掉的代码，就是最诚实的评分。</strong>它和前面那个 <code>steer_count</code>（用户插话纠偏次数）是一路货色——都是「从用户的行为里白捡一个质量信号」。</p>
+      <p>（另外，<code>ext/goal</code> 那套 <code>codex.goal.created / completed / budget_limited</code> 指标 <span class="src">names.rs:35</span> 是全仓最接近「完成度」的东西，但它是「用户显式设一个目标 + token/时间预算」的产品功能，<strong>不是自动评测</strong>。）</p>
+    </div>
+  </div>
+
+  <h2>数据怎么回流：这个「元」闭环，一半在仓库外</h2>
+
+  <p>把上面所有东西串起来。trace 是「原料」——那原料流去哪、谁消费它、它怎么最终变成 harness 里的下一处改动？</p>
+
+  <p>两家的答案一致：<strong>这个闭环确实存在，但「收集 → 分析 → 决策 → 改代码」那半段在仓库<em>之外</em>，由后端系统和人来驱动。仓库里没有一行「读遥测、自动改自己」的代码。</strong></p>
+
+  <figure>
+    <svg viewBox="0 0 780 235" role="img" aria-label="遥测回流的元闭环，决策段在仓库边界之外">
+      <defs>
+        <marker id="t4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <path class="arrow dashed" d="M400 22 L400 218"/>
+      <text class="cap" x="400" y="14" text-anchor="middle">仓库边界</text>
+
+      <rect class="box-hi" x="40" y="34" width="170" height="48" rx="6"/>
+      <text class="lbl-hi" x="125" y="54" text-anchor="middle">run → emit 遥测</text>
+      <text class="cap"    x="125" y="70" text-anchor="middle">结构化事件 / fact</text>
+
+      <rect class="box" x="470" y="34" width="270" height="48" rx="6"/>
+      <text class="lbl" x="605" y="54" text-anchor="middle">后端收集</text>
+      <text class="cap" x="605" y="70" text-anchor="middle">BigQuery · Statsig · analytics-events</text>
+
+      <rect class="box" x="470" y="152" width="270" height="48" rx="6"/>
+      <text class="lbl" x="605" y="172" text-anchor="middle">A/B 实验 · 离线分析 · 人</text>
+      <text class="cap" x="605" y="188" text-anchor="middle">决定 harness 下一版怎么改</text>
+
+      <rect class="box-cx" x="40" y="152" width="300" height="48" rx="6"/>
+      <text class="lbl-cx" x="190" y="172" text-anchor="middle">回注点（仓库内）</text>
+      <text class="cap"    x="190" y="188" text-anchor="middle">feature gate · models.json · SWE_BENCH env</text>
+
+      <g class="arrow">
+        <path d="M210 58 L468 58" marker-end="url(#t4)"/>
+        <path d="M605 82 L605 152" marker-end="url(#t4)"/>
+        <path d="M470 176 L342 176" marker-end="url(#t4)"/>
+        <path d="M190 152 L190 84" marker-end="url(#t4)"/>
+      </g>
+      <text class="cap" x="335" y="50" text-anchor="middle">emit</text>
+      <text class="cap" x="405" y="168" text-anchor="middle">回注</text>
+      <text class="cap" x="200" y="120" text-anchor="start">改变下一次 run</text>
+    </svg>
+    <figcaption>「元」闭环确实存在，但右半（收集 → 分析 → 决策）在仓库之外。仓库只负责左半：产出遥测 + 留好注入点。<strong>harness 不会自己改自己——是遥测喂给人和 A/B 平台，人再来改。</strong></figcaption>
+  </figure>
+
+  <h3><span class="tag tag-cc">ClaudeCode</span> 的四条回流路径</h3>
+
+  <p><strong>① BigQuery（离线分析）。</strong>metrics 走 <code>BigQueryMetricsExporter</code>（<code>utils/telemetry/bigqueryExporter.ts</code>）POST 到 <code>https://api.anthropic.com/api/claude_code/metrics</code>（@47），<strong>每 5 分钟一批</strong>（<code>instrumentation.ts:332</code>），而且只对三类账户开：<strong>API 客户</strong>（按 API key 计费的开发者）、<strong>C4E</strong>（<em>Claude for Enterprise</em>，也就是企业版账户）和 <strong>Team</strong>（团队版）——判定函数是 <code>isBigQueryMetricsEnabled</code>（@336-347）。个人免费用户不走这条。</p>
+
+  <p>这里有个特别能说明问题的细节：它<em>刻意</em>用 <code>DELTA</code> temporality（<strong>temporality</strong> 指 counter 上报时报的是「自上次以来的<em>增量</em>」<code>DELTA</code>，还是「从头到现在的<em>累计总量</em>」<code>CUMULATIVE</code>），而且代码注释里明明白白警告：<strong>「别改成 CUMULATIVE，会毁掉 CC Productivity metrics dashboard」</strong>（@246-251）——反过来说明，后端真有一块<em>内部生产力仪表盘</em>直接吃这些数据。事件那条则落到 <code>raw_statsig_internal_tools.events</code>，这是产品团队分析「哪个工具慢、哪种错误多、哪次改动让 token 涨了」的原始表。</p>
+
+  <p><strong>② A/B 实验——「改 harness → 灰度 → 看指标 → 决策」闭环的真正核心。</strong>回忆一下小抄里的定义：把用户随机分成两组，一组用新行为、一组用旧行为，跑一阵子比指标，好的那版全量上。ClaudeCode 里几乎所有新行为都藏在一个 <code>feature('X')</code>（编译期）或运行时开关后面。</p>
+
+  <p>这里出现了<strong>两个平台的名字，很容易混为一谈，先分清</strong>：</p>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>平台</th><th>在这套系统里干的活</th></tr></thead>
+      <tbody>
+        <tr><td><strong>GrowthBook</strong></td><td>管<strong>「分流」</strong>那一头：决定<em>这个用户属于哪一组</em>、某个 feature gate 对他是开还是关。客户端启动时拉配置，然后按它来决定跑新行为还是旧行为</td></tr>
+        <tr><td><strong>Statsig</strong></td><td>管<strong>「数据与指标」</strong>那一头：事件收上去、算指标、算实验显著性。前面 BigQuery 那张源表叫 <code>raw_statsig_internal_tools.events</code>，名字里的 <code>statsig</code> 就是这么来的</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>所以它俩<strong>不是二选一的竞品关系，而是一前一后的分工</strong>：一个负责「把用户分到哪组」，一个负责「把结果数据收上来算清楚」。（Codex 那边则是 Statsig 一家把两头都包了。）</p>
+
+  <p>关键在于：<strong>实验分组本身也会被回传</strong>。<code>logGrowthBookExperimentTo1P</code> <span class="src">firstPartyEventLogger.ts:255</span> 发出 <code>growthbook_experiment</code> 事件，带 <code>experiment_id</code> + <code>variation_id</code>（<em>这次这个用户被分到了哪个实验的哪一组</em>）+ <code>account_uuid</code> + <code>session_id</code>。有了它，BigQuery 里就能把「<strong>同一实验的不同分支</strong>」和上面那些结果指标 join 起来。<strong>没有这一步，A/B 实验就是瞎跑</strong>——你手里只有一堆指标，却不知道每条数据来自哪一组，自然没法比。这就是「A/B 测一次 harness 改动、看它对 token / 成功率的真实影响」的技术前提。</p>
+
+  <p>夸张到什么程度？<strong>连遥测本身的参数都能远程热调</strong>：采样率（<code>tengu_event_sampling_config</code>）、批量参数（<code>tengu_1p_event_batch_config</code>，长会话里会热更新，<code>reinitialize1PEventLoggingIfConfigChanged</code> @407）、要不要往 <strong>Datadog</strong> 发一份的开关（<code>tengu_log_datadog_events</code>）——Datadog 是又一家商业监控平台，和前面的 Honeycomb 同类：把指标和日志发给它，由它负责存储、告警和展示——以及一个总的 kill switch（<code>sinkKillswitch.ts</code>，一键把整条上报通道掐死）。<strong>连遥测系统自己都是可以被远程遥控的。</strong></p>
+
+  <p><strong>③ 用户反馈问卷 + transcript 分享（人工标注回流）。</strong><code>useFeedbackSurvey.tsx</code> 里的默认配置很克制（@30-39）：<code>probability: 0.005</code>（千分之五的概率才弹）、<code>minUserTurnsBeforeFeedback: 5</code>（至少聊满 5 个 turn）、<code>minTimeBeforeFeedbackMs: 600000</code>（至少过了 10 分钟）——满足这些门槛才弹一个 👍/👎。用户点了之后，再<em>按概率</em>问一句「愿不愿意把完整对话分享给我们」（<code>submitTranscriptShare</code> @124-143）。</p>
+
+  <p>这里有一道容易被忽略的闸门：分享行为<strong>受 ZDR 的 <code>allow_product_feedback</code> 策略约束</strong>。<strong>ZDR = Zero Data Retention（零数据留存）</strong>，是企业客户可以和供应商谈下来的一种数据策略：<em>你不许留存我这个账号的任何请求和响应内容</em>。对一个签了 ZDR 的组织，「把整段对话上传给 Anthropic 做质量分析」这件事在默认情况下就是被禁的——必须由 <code>allow_product_feedback</code> 这个策略位单独放行才行。<strong>换句话说：这条最珍贵的回流通道，对最大的那批企业客户很可能根本是关着的。</strong>这也从侧面解释了为什么另外几条「只回传聚合数字、不回传原文」的管线做得那么讲究。</p>
+
+  <p>抛开门控不谈，这条通道本身的价值极高：<strong>它把真实的失败/成功会话，连同完整上下文，直接回流给 Anthropic 做质量分析。</strong>比任何合成 benchmark 都珍贵——因为它是真实用户在真实项目上真实失败的那一次。</p>
+
+  <p><strong>④ Skill 改进问卷</strong>（<code>hooks/useSkillImprovementSurvey.ts</code>）+ 内部审计事件（<code>services/internalLogging.ts::logPermissionContextForAnts</code> @71 —— 函数名里那个 <code>ForAnts</code> 就是小抄里说的「只给 Anthropic 内部员工」，发 <code>tengu_internal_record_permission_context</code>，带 k8s namespace、容器 ID、完整权限上下文——纯给内部工程师调试权限系统用，普通用户身上不会触发）。</p>
+
+  <h3><span class="tag tag-cx">Codex</span> 的回流</h3>
+
+  <p><strong>① Metrics → Statsig</strong>：release 构建下默认发到 <code>https://ab.chatgpt.com/otlp/v1/metrics</code>（域名里的 <code>ab</code> 就是 A/B），天然支撑 A/B 实验与聚合监控。<br>
+  <strong>② Analytics → app-server</strong>：结构化的 per-turn / per-tool 画像（就是上面那张 <code>CodexTurnEventParams</code> 成绩单）。这些是产品团队评估「这次 harness 改动有没有让 turn 更快 / 更省 token / 工具成功率更高 / 产出更常被采纳」的原料。<br>
+  <strong>③ span_attributes / tracestate 可配置</strong> <span class="src">otel/src/config.rs:38</span>：允许把 Codex 的 trace 挂到<em>调用方</em>（IDE、云端服务）的分布式 trace 上，做跨系统的端到端归因。<br>
+  <strong>④ rollout JSONL / rollout-trace（本地）</strong>：给开发者和 support 复现、调试单个会话用，间接反哺 harness 改进。</p>
+
+  <p>但同样要强调：<strong>这些都是「数据外发 + 人来改」，没有任何代码在消费遥测、自动调 prompt 或参数。</strong>Codex 里真正「改 harness」的抓手是 <code>Feature::</code> 开关和服务端下发的 <code>models.json</code>——而按不按那个开关、下发什么配置，决策发生在后端和人手里。</p>
+
+  <h2>什么时候记录会被关掉：隐私门控一览</h2>
+
+  <p>最后把「什么情况下这些记录会停」集中列一下，因为这直接决定了你在读别人的遥测数据时能不能相信它的完整性：</p>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>场景</th><th>ClaudeCode 的行为</th></tr></thead>
+      <tbody>
+        <tr><td><code>NODE_ENV=test</code> / Bedrock / Vertex / Foundry / 隐私级 no-telemetry</td><td>一方 analytics 全关 <span class="src">services/analytics/config.ts:19</span></td></tr>
+        <tr><td>没设 <code>CLAUDE_CODE_ENABLE_TELEMETRY</code></td><td>OTel 的 logs / traces 关（但内部 metrics 仍在跑）</td></tr>
+        <tr><td>没设 <code>OTEL_LOG_USER_PROMPTS</code> / <code>OTEL_LOG_TOOL_CONTENT</code></td><td>用户 prompt、工具内容一律打成 <code>&lt;REDACTED&gt;</code> <span class="src">events.ts:14 · sessionTracing.ts:738</span></td></tr>
+        <tr><td>测试环境</td><td>事件直接丢弃 <span class="src">events.ts:38</span></td></tr>
+        <tr><td>企业 org 级 opt-out / 未过信任对话框 / ZDR 策略不放行</td><td>BigQuery metrics 关；transcript 分享不可用</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>Codex 那边对应的三道门是：<strong>debug 构建强制降级为 <code>None</code></strong>、<code>analytics_enabled == false</code> 直接关 metrics、<code>!auth.uses_codex_backend()</code> 时 analytics 一个字节不发。<strong>共同点：默认脱敏，原文必须显式 opt-in。</strong></p>
+
+  <h2>对照总表（附确切常量）</h2>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>维度</th><th>ClaudeCode</th><th>Codex</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>记录管线数</td><td>4：transcript / OTel / tengu_* / Perfetto</td><td>4：rollout / OTel / analytics / rollout-trace</td></tr>
+        <tr><td>一方遥测目的地</td><td>BQ <code>raw_statsig_internal_tools.events</code>；<code>api/claude_code/metrics</code></td><td>Statsig <code>ab.chatgpt.com/otlp/v1/metrics</code>；<code>/codex/analytics-events/events</code></td></tr>
+        <tr><td>metrics 默认状态</td><td>内部 metrics <strong>永远开</strong>；BQ 用 <code>DELTA</code> temporality</td><td><code>metrics_exporter</code> 默认 <code>Statsig</code>；<strong>debug build 强制降级为 <code>None</code></strong></td></tr>
+        <tr><td>导出间隔</td><td>metrics 60000ms / logs 5000ms / traces 5000ms；BQ 每 5 分钟</td><td>随 OTel SDK 默认；关停有超时保护</td></tr>
+        <tr><td>批量 / 队列</td><td>一方事件：delay 10000ms · batch 200 · queue 8192</td><td>analytics queue <code>256</code>（满则丢弃 + warn，绝不阻塞）</td></tr>
+        <tr><td>关键超时常量</td><td>shutdown 2000ms · flush 5000ms · span TTL 30min · transcript 读上限 50MB</td><td>—（<code>Timer</code> 对象销毁时自动落 <code>turn.e2e_duration_ms</code>）</td></tr>
+        <tr><td>指标清单规模</td><td>8 counter · 10 OTel event · 6 span</td><td><code>names.rs</code> 一整份 metric 目录（tool / api / sse / turn / guardian / goal / hook / startup / thread）</td></tr>
+        <tr><td>敏感内容处理</td><td>beta trace 60KB（Honeycomb 上限）截断 + SHA-256 短哈希去重（同一内容只发一次全文）</td><td><code>log_only</code> / <code>trace_safe</code> 双 target 分流；trace 侧只留长度 / 行数</td></tr>
+        <tr><td>防泄露机制</td><td>编译期类型 <code>_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS</code></td><td>PII（email / account_id）<strong>只在 <code>log_event!</code> 宏里加</strong></td></tr>
+        <tr><td>transcript ↔ trace 关联</td><td><code>prompt.id</code>（= 磁盘上的 <code>promptId</code>）</td><td><code>trace_id</code>（存进 rollout 的 <code>TurnStartedEvent</code>）</td></tr>
+        <tr><td>run / turn 完成判定</td><td>queryLoop 10 种 terminal reason（12 个 return 出口）+ result 5 种 subtype</td><td><code>TurnComplete.error: Option</code>；<code>TurnStatus</code> = Completed / Errored / Interrupted</td></tr>
+        <tr><td>语义「对错」判定</td><td><strong>无</strong></td><td><strong>无</strong></td></tr>
+        <tr><td>弱效果信号</td><td>编辑前后的诊断 diff（摘要上限 4000 字符）</td><td>被采纳的代码行指纹（accepted_lines + fingerprints）；<code>steer_count</code></td></tr>
+        <tr><td>eval / benchmark 套件</td><td><strong>无</strong>（<code>SWE_BENCH_*</code> env 注入 + <code>CLAUBBIT</code> 跳权限）</td><td><strong>无</strong>（唯一 divan bench 测 <code>codex --help</code> 启动，sample_count=20）</td></tr>
+        <tr><td>回流闭环位置</td><td>仓库<strong>外</strong>：BQ + GrowthBook（分流）/ Statsig（指标）A/B + 反馈问卷 / transcript 分享</td><td>仓库<strong>外</strong>：Statsig + analytics 后端；<code>Feature</code> / <code>models.json</code> 服务端下发</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2>如果我自己写 harness，从这里能内化什么</h2>
+
+  <p>七条，全是从这两份源码里直接读出来的，写给「打算自己搭一个 agent 循环」的你：</p>
+
+  <ol>
+    <li><strong>先设计好「每一步记什么」，再写循环——别到最后才补 <code>console.log</code>。</strong>两家都把每一步的 token / 耗时 / 工具 / 错误 / 审批当成<em>带全量字段的结构化事件</em>来发。trace 是 harness 的一等产物，不是事后打的补丁。</li>
+    <li><strong>「给别人看的」和「给自己看的」永远分两条管道。</strong>客户遥测 vs 自家分析必须物理隔离，代码里还要留注释说明为什么——将来接手的人才不会图省事把两条接串。</li>
+    <li><strong>隐私分流是地基，而且要默认脱敏。</strong>学 Codex 的 <code>log_only</code> / <code>trace_safe</code> 双频道，或者 ClaudeCode 那个编译期类型 gate。原文和 PII 只在明确 opt-in 时才记，默认要么 <code>&lt;REDACTED&gt;</code>、要么只留长度和计数。<strong>最好的机制是「让开发者根本没机会写错」，而不是「提醒他别写错」。</strong></li>
+    <li><strong>用一个 id 把持久化和遥测串起来</strong>（<code>prompt.id</code> / <code>trace_id</code>）。否则事后你没法把「用户抱怨的那段对话」join 到「线上那堆指标」，回流分析就地断线。这个 id 加起来只要一分钟，缺了它整套遥测的价值掉一半。</li>
+    <li><strong>run 跑完 ≠ 任务干对。</strong>别把 <code>stop_reason</code> / <code>TurnComplete</code> 当成成功率——它们只说「跑完了 / 报错了 / 被打断了」。想要真评测，必须在别处拿期望输出去比对；而两个生产 harness 给出的答案是：<strong>把评测放到仓库外面去做。</strong></li>
+    <li><strong>不必内建 eval 框架，但要做两件事：</strong>(a) 每次 run 结束吐一份<em>结构化结算单</em>（cost / turns / token / duration，像 ClaudeCode 的 <code>result</code> 消息）；(b) 留好 env / flag 注入点（像 <code>SWE_BENCH_RUN_ID</code> 和 <code>CLAUBBIT</code>），让外部 benchmark 既能给你的遥测打标、又能跳过交互式弹窗。这两件做了，评测能力随时能<em>后挂</em>上去。</li>
+    <li><strong>弱信号也很值钱，而且性价比最高。</strong>编辑前后的诊断 diff、被用户采纳的代码行、用户插话纠偏的次数——不需要标准答案，也能自动、廉价地度量「产出质量」，而且比合成 benchmark 更贴近真实价值。这是普通人写 harness 最容易忽略、却最划算的一招。</li>
+  </ol>
+
+  <div class="key">
+    <span class="l">一句话记住</span>
+    trace 确实是 harness 唯一的「元」组件——它记录 harness 自己，喂养 harness 的下一版。但两个顶级实现都在告诉你同一件事：<strong>演化的闭环不在代码里，在人和 A/B 平台手里；仓库的职责只是把原料产得足够细、足够干净、足够可关联，并留好让外部评测接进来的注入点。</strong>而「run 完成」永远只是一个生命周期信号，它从来没说过「答对了」。
+  </div>
+
+  <div class="rel">
+    <h4>相关</h4>
+    <ul>
+    <li><a href="../foundations/f1-what-is-agent-harness.html">前置1 · 什么是 agent、什么是 harness</a></li>
+    <li><a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 怎么被调用（token / tool_use / streaming / stop_reason）</a></li>
+    <li><a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · 读这两个项目要认的 TS / Rust 语法速览</a></li>
+    <li><a href="../concepts/02-agent-loop.html">02 · agent loop（一个 turn 内部是怎么转的）</a></li>
+    <li><a href="../concepts/05-context-state.html">05 · context-state（压缩策略，本页的 isPostCompaction 就是为它服务的）</a></li>
+    <li><a href="../concepts/08-orchestration.html">08 · orchestration（子 agent，本页的 queryChainId / queryDepth 就是为它服务的）</a></li>
+    </ul>
+  </div>
+
+  <div class="foot">
+    源码分析基于 <a href="https://github.com/Rito-w/ClaudeCode">Rito-w/ClaudeCode</a> 与 <a href="https://github.com/openai/codex">openai/codex</a>。所有论断可指到 <code>文件:行号</code>。
+  </div>
+
+</div>
+</body>
+</html>

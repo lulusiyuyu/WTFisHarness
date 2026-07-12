@@ -1,0 +1,79 @@
+name: Deploy site to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'site/**'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+# 允许 GITHUB_TOKEN 部署到 Pages
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# 同一时间只跑一个部署；不取消进行中的部署，让它跑完
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  # 部署前先做一次健康检查：死链 / 缺失资源
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 校验站点内部链接
+        run: |
+          python3 - <<'PY'
+          import re, pathlib, glob, sys
+          pages = [pathlib.Path(p) for p in glob.glob('site/**/*.html', recursive=True)]
+          if not pages:
+              sys.exit('site/ 下没有任何 HTML')
+          dead, total = [], 0
+          for f in pages:
+              html = f.read_text(errors='replace')
+              for m in re.finditer(r'(?:href|src)="([^"]+)"', html):
+                  u = m.group(1)
+                  if u.startswith(('http://', 'https://', '#', 'mailto:', 'data:')):
+                      continue
+                  target = (f.parent / u.split('#')[0]).resolve()
+                  total += 1
+                  if not target.exists():
+                      dead.append(f'{f}  ->  {u}')
+          print(f'检查 {len(pages)} 页、{total} 条内部引用')
+          if dead:
+              print('发现死链：')
+              for d in dead:
+                  print('  ✗', d)
+              sys.exit(1)
+          print('✓ 无死链')
+          PY
+
+  build:
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 配置 Pages
+        uses: actions/configure-pages@v5
+
+      - name: 上传 site/ 作为 Pages 产物
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ./site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: 部署到 GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

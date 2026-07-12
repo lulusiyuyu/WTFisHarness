@@ -1,0 +1,1002 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>过程管控是怎么做的？ · WTFisHarness</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<div class="wrap">
+
+  <nav class="nav">
+    <a href="../index.html" class="home">WTFisHarness</a>
+    <a href="../index.html#foundations">前置知识</a>
+    <a href="../index.html#concepts">九大组件</a>
+    <a href="../index.html#deep">专项深挖</a>
+    <a href="../graph.html">关系图</a>
+    <span class="spacer"></span>
+    <a href="https://github.com/Rito-w/ClaudeCode">ClaudeCode</a>
+    <a href="https://github.com/openai/codex">Codex</a>
+  </nav>
+
+  <div class="crumb"><a href="../index.html#deep">专项深挖</a> / q7 · process-control</div>
+
+  <h1>过程管控是怎么做的？</h1>
+  <p class="lede">一条 bash 命令怎么起、超时了怎么杀、怎么转后台、Ctrl+C 怎么传进去、僵尸和孤儿怎么清、输出怎么一边跑一边捕获——这是整个 AI 编程助手里最"操作系统"的一层：这里全是 fork/exec、进程组、信号、文件描述符，几乎不涉及任何"AI"。ClaudeCode 和 Codex 都读了真实源码，做法从执行模型到杀进程用的信号几乎处处相反。这一页把它拆到确切的常量、退出码和源码原文。</p>
+
+  <h2>先把画面建立起来：这一层到底在管什么</h2>
+
+  <p>你对着一个 AI 编程助手（比如 ClaudeCode、Codex 这类跑在命令行里的工具）说一句："帮我跑一下测试。"</p>
+
+  <p>接下来发生的事，"AI"那部分其实只占很小一块：模型输出一句 <code>npm test</code>，说"我想跑这个"。<strong>剩下的全是脏活累活，而且全都落在包在模型外面那层普通程序身上</strong>——</p>
+
+  <ul>
+    <li>真的去 <code>fork</code> + <code>exec</code> 起一个 <code>/bin/bash</code>；</li>
+    <li>这条命令跑了 3 分钟还没完，是继续等，还是杀掉？杀，用什么信号？</li>
+    <li>它偷偷起了 <code>npm</code> → <code>node</code> → 一堆 worker 子进程，你杀掉 bash，那些孙子进程会不会变成孤儿一直挂着？</li>
+    <li>它卡在 <code>Are you sure? (y/n)</code> 等你敲键盘，而模型根本没有键盘——怎么办？</li>
+    <li>用户中途按了 Ctrl+C，这个 Ctrl+C 该怎么传到那棵进程树里去？</li>
+    <li>它一秒钟往 stdout 吐 50MB，你把它全存内存里吗？</li>
+  </ul>
+
+  <p><strong>没有这一层会怎样？</strong>会出现真实发生过的事故：ClaudeCode 源码注释里直白记着一次 <em>768GB incident</em>——一个卡死的追加循环把磁盘写爆了；另一处注释直白写着要防 <em>"10-day fake-logs.sh zombies"</em>——某个后台脚本没人收尸，活了十天。这些不是理论问题，是把"让 AI 跑 shell 命令"这件事做成产品之后，<strong>必然</strong>踩到的坑。</p>
+
+  <p>这一整页讲的就是这层程序。开始拆源码之前，我们先花几分钟，把三个会一路用到底的词一个一个说清楚——<strong>一次只说一个，不着急。</strong></p>
+
+  <h3>词 1：harness</h3>
+
+  <p>本站的名字里就有这个词，所以先把它钉死。</p>
+
+  <p><code>harness</code> 字面意思是<strong>"挽具"</strong>——套在马身上、把马的力气传导到车上的那一整套皮带和绳索。这个比喻只用来说明<strong>一件事</strong>：光有一匹马是拉不动车的，你还得有一套装备，把它的力气接出来、变成真实世界里的位移。</p>
+
+  <p>比喻到此为止，别再往下引申了（后面不会再出现马，也不会出现车夫）。在本页，harness 就是一个非常具体的东西：</p>
+
+  <div class="note">
+    <strong>harness＝包在模型外面、真正替它执行命令、读写文件、再把结果喂回去的那层普通程序。</strong><br><br>
+    它就是普通代码，没有任何魔法：ClaudeCode 是一份 TypeScript 程序，Codex 是一份 Rust 程序，<strong>这两个项目本身就是两个 harness</strong>。本页说"harness 起进程""harness 杀进程"，指的都是这层代码干的事。<br><br>
+    展开的心智模型见 <a href="../foundations/f1-what-is-agent-harness.html">前置1 · 什么是 agent、什么是 harness</a>：模型是"只会想和说"的大脑，harness 是让它真能做事的身体和环境。
+  </div>
+
+  <h3>词 2：模型不能亲手跑 bash（tool_use / tool_result）</h3>
+
+  <p>这条是本页所有内容的地基，值得慢一点。</p>
+
+  <p>一个自然的误解是：模型"执行"了 <code>npm test</code>。<strong>它没有，它也做不到。</strong>模型能做的只有一件事——输出文字。当它"调用工具"时，它输出的是一段结构化的文字，叫 <strong><code>tool_use</code></strong>，内容翻译成大白话就是：</p>
+
+  <p>"我<em>想</em>跑 <code>npm test</code> 这条命令，麻烦你跑一下，跑完把结果告诉我。"</p>
+
+  <p>这仅仅是一个<strong>意图</strong>，本身不产生任何后果。真正去 <code>fork</code>、去 <code>exec</code>、去等、去杀的，全是 harness。跑完之后，harness 把输出打包成一段叫 <strong><code>tool_result</code></strong> 的文字，塞进下一轮对话发回给模型——模型这才"看见"命令的输出。</p>
+
+  <div class="note">
+    <strong>所以本页有一条隐含的语法规则：所有动作的主语都是 harness，模型全程只是个提需求的甲方。</strong><br><br>
+    超时设多少、要不要杀、用什么信号杀、输出截断到多少字——<strong>这些决定权一个都不在模型手里。</strong>这就是 <a href="../foundations/f1-what-is-agent-harness.html">前置1</a> 里说的<strong>闸门思想</strong>：模型只产生意图，不产生效果；意图要变成效果，必须先穿过 harness 这道闸门。<br><br>
+    这套 <code>tool_use</code> → 真正执行 → <code>tool_result</code> 的循环具体长什么样（一次 API 请求里的 messages 数组、role 是什么、模型怎么"说"它要调工具），是 <a href="../foundations/f2-how-llm-is-called.html#toolcall">前置2 · LLM 怎么被调用</a> 那一节的主题。<strong>那页是理解本页的词汇表，读不顺就先去扫一眼再回来。</strong>
+  </div>
+
+  <h3>词 3：两个"壳"别搞混</h3>
+
+  <p>这一页会同时出现两个东西，中文里都容易被叫成"壳"，但它们完全不是一回事。先分清楚，后面省一半的力气：</p>
+
+  <div class="note">
+    <strong>harness</strong>＝你正在读的这层 TS / Rust 程序。<strong>本页所有动作的主语</strong>——它去起进程、去掐表、去发信号。<br><br>
+    <strong>shell</strong>＝操作系统里那个货真价实的 <code>/bin/bash</code> 进程。<strong>本页所有动作的宾语</strong>——它是被起、被等、被杀的那一个。<br><br>
+    后面会反复出现"持久 shell""每命令新 shell"——<strong>说的全是第二种</strong>（那个 <code>/bin/bash</code> 进程是一直留着复用，还是每条命令都新起一个用完就扔）。
+  </div>
+
+  <p>最后一句提醒：本页会贴不少 TypeScript 和 Rust 源码。<strong>不熟悉这两门语言也能读</strong>——每段代码后面都跟一段语法拆解，把里面出现的陌生写法（<code>async</code>、<code>Result&lt;T&gt;</code>、<code>?</code>、<code>trait</code>、闭包 <code>|x|</code>…）逐个翻成大白话。想系统过一遍语法，随时翻 <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · TS / Rust 语法速览</a>，或直接看它的<a href="../foundations/f3-reading-ts-rust-for-cpp.html#cheat">三列速查表</a>。</p>
+
+  <h3>先对一遍暗号：这一页需要的操作系统概念</h3>
+
+  <div class="note">
+    <strong>下面这些是本页唯一需要的 OS 背景，全是操作系统课上就有的老概念，快速过一遍免得后面卡住：</strong><br><br>
+    <strong>文件描述符（fd）0 / 1 / 2</strong>：一个进程刚起来就自带三个编号固定的描述符——<strong>0 = stdin（标准输入）、1 = stdout（标准输出）、2 = stderr（标准错误）</strong>。<strong>本页后面凡是看到光秃秃的一个数字 <code>1</code> 或 <code>2</code>，说的都是它们</strong>：<code>isatty(1)</code> 就是在问"1 号（也就是 stdout）这一头是不是接在终端上"，把 1 和 2 指向同一个文件，就是把 stdout 和 stderr 写到一块儿去。<br><br>
+    <strong>进程组（process group）</strong>：一堆相关进程共用一个 pgid。<code>killpg(pgid, sig)</code> 一发信号，整组一起收到。这是"一次干掉一整棵进程树"的内核级手段。<br><br>
+    <strong>组长（group leader）——记住它的那条性质</strong>：一个进程组的 pgid，就等于<strong>建组的那个进程自己的 pid</strong>。所以对组长来说 <strong>PID == PGID</strong>。<strong>本页后面好几处会直接把子进程的 pid 当成 pgid 传给 <code>killpg</code>——靠的全是这一条</strong>，看到的时候别以为是写错了。<br><br>
+    <strong>会话（session）与 session leader（会话首进程）</strong>：进程组之上还有一层，叫"会话"；一个会话里可以有多个进程组，并且可以挂一个<strong>控制终端</strong>（就是你的那个 tty）。<code>setsid()</code> 一口气干三件事：① 新建一个会话，让调用者成为这个会话的首进程——正式名字就叫 <strong>session leader（会话首进程）</strong>；② 顺带新建一个进程组，让它当<strong>组长</strong>（于是 PID == PGID）；③ <strong>脱离控制终端</strong>。<br>
+    <em>（本页后面英文的 "session leader" 和中文的"组长"会交替出现——它们指的就是 <code>setsid()</code> 之后这同一个进程的两个身份，看到哪个都别慌。）</em><br><br>
+    <strong><code>setsid()</code> 在这里的用途</strong>：让子进程不再被终端的 Ctrl+C 顺手带走，同时因为它成了组长，方便后面拿 pgid 整组回收。<br><br>
+    <strong>孤儿（orphan）</strong>：父进程先死，子进程还活着，被 init/systemd 领养——它会一直跑下去（那个"活了十天的 fake-logs.sh"就是它）。<br><br>
+    <strong>僵尸（zombie）</strong>：子进程已经死了，但父进程没 <code>wait()</code> 收尸，进程表里那条记录赖着不走。<br><br>
+    <strong>SIGTERM vs SIGKILL</strong>：SIGTERM(15) 是"请你自己收拾一下退出"，进程<strong>可以捕获它、也可以干脆无视它</strong>；SIGKILL(9) 是内核直接抹掉，不给任何机会。<strong>"SIGTERM 是可以被无视的"</strong>这一点，后面会变成一个很关键的坑。<br><br>
+    <strong>128 + signal 退出码约定</strong>：shell 界的老规矩——进程被信号 N 杀死时，对外报的退出码是 <code>128+N</code>。所以 SIGKILL(9) → <strong>137</strong>，SIGTERM(15) → <strong>143</strong>。后面满屏的 137、143、124 都是这个约定的产物。
+  </div>
+
+  <h3>一条命令背后是一棵树，不是一个进程</h3>
+
+  <p>这是整页的核心直觉。模型说"跑 <code>npm test</code>"，看上去只是起了一个进程，实际起来的是一棵树：</p>
+
+  <figure>
+    <svg viewBox="0 0 780 292" role="img" aria-label="一条 bash 命令背后的进程树，以及只杀 bash 会留下孤儿">
+      <defs>
+        <marker id="q7t" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <rect class="box-hi" x="300" y="16" width="180" height="36" rx="6"/>
+      <text class="lbl-hi" x="390" y="39" text-anchor="middle">harness 主进程（node / rust）</text>
+
+      <g class="arrow">
+        <path d="M390 52 L390 78" marker-end="url(#q7t)"/>
+        <path d="M360 116 L235 146" marker-end="url(#q7t)"/>
+        <path d="M420 116 L545 146" marker-end="url(#q7t)"/>
+        <path d="M200 184 L135 210" marker-end="url(#q7t)"/>
+        <path d="M250 184 L275 210" marker-end="url(#q7t)"/>
+      </g>
+
+      <rect class="box" x="300" y="80" width="180" height="36" rx="6"/>
+      <text class="lbl" x="390" y="103" text-anchor="middle">bash -c "npm test"  ← 你杀的是它</text>
+
+      <rect class="box" x="150" y="148" width="150" height="36" rx="6"/>
+      <text class="lbl" x="225" y="171" text-anchor="middle">npm</text>
+
+      <rect class="box" x="480" y="148" width="160" height="36" rx="6"/>
+      <text class="lbl" x="560" y="171" text-anchor="middle">sleep 30 &amp;（后台）</text>
+
+      <rect class="box" x="60" y="212" width="150" height="36" rx="6"/>
+      <text class="lbl" x="135" y="235" text-anchor="middle">node jest</text>
+
+      <rect class="box" x="222" y="212" width="150" height="36" rx="6"/>
+      <text class="lbl" x="297" y="235" text-anchor="middle">esbuild worker ×4</text>
+
+      <text class="cap" x="20" y="278">只 kill(bash_pid, SIGKILL)：下面这些全部变孤儿，继续跑、继续攥着输出用的 fd 不放。所以两个项目都必须"整棵树一起收"。</text>
+    </svg>
+    <figcaption>模型说了一条命令，操作系统里长出来的是一棵进程树——过程管控的全部难点都在这张图里</figcaption>
+  </figure>
+
+  <p><strong>请把这张图记在脑子里。</strong>本页后面每一个看起来"多此一举"的设计——为什么杀完还要再杀一次、为什么进程明明退了还要补一刀——回到这张图上看，全都会变得理所当然。</p>
+
+  <div class="key">
+    <span class="l">一句话回答</span>
+    <strong><span class="tag tag-cc">ClaudeCode</span> = 每条命令新起一个 <code>bash -c</code>，默认 120s 超时，超时优先"不杀、转后台"；真要杀的时候，在用户态遍历整棵进程树，一律 SIGKILL。</strong>
+    <strong><span class="tag tag-cx">Codex</span> = 老路径同样是一次性 <code>bash -c</code>，但默认超时短到 10s——用这个短到离谱的默认值逼你别拿 shell 跑长任务、改用一个叫 <code>unified_exec</code> 的常驻终端会话；杀的时候让内核按进程组整组杀，SIGTERM→50ms 宽限→SIGKILL 三段升级。</strong>
+    哲学差异一句话：CC 把每条命令当"一次性、写盘、可以转后台的任务"；Codex 用极短超时把长任务从 shell 里挤出去，逼模型改用持久终端。
+    <br><br>
+    <strong>这个框跟后面那张表一样，是路标，不是考卷。</strong>里头蹦出来的 <code>unified_exec</code> 这个词，<strong>现在完全不用懂</strong>——先记成"<em>一个一直开着、不关的终端会话</em>"就足够了。下一节会从 REPL 和 PTY 讲起，把它是什么、为什么非它不可，从头讲透。<strong>看不懂就直接往下读。</strong>
+  </div>
+
+  <h2>两套执行模型，一张图看清</h2>
+
+  <p>先看"一条命令的一生"在两个项目里分别长什么样。ClaudeCode 只有一条路：新起 bash、直写文件、结束后回读 cwd。Codex 有两条路，走哪条取决于当前模型的能力档位：老模型走一次性 exec，新模型走 <code>unified_exec</code>——一个常驻的<strong>伪终端（PTY）</strong>进程池。</p>
+
+  <p>这里蹦出来两个词，先解释掉，否则下面那张图看不懂。</p>
+
+  <div class="note">
+    <strong>REPL 是什么？</strong>全称 <strong>Read-Eval-Print Loop</strong>，"读取-求值-打印循环"。说人话就是 <code>python -i</code>、<code>node</code>、<code>psql</code>、<code>gdb</code> 这种<strong>你敲一行、它立刻算一行、回你一行、然后接着等你敲下一行</strong>的交互式命令行。它和"跑一条命令等它结束"最大的区别是：<strong>它不会结束</strong>，它就坐在那儿等你。<br><br>
+
+    <strong>PTY（pseudo-terminal，伪终端）是什么？</strong>普通的 <code>pipe</code>（管道）只是一根字节水管，而 PTY 是内核伪造出来的一个<strong>"假终端设备"</strong>：程序会以为自己正被一个真人坐在终端前面用着——于是它会打开行编辑、会输出彩色、会正常显示交互提示符、会把 Ctrl+C 当成 SIGINT 来处理。<br><br>
+
+    很多程序会<strong>主动检测</strong>自己的 stdout 是不是一个终端（<code>isatty(1)</code> 就是干这个的——括号里那个 <code>1</code> 就是 stdout 的 fd 编号，见上面的暗号框），然后表现得完全不同。这就是为什么 <code>python -i</code> 直接跑会给你一个漂亮的 <code>&gt;&gt;&gt;</code> 提示符，而 <code>echo x | python -i</code> 的行为却很怪。<code>ssh</code>、<code>vim</code>、<code>top</code> 也都是一样——<strong>没有 PTY 它们就不正常工作。</strong><br><br>
+
+    <strong>结论（记住这一句就够了）：要让模型能真正"用"一个 REPL，就必须给它一个 PTY，光给管道不行。</strong>Codex 的 <code>unified_exec</code>——就是刚才那个框里让你先记住的词——干的就是这件事。
+  </div>
+
+  <figure>
+    <svg viewBox="0 0 780 292" role="img" aria-label="ClaudeCode 单路径与 Codex 双路径执行模型对比">
+      <defs>
+        <marker id="q7a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <text class="lbl-cc" x="20" y="26">ClaudeCode — 只有一条路：每命令新 shell</text>
+      <g class="arrow">
+        <path d="M150 62 L182 62" marker-end="url(#q7a)"/>
+        <path d="M330 62 L362 62" marker-end="url(#q7a)"/>
+        <path d="M540 62 L572 62" marker-end="url(#q7a)"/>
+      </g>
+      <rect class="box-cc" x="20" y="42" width="130" height="42" rx="6"/>
+      <text class="lbl-cc" x="85" y="60" text-anchor="middle"><tspan x="85">模型命令</tspan><tspan x="85" dy="15">timeout 120s</tspan></text>
+
+      <rect class="box-cc" x="184" y="42" width="146" height="42" rx="6"/>
+      <text class="lbl-cc" x="257" y="60" text-anchor="middle"><tspan x="257">spawn bash -c</tspan><tspan x="257" dy="15">detached · 新进程组</tspan></text>
+
+      <rect class="box" x="364" y="42" width="176" height="42" rx="6"/>
+      <text class="lbl" x="452" y="60" text-anchor="middle"><tspan x="452">stdout+stderr 合并</tspan><tspan x="452" dy="15">同一文件 fd（O_APPEND）</tspan></text>
+
+      <rect class="box" x="574" y="42" width="188" height="42" rx="6"/>
+      <text class="lbl" x="668" y="60" text-anchor="middle"><tspan x="668">结束：pwd -P 写盘</tspan><tspan x="668" dy="15">回读 setCwd（伪持久）</tspan></text>
+
+      <line class="arrow dashed" x1="20" y1="112" x2="762" y2="112"/>
+
+      <text class="lbl-cx" x="20" y="142">Codex — 两条路：模型能力决定走哪条</text>
+
+      <rect class="box-cx" x="20" y="158" width="130" height="42" rx="6"/>
+      <text class="lbl-cx" x="85" y="176" text-anchor="middle"><tspan x="85">模型命令</tspan><tspan x="85" dy="15">build_tool_router</tspan></text>
+
+      <g class="arrow">
+        <path d="M152 172 L196 172" marker-end="url(#q7a)"/>
+        <path d="M152 186 L196 236" marker-end="url(#q7a)"/>
+        <path d="M470 179 L512 179" marker-end="url(#q7a)"/>
+        <path d="M470 243 L512 243" marker-end="url(#q7a)"/>
+      </g>
+
+      <rect class="box" x="198" y="152" width="272" height="42" rx="6"/>
+      <text class="lbl" x="334" y="170" text-anchor="middle"><tspan x="334">老路径 一次性 exec：spawn bash -c</tspan><tspan x="334" dy="15">setsid · 默认超时 10s</tspan></text>
+      <rect class="box-hi" x="514" y="152" width="248" height="42" rx="6"/>
+      <text class="lbl-hi" x="638" y="170" text-anchor="middle"><tspan x="638">超时即杀，报退出码 124</tspan><tspan x="638" dy="15">短超时逼你别用 shell 跑长活</tspan></text>
+
+      <rect class="box-cx" x="198" y="222" width="272" height="42" rx="6"/>
+      <text class="lbl-cx" x="334" y="240" text-anchor="middle"><tspan x="334">unified_exec 持久 PTY 会话</tspan><tspan x="334" dy="15">进程池 ≤64 · 终端超时 300s</tspan></text>
+      <rect class="box-cx" x="514" y="222" width="248" height="42" rx="6"/>
+      <text class="lbl-cx" x="638" y="240" text-anchor="middle"><tspan x="638">write_stdin 复用同一会话</tspan><tspan x="638" dy="15">REPL / ssh / python -i</tspan></text>
+    </svg>
+    <figcaption>CC 每命令新 shell（没有常驻会话）；Codex 用极短超时把长任务推向持久 PTY 池</figcaption>
+  </figure>
+
+  <h3>一张路标表（现在只要扫一眼）</h3>
+
+  <p class="note"><strong>这张表是路标，不是考卷。</strong>它全用大白话写，不出现任何还没解释过的词——目的只是先建立一个"这两家大方向不同"的印象。<strong>每一格后面都会展开讲透，现在看不懂就直接往下读，读完再回来对照。</strong></p>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>一条命令的一生</th><th>ClaudeCode (TypeScript)</th><th>Codex (Rust)</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>怎么起</td><td>每条命令新起一个 bash，用完就扔</td><td>老路径也是新起一个 bash 用完就扔；新路径给模型一个<strong>常驻终端</strong>，可以反复对话</td></tr>
+        <tr><td>等多久算超时</td><td><strong>120 秒</strong>（模型可申请，最多 600 秒）</td><td><strong>10 秒</strong>（常驻终端另算，300 秒）</td></tr>
+        <tr><td>超时了怎么办</td><td>优先<strong>不杀</strong>，把它转到后台接着跑</td><td><strong>直接杀掉</strong>，告诉模型"超时了"</td></tr>
+        <tr><td>动手杀的时候多狠</td><td>一步到位，直接强杀（不给清理机会）</td><td>先礼后兵：先请它自己退，50 毫秒不退再强杀</td></tr>
+        <tr><td>怎么保证连子子孙孙一起杀干净</td><td>在<strong>用户态</strong>遍历整棵进程树，一个一个杀</td><td>让<strong>内核</strong>按"进程组"整组一次杀光</td></tr>
+        <tr><td>命令的输出往哪儿放</td><td>stdout 和 stderr <strong>合并</strong>写进同一个文件</td><td>stdout 和 stderr <strong>分开</strong>收，另外再合成一份给模型看</td></tr>
+        <tr><td>用户按 Ctrl+C 插话</td><td>不杀，转后台，让模型继续看它的输出</td><td>层层加压，最终一定把它收干净</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2><span class="tag tag-cc">ClaudeCode</span>：每命令新 shell + 伪持久 cwd</h2>
+
+  <h3>执行入口：函数头注释就把设计意图写明了</h3>
+  <p>模型发来的 bash 请求，最终落到 <code>BashTool</code>（bash 这个工具的实现文件）里调 <code>exec(command, abortController.signal, 'bash', {...})</code>（<code>BashTool.tsx:881</code>），实现在 <code>Shell.ts:181</code>。函数头注释写得很直白——<strong>每次执行都新起一个 shell 进程</strong>：</p>
+  <pre><code>// src/utils/Shell.ts:177-180
+/**
+ * Execute a shell command using the environment snapshot
+ * Creates a new shell process for each command execution
+ */
+export async function exec(command, abortSignal, shellType, options?)</code></pre>
+  <span class="src">src/utils/Shell.ts:177-181 · src/tools/BashTool/BashTool.tsx:881</span>
+  <p class="note"><strong>这几个写法怎么读：</strong><code>async function</code> 是"结果晚点才有"的函数——调用它<strong>立刻</strong>返回一个占位凭据，真正的结果之后才填进去；调用方在这个凭据上写 <code>await</code>，意思是"在这儿等它填好，等的期间别占着线程干等"。<code>options?</code> 后面那个问号表示这个参数可以不传（≈ 默认参数）。<code>abortSignal</code> 是一个<strong>"取消令牌"</strong>：一个共享的开关，谁都可以在上面挂一个回调，开关一被拨动，所有挂着的人都知道该收手了。</p>
+
+  <p><strong>没有常驻 shell。</strong>别被 <code>getShellConfig</code> 的 memoize（缓存）骗了——它缓存的只是"shell 可执行文件在哪"这个<strong>路径探测结果</strong>（<code>Shell.ts:146</code>），不是进程本身。</p>
+
+  <div class="note">
+    <strong>先把 <code>provider</code> 这个词说清楚，否则下面那段 spawn 代码里会突然冒出一个没头没脑的 <code>provider.detached</code>。</strong><br><br>
+    CC 要起的 shell 不止一种：<code>bash</code>、<code>zsh</code>、Windows 上的 PowerShell……<strong>每一种"该怎么起"的细节都不一样</strong>——可执行文件叫什么、参数怎么拼（<code>-c</code> 还是 <code>-lc</code>）、要不要另开一个进程组、命令末尾要不要偷偷拼一句"把当前目录写到文件里"。<br><br>
+    CC 的做法是：<strong>把"某一种 shell 该怎么起"的这一整套参数，打包成一个对象，叫 provider（直译"供应方"——起这种 shell 需要的东西，全由它供应）。</strong>bash 那一份就写在 <code>bashProvider.ts</code> 里，别的 shell 各有各的一份。<code>exec()</code> 自己不关心你用的是哪种 shell，它只管从当前这个 provider 上取字段：<code>provider.detached</code>、<code>provider.shellArgs</code>……<br><br>
+    <strong>一句话：provider 就是一张"按 shell 类型分好行"的参数表，用哪种 shell 就查哪一行。</strong>本页只关心 bash 这一行。
+  </div>
+
+  <p>有了这个词，spawn 的确切参数就能读了：</p>
+  <pre><code>// src/utils/Shell.ts:316-337
+const childProcess = spawn(spawnBinary, shellArgs, {
+  env: { ...subprocessEnv(), SHELL: binShell, GIT_EDITOR: 'true', CLAUDECODE: '1', ...envOverrides },
+  cwd,
+  stdio: usePipeMode
+    ? ['pipe', 'pipe', 'pipe']                     // pipe 模式：三条独立管道
+    : ['pipe', outputHandle?.fd, outputHandle?.fd], // file 模式（bash 工具走这条）：stdout+stderr 指向同一个文件 fd
+  // Don't pass the signal - we'll handle termination ourselves with tree-kill
+  detached: provider.detached,                      // bash provider = true → 新进程组
+  windowsHide: true,
+})</code></pre>
+  <span class="src">src/utils/Shell.ts:316-337</span>
+
+  <p class="note"><strong>这段代码怎么读：</strong>Node 的 <code>spawn()</code> 就是 <code>fork() + execve()</code> 的封装，第三个参数那个大括号是一个"选项结构体"（JS 里叫对象字面量，就是一个字段名到值的字典，作用相当于一个填好的 struct）。<code>stdio</code> 那个三元素数组，对应的正是 fd 0/1/2（还记得吧：0=stdin、1=stdout、2=stderr）分别接到哪儿：写 <code>'pipe'</code> 就是给它一根管道，写一个数字 fd 就是"把子进程的这个描述符直接 dup 到这个已打开的文件上"。<strong>关键就在这一行——file 模式下 1 和 2 填的是同一个 fd，所以 stdout 和 stderr 从内核层面就被焊死在一个文件里了。</strong><code>?.</code> 是"空安全取成员"（对象为 null 时不炸，直接给 undefined），<code>...x</code> 是展开（把另一个对象的字段一条条摊平抄进来）。<code>cond ? a : b</code> 就是三目运算符，跟 C++ 一模一样。</p>
+
+  <p><strong>那 <code>usePipeMode</code> 这个开关是谁在拨？</strong>一行代码就定了：</p>
+  <pre><code>// src/utils/Shell.ts:281-284
+// When onStdout is provided, use pipe mode: stdout flows through
+// StreamWrapper → TaskOutput in-memory buffer instead of a file fd.
+// This lets callers receive real-time stdout callbacks.
+const usePipeMode = !!onStdout</code></pre>
+  <span class="src">src/utils/Shell.ts:174,281-284</span>
+
+  <p class="note"><strong>那个 <code>!!</code> 是什么鬼？</strong>——是的，就是<strong>连着取两次逻辑非</strong>。它是 JS 里"把任意值转成一个干干净净的 <code>bool</code>"的惯用写法，等价于 C++ 的 <code>static_cast&lt;bool&gt;(x)</code>。<br><br>
+  为什么需要它？因为 JS 里<strong>任何值都能直接拿来当条件用</strong>（行话叫 truthy / falsy）：<code>undefined</code>、<code>null</code>、<code>0</code>、<code>""</code>、<code>NaN</code>、<code>false</code> 这六个是 <strong>falsy</strong>（当 false 用），<strong>其它一切都是 truthy</strong>——任何函数、任何对象，哪怕是空对象空数组，都算真。<br><br>
+  而 <code>onStdout</code> 是 <code>ExecOptions</code> 里的一个<strong>可选回调字段</strong>（<code>Shell.ts:174</code>）：调用方传了，它就是个函数（truthy）；没传，它就是 <code>undefined</code>（falsy）。取一次非，得到"没传吗"；再取一次非，翻回"传了吗"。<strong>所以 <code>!!onStdout</code> 整行读作一句大白话："调用方到底传没传 onStdout 这个回调？"</strong></p>
+
+  <p>这个开关意味着什么：传了 <code>onStdout</code>，就说明这个调用方想<strong>实时地、一块一块地</strong>拿到 stdout（看注释：<em>"This lets callers receive real-time stdout callbacks"</em>），那就必须走管道、让数据流经 JS；没传，就走 file 模式，让子进程<strong>直接往文件 fd 里写、全程不惊动 JS</strong>。<strong>我们这一页关心的 bash 工具走的是后者（file 模式）</strong>——这一点后面讲"转后台"时非常关键，记一下。</p>
+
+  <p>另外注意 spawn 代码里那行注释：<em>刻意不把 AbortSignal 传给 spawn</em>——Node 原生支持传 signal 自动杀进程，但它们不用，终止完全自己用 tree-kill 处理（下面「杀进程」一节展开原因）。拼给 bash 的 <code>shellArgs</code> 同样来自 provider（就是刚才那张参数表里 bash 那一行）：<code>['-c', ...(skipLoginShell?[]:['-l']), commandString]</code>（<code>bashProvider.ts:200-206</code>）——已经有环境快照就用 <code>-c</code>，否则 <code>-lc</code> 走一遍登录 shell 的初始化。</p>
+
+  <h3>"伪持久化"：cwd 靠临时文件回写</h3>
+  <p>既然每条命令都是一个全新的 bash，<code>cd foo</code> 为什么还能被下一条命令记住？答案不是常驻会话，而是<strong>每次把最终 cwd 写盘、下次读回来</strong>。每条命令末尾都被悄悄拼上一句 <code>pwd -P &gt;| $cwdFilePath</code>（<code>bashProvider.ts:186</code>）；命令结束后 harness 主进程 <code>readFileSync</code> 这个文件、和上次的 cwd 比对、调 <code>setCwd</code>（<code>Shell.ts:395-410</code>）。环境变量则靠一份 session 快照文件，每次 <code>source</code> 一遍（<code>bashProvider.ts:161-173</code>）。<strong>说白了就是手动把 shell 的一小部分状态存下来、下次再摆回去</strong>——够用，但也就仅限 cwd 和 env 这两样，真正的交互式会话（比如你想跑 <code>python -i</code> 然后连着敲几行）它做不到。</p>
+
+  <h3>超时的确切数值</h3>
+  <p>有两个"默认值"特别容易混：<code>exec()</code> 自己的兜底默认，和 BashTool 实际传进去的默认。</p>
+  <pre><code>// src/utils/Shell.ts:44
+const DEFAULT_TIMEOUT = 30 * 60 * 1000   // 30 分钟——exec() 的兜底默认，给非 BashTool 的调用方用
+
+// src/utils/timeouts.ts:2-3  —— BashTool 实际用的
+const DEFAULT_TIMEOUT_MS = 120_000       // 2 minutes
+const MAX_TIMEOUT_MS = 600_000           // 10 minutes</code></pre>
+  <span class="src">src/utils/Shell.ts:44 · src/utils/timeouts.ts:2-3 · BashTool.tsx:860,229</span>
+  <p class="note"><strong>顺手认两个写法：</strong><code>const</code> 就是常量声明；<code>120_000</code> 里的下划线只是数字分隔符，纯粹为了让人一眼看清有几个零，编译器直接无视它。</p>
+  <p>BashTool 传的是 <code>getDefaultTimeoutMs()</code>（<code>BashTool.tsx:860</code>），落到 <code>timeouts.ts</code> 的 <strong>120s 默认、600s 上限</strong>。可以用 <code>BASH_DEFAULT_TIMEOUT_MS</code> / <code>BASH_MAX_TIMEOUT_MS</code> 两个环境变量覆盖（<code>timeouts.ts:12-38</code>）。模型也能在工具调用的 <code>timeout</code> 参数里自己报一个超时，但这个值会被<strong>钳进合法区间</strong>再用——源码里的动词是 <code>clamp</code>（"夹住"：小于下限就按下限算，大于上限就按上限算），这里夹的上界就是 <code>getMaxTimeoutMs()</code>（<code>BashTool.tsx:229</code>）。<strong>所以模型最多只能"申请"，超时到底是多少，harness 说了算——这又是闸门思想的一次体现。</strong></p>
+
+  <h3>杀进程：tree-kill，一律 SIGKILL</h3>
+  <p>超时和中断的核心逻辑在 <code>ShellCommand.ts</code>——这个类包着一个已经起好的子进程，负责它的定时器、信号、状态机。定时器在构造时就装好，超时回调先判断能不能转后台，不能才杀：</p>
+  <pre><code>// src/utils/ShellCommand.ts:275-279
+this.#timeoutId = setTimeout(ShellCommandImpl.#handleTimeout, this.#timeout, this)
+
+// #doKill —— 不管调用方传什么 code，实际都用 tree-kill 发 SIGKILL（ShellCommand.ts:337-343）
+#doKill(code?: number): void {
+  this.#status = 'killed'
+  if (this.#childProcess.pid) {
+    treeKill(this.#childProcess.pid, 'SIGKILL')   // 遍历进程树，杀掉所有子孙
+  }
+  this.#resolveExitCode(code ?? SIGKILL)
+}</code></pre>
+  <span class="src">src/utils/ShellCommand.ts:275-279,337-343</span>
+  <p class="note"><strong>这段代码怎么读：</strong>字段和方法名前面那个 <code>#</code> 是 JS 的<strong>真私有成员</strong>标记，读作 <code>private:</code>（跟 C++ 的 <code>private</code> 一样，外部真的访问不到）。<code>setTimeout(fn, ms, arg)</code> = "ms 毫秒后回调 <code>fn(arg)</code>"；JS 是单线程的事件循环，回调只会在主线程空闲时被叫起来，所以这里不涉及任何加锁。<code>a ?? b</code> 是"a 是 null/undefined 就取 b"，一个默认值写法。<code>#resolveExitCode</code> 做的是：<strong>给这条命令的那个"结果占位凭据"填上值</strong>——一填上，之前 <code>await</code> 在那儿等结果的代码就醒过来继续跑。</p>
+
+  <p><code>tree-kill</code> 是个 npm 小包（<code>package.json:82</code> 里写着 <code>"tree-kill": "*"</code>），POSIX 下的实现是：<strong>调 <code>ps</code> 命令递归找出所有子孙 PID，再一个一个 kill</strong>。<em>纯用户态遍历</em>，不走内核进程组——记住这一点，它是后面和 Codex 对比时最大的分野。</p>
+  <p>那为什么不直接 <code>killpg</code> 一发了事？因为 CC 要区分不同场景、回给模型不同的退出码。退出码都遵循前面说的 128+signal 约定（<code>ShellCommand.ts:49-50</code>）：</p>
+  <div class="tw">
+    <table>
+      <thead><tr><th>场景</th><th>退出码</th><th>位置</th></tr></thead>
+      <tbody>
+        <tr><td>SIGKILL（tree-kill 强杀）</td><td><code>137</code>（128+9）</td><td>ShellCommand.ts:49</td></tr>
+        <tr><td>SIGTERM</td><td><code>143</code>（128+15）</td><td>ShellCommand.ts:50</td></tr>
+        <tr><td>SIGTERM 后正常退出</td><td><code>144</code></td><td>ShellCommand.ts:200</td></tr>
+        <tr><td>还没开始执行就被中止</td><td><code>145</code></td><td>ShellCommand.ts:420</td></tr>
+        <tr><td>spawn 本身失败</td><td><code>126</code></td><td>Shell.ts:438</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>一个精妙细节：监听 <code>exit</code> 而不是 <code>close</code></h3>
+  <p>Node 的子进程对象会发两种"我结束了"事件：<code>exit</code>（进程本身退出了）和 <code>close</code>（进程退出<em>并且</em>它的所有 stdio 流都关闭了）。选错一个，整个 agent 会莫名其妙卡住。源码注释解释得很清楚：</p>
+  <pre><code>// src/utils/ShellCommand.ts:269-272
+// Use 'exit' not 'close': 'close' waits for stdio to close, which includes
+// grandchild processes that inherit file descriptors (e.g. `sleep 30 &amp;`).
+// 'exit' fires when the shell itself exits, returning control immediately.
+this.#childProcess.once('exit', this.#exitHandler.bind(this))</code></pre>
+  <span class="src">src/utils/ShellCommand.ts:269-272</span>
+  <p class="note"><strong>两个写法：</strong><code>.once('exit', cb)</code> 就是注册一个只触发一次的回调（事件监听）。<code>.bind(this)</code> 是<strong>把"这个成员函数"和"它属于哪个对象"捆成一个可以直接调用的整体</strong>——因为回调是过一会儿才被别人叫起来的，到那时函数里那个 <code>this</code> 已经不知道该指向谁了，所以要提前把对象一起绑上。</p>
+  <p>为什么这事这么要命？回到前面那张进程树图：<code>sleep 30 &amp;</code> 那个孙进程<strong>继承了 bash 的 stdout fd</strong>。bash 早退出了，但只要孙进程还攥着那个 fd 不放，管道就没关，<code>close</code> 就不会触发——你的 agent 就要在这儿干等 30 秒。改听 <code>exit</code>：<strong>bash 本体一退出，立刻交还控制权，不管孙子还在不在。</strong>（后面会看到 Codex 用完全不同的手段解决了同一个问题——这是两个项目独立长出的同一条经验。）</p>
+
+  <h3>输出捕获：合并进单文件 + 轮询 tail</h3>
+  <p>file 模式下 stdout 和 stderr 指向<strong>同一个文件 fd</strong>。这不是偷懒，是在借内核的力：POSIX <code>O_APPEND</code> 让每次 write 变成原子的"seek 到末尾 + 写"，于是两条流的内容会按真实时间顺序天然交错、且绝不会互相撕裂半行。打开文件的 flag 是 <code>O_WRONLY|O_CREAT|O_APPEND|O_NOFOLLOW</code>（<code>Shell.ts:289-298</code>）。</p>
+
+  <div class="note">
+    <strong>那个 <code>O_NOFOLLOW</code> 是在防谁？——先解释"沙箱"这个词。</strong><br><br>
+    <strong>沙箱（sandbox）</strong>＝一个由操作系统看守的<strong>盒子</strong>。harness 跑模型给的命令时，往往不是让它在你机器上裸奔，而是把它整个关进这个盒子里：<strong>只准读写指定的几个目录</strong>（比如只准碰当前项目）、<strong>可能还完全禁网</strong>。注意它和"允许/禁止"不是一回事——不是拦下某个动作，而是<strong>换一个四面有墙的环境去执行</strong>，墙由内核来守。（一句话定义见 <a href="../foundations/f2-how-llm-is-called.html#sandbox">前置2 · 沙箱那一节</a>；<strong>两个项目具体怎么造这个盒子</strong>——macOS 的 Seatbelt、Linux 的 Landlock——是 <a href="q8-sandbox-runtime.html">q8 · 沙箱运行时</a> 一整页的主题。）<br><br>
+    <strong>想通这一点，<code>O_NOFOLLOW</code> 的动机就自明了：</strong>沙箱里跑的是<em>模型生成的、不完全可信的</em>命令。假如它在 harness 即将写入的那个输出文件路径上，<strong>预先放一个符号链接</strong>，指向 <code>~/.ssh/authorized_keys</code> 这种盒子外面的地方——而 harness 傻乎乎地 <code>open()</code> 跟着链接走了，那就等于 harness <strong>亲手替沙箱里的进程越狱写了一个它本来碰不到的文件</strong>。<code>O_NOFOLLOW</code> 的作用就是一句话：<strong>这条路径要是个符号链接，open 直接失败。</strong>源码注释写得很直接：<em>"SECURITY: O_NOFOLLOW prevents symlink-following attacks from the sandbox."</em>
+  </div>
+
+  <p>进度更新也不走流，而是<strong>定期去读文件尾部</strong>（tail 轮询）。递给模型的输出另有字符上限：</p>
+  <pre><code>// src/utils/shell/outputLimits.ts
+export const BASH_MAX_OUTPUT_UPPER_LIMIT = 150_000
+export const BASH_MAX_OUTPUT_DEFAULT = 30_000   // 可用 BASH_MAX_OUTPUT_LENGTH 覆盖
+
+// src/utils/task/diskOutput.ts:30-31  —— 磁盘上的硬上限
+const MAX_TASK_OUTPUT_BYTES = 5 * 1024 * 1024 * 1024   // 5GB，超了写 [output truncated: exceeded 5GB disk cap]</code></pre>
+  <span class="src">src/utils/shell/outputLimits.ts · src/utils/task/diskOutput.ts:30-31</span>
+  <p>注意这两个数字<strong>目的完全不同</strong>：30k 字符是"别撑爆模型的 <a href="../foundations/f2-how-llm-is-called.html#maxtokens">context window</a>"（模型一次能读进去的文字量有个硬上限，超了就塞不下），5GB 是"别把用户的硬盘写满"。截断这件事本身还有一整页可讲，见 <a href="q3-long-output.html">q3 · 超长输出怎么处理</a>。</p>
+
+  <h3>后台任务：LocalShellTask 框架</h3>
+  <p>先解释一下"转后台"在这里是什么意思：<strong>harness 不再阻塞等这条命令，而是给它发一个 taskId、让它自己接着跑，同时立刻把控制权还给模型</strong>——模型可以先干别的，之后再来查这个 task 的输出。承载这件事的是 <code>LocalShellTask</code>（CC 里"一个后台 shell 任务"的对象）。有三种进后台的方式：</p>
+  <ol>
+    <li><strong>模型显式要求</strong>：工具参数里传 <code>run_in_background: true</code> → 立刻 <code>spawnBackgroundTask()</code>，同步返回 taskId（<code>BashTool.tsx:989-1003</code>）。</li>
+    <li><strong>超时自动转后台</strong>（非 sleep 类命令）：<code>shellCommand.onTimeout(...)</code> → <code>startBackgrounding(...)</code>（<code>BashTool.tsx:966-971</code>）。<strong>这就是 CC "超时优先不杀"的落点。</strong></li>
+    <li><strong>"助手模式"下的 15 秒阻塞预算</strong>，超了强制转后台——这个要单独说两句。</li>
+  </ol>
+
+  <div class="note">
+    <strong>什么是"助手模式"？源码里那个 KAIROS 又是什么？</strong>（这词在源码里到处都是，但它其实<strong>没那么重要</strong>，两句话讲完。）<br><br>
+    <strong>KAIROS 是 CC 源码里一个 feature flag（功能开关）的代号</strong>——你会在 <code>src/tools.ts</code>、<code>src/commands.ts</code> 里看到一堆 <code>feature('KAIROS')</code> 的判断，它统一控制着一整套"助手"功能（主动给用户推通知、派子 agent、REPL bridge 等等）。<strong>它就是个内部代号，你完全不用记住这个名字。</strong><br><br>
+    而"助手模式"本身是由一个环境变量打开的：<code>CLAUDE_CODE_ASSISTANT_MODE=1</code>（<code>src/assistant/index.ts:1-10</code>）。<br><br>
+    <strong>你真正要理解的是它对应的那个场景：</strong>这时候 CC 不是坐在你终端里、等你一句一句敲字的交互式工具，而是一个<strong>常驻的、随时要保持响应的助手</strong>（比如它得随时能接住新消息、能去协调别的子任务）。<strong>那它就绝不能让一条 bash 命令把主 agent 死死阻塞住。</strong>于是有了这 15 秒的"阻塞预算"：超过 15 秒还没跑完，不管三七二十一，先转后台，让主 agent 腾出手来。命令本身继续跑，一点没浪费。
+  </div>
+
+  <pre><code>// src/tools/BashTool/BashTool.tsx:57
+const ASSISTANT_BLOCKING_BUDGET_MS = 15_000;
+
+// BashTool.tsx:977 —— 确切的触发条件
+if (feature('KAIROS') &amp;&amp; getKairosActive() &amp;&amp; isMainThread
+    &amp;&amp; !isBackgroundTasksDisabled &amp;&amp; run_in_background !== true) {
+  setTimeout(() =&gt; {
+    if (shellCommand.status === 'running' &amp;&amp; backgroundShellId === undefined) {
+      assistantAutoBackgrounded = true;
+      startBackgrounding('tengu_bash_command_assistant_auto_backgrounded');
+    }
+  }, ASSISTANT_BLOCKING_BUDGET_MS).unref();
+}
+
+// BashTool.tsx:610 —— 转后台时塞回给模型的原文
+`Command exceeded the assistant-mode blocking budget (${ASSISTANT_BLOCKING_BUDGET_MS/1000}s) and was moved to the background...`</code></pre>
+  <span class="src">src/tools/BashTool/BashTool.tsx:57,610,974-983 · src/assistant/index.ts:1-10 · src/bootstrap/state.ts:1085</span>
+  <p class="note"><strong>这段代码怎么读：</strong>反引号包起来的是 JS 的模板字符串，<code>${expr}</code> 会就地求值、把结果拼进字符串里（跟 <code>printf</code> 里 <code>%s</code> 那种占位符是一个作用，只不过值直接写在坑里）。<code>() =&gt; {...}</code> 是箭头函数，也就是 lambda（<code>[&amp;](){...}</code>），它自动按引用捕获外层变量。末尾那个 <code>.unref()</code> 是 Node 特有的小机关：<strong>"这个定时器不算数，别因为它还没到期就赖着不让进程退出"</strong>——最接近的感觉是一个 detached 线程不会拦着 main 返回。<br><br>还有一点值得注意：那段英文最终是<strong>作为 <code>tool_result</code> 发回给模型看的</strong>——<strong>harness 跟模型之间所有的"沟通"，本质都是往对话里塞几句英文句子</strong>。这个观察后面还会再出现一次。</p>
+
+  <p>转后台之后会发生什么（<code>ShellCommand.ts:349-366</code>）：还记得前面说 bash 工具走的是 <strong>file 模式</strong>吗？这里就是它的回报——子进程继续<strong>直接往文件 fd 里写，全程没有一行 JS 参与</strong>（内核直连，效率极高，但也意味着 harness 完全看不见它写了多少）。前台超时定时器被清掉；于是必须另起一个<strong>磁盘大小看门狗</strong>，每 5 秒 <code>stat</code> 一次文件，超 5GB 直接 SIGKILL：</p>
+  <pre><code>// src/utils/ShellCommand.ts:54
+const SIZE_WATCHDOG_INTERVAL_MS = 5_000
+
+// ShellCommand.ts:355-358 的注释
+// File mode: child writes directly to the fd with no JS involvement.
+// ... watch file size to prevent a stuck append loop from filling the disk (768GB incident).</code></pre>
+  <span class="src">src/utils/ShellCommand.ts:54,349-366</span>
+  <p>括号里那个 <em>768GB incident</em> 就是本页开头说的事故：某条命令陷入了死循环式的追加写，因为没人在看，硬生生写了 768GB。<strong>这行注释是整份源码里最有价值的东西之一——它告诉你这个看门狗不是设计出来的，是被现实教出来的。</strong></p>
+
+  <p><code>LocalShellTask.tsx</code> 里还有第二个看门狗，<strong>专门抓"卡在交互提示"</strong>（行 24-38）。回想开头那个场景：命令弹了个 <code>Are you sure? (y/n)</code>，而模型没有键盘——如果没人管，这个后台任务就会永远挂着。</p>
+  <pre><code>// src/tools/BashTool/LocalShellTask.tsx:24-38
+const STALL_CHECK_INTERVAL_MS = 5_000
+const STALL_THRESHOLD_MS = 45_000       // 45 秒没有新输出，就怀疑它卡住了
+const STALL_TAIL_BYTES = 1024           // 只看输出的最后 1KB 来判断
+const PROMPT_PATTERNS = [ /* (y/n) 、 Press Enter … 等交互提示的正则 */ ]</code></pre>
+  <span class="src">src/tools/BashTool/LocalShellTask.tsx:24-38</span>
+  <p>判据很朴素：<strong>45 秒不长新输出 + 尾部 1KB 长得像个交互提示符</strong>，就认定它卡了，然后主动给模型发一条通知："这命令卡在交互提示了，用 <code>echo y | cmd</code> 重跑吧。"任务正常完成时也会通知——<code>enqueueShellNotification</code>（<code>LocalShellTask.tsx:105</code>）把一段 <code>&lt;task-notification&gt;</code> XML 塞进消息队列，下一轮对话里模型就看见了。<strong>注意这个方向：harness 不只是被动执行，它会主动往模型的耳朵里说话。</strong></p>
+
+  <h3>中断（Ctrl+C）：reason 是 'interrupt' 时故意不杀</h3>
+  <p>这是 ClaudeCode 最"为 agent 着想"的一处设计，值得单拎出来。</p>
+  <p>用户按 Ctrl+C、或者干脆在模型跑命令的时候插了一句新话，harness 会调 <code>abortController.abort('interrupt')</code>（<code>REPL.tsx:4150</code>、<code>print.ts:1861</code>）——注意它<strong>带了一个 reason 参数</strong>。而 ShellCommand 的 abort 处理器会去看这个 reason：</p>
+  <pre><code>// src/utils/ShellCommand.ts:186-193
+#abortHandler(): void {
+  // On 'interrupt' (user submitted a new message), don't kill — let the
+  // caller background the process so the model can see partial output.
+  if (this.#abortSignal.reason === 'interrupt') {
+    return
+  }
+  this.kill()
+}</code></pre>
+  <span class="src">src/utils/ShellCommand.ts:186-193 · BashTool.tsx:684</span>
+  <p class="note"><strong>这对搭档是什么：</strong><code>AbortController</code> 是"拨开关的那一头"，<code>AbortSignal</code> 是"被通知的那一头"——一边 <code>abort()</code>，所有拿着 signal 的地方都会收到通知，各自决定怎么收手。关键在于：<strong>拨开关的时候还能捎带一个任意的 <code>reason</code> 值</strong>，而这一段代码的全部精髓就在这个 reason 上。</p>
+  <p>读一遍这个逻辑：<strong>"用户插话"不等于"用户要停"。</strong>用户可能只是想补一句"顺便看看内存占用"。这时候把正在跑的 <code>npm test</code> 一枪打死，前面几分钟就白费了。所以 CC 的选择是：<strong>不杀，转后台，让进程接着跑，模型还能看到已经产出的那部分输出。</strong>BashTool 据此判断 <code>isInterrupt = result.interrupted &amp;&amp; signal.reason === 'interrupt'</code>（<code>BashTool.tsx:684</code>）。只有其它 abort 原因（真的要取消）才会走 <code>kill()</code> → tree-kill SIGKILL。</p>
+
+  <h3>僵尸回收 / 孤儿清理</h3>
+  <ul>
+    <li>harness 主进程退出时，<code>registerCleanup</code>（<code>LocalShellTask.tsx:200</code>）里注册的 <code>killTask</code> 负责收尾。</li>
+    <li><strong>子 agent 退出时</strong>——CC 支持派生子 agent 去干子任务（见 <a href="../concepts/08-orchestration.html">08 · Orchestration</a>）——<code>killShellTasksForAgent</code>（<code>killShellTasks.ts:53</code>）杀掉这个 agent 起的所有后台 bash。注释里那句 <em>"10-day fake-logs.sh zombies"</em> 就写在这儿：某个子 agent 起的假日志脚本，主人早没了，它还在跑第十天。</li>
+    <li><code>killTask</code>（<code>killShellTasks.ts:16</code>）会调 <code>shellCommand.kill()</code> + <code>cleanup()</code>：清定时器、解绑 abort 监听、<code>evictTaskOutput</code> 删掉盘上的输出文件。</li>
+  </ul>
+  <p class="note"><strong>记住这里的性质：CC 这三道防线全在<em>用户态</em></strong>——它们都是"harness 自己记得去做清理"。<strong>言下之意：harness 要是被 <code>kill -9</code> 当场打死，一行清理代码都跑不到，后台那些 bash 就全成孤儿了。</strong>下面你会看到 Codex 在这一点上多做了一层内核级的保险。</p>
+
+  <h2><span class="tag tag-cx">Codex</span>：一次性 exec + 持久 PTY 进程池</h2>
+
+  <p>换个项目，同一批问题，答案几乎条条相反。不过在读第一行 Rust 之前，得先把一个贯穿全篇的词解决掉。</p>
+
+  <div class="note">
+    <strong>tokio 是什么？（它会一路跟着你到本页结束，现在花 30 秒搞定它）</strong><br><br>
+    <strong>tokio 既不是 Rust 的关键字，也不是标准库的一部分——它是一个第三方库</strong>，Rust 生态里事实上的<strong>异步运行时（async runtime）</strong>。<br><br>
+    为什么需要它？因为 Rust 的 <code>async</code> 函数<strong>不会自己跑起来</strong>：调用它只是拿到一个"待办事项"对象（叫 <strong>future</strong>），得有人去<strong>调度</strong>它、在它等 I/O 的时候把线程让给别的待办事项。tokio 就是干这个的——<strong>可以把它整个当成"一套现成的事件循环 + 线程池"</strong>，跟拿 <code>epoll</code> 加一个线程池自己搭出来的东西是同一类系统，只不过 Rust 生态里大家统一都用它这一套。<br><br>
+    <strong><code>.await</code> 读作什么：</strong>"在这里等这件事做完"。等的期间它<strong>不占着线程干等</strong>——线程会被让出去跑别的待办事项，等结果好了再回来接着往下走。<br><br>
+    于是后面这些写法就都能读了：<br>
+    <code>tokio::process::Command</code> ——"<strong>tokio 版的</strong> Command"（标准库里也有个 <code>std::process::Command</code>，区别是 tokio 这个的 <code>.wait()</code> 之类是<strong>异步</strong>的，等子进程的时候不占着线程干等）。<br>
+    <code>tokio::spawn(...)</code> ——"往运行时里<strong>扔一个异步任务</strong>，让它自己跑去"。<br>
+    <code>tokio::time::timeout(d, fut)</code> ——"等这件事，但最多等 d 这么久"。<br>
+    <code>tokio::select! {...}</code> ——"<strong>同时等好几件事，谁先好就走谁那个分支</strong>"，心智模型上就是 <code>epoll</code> / <code>WaitForMultipleObjects</code>。<strong>它的分支写法有点怪，本页后面会正式碰上它，到时候一行一行拆</strong>（先剧透一下长什么样：<code>_ = 某个异步操作 =&gt; { 分支体 }</code>）。
+  </div>
+
+  <h3>两套执行路径，按模型能力选</h3>
+
+  <div class="note">
+    <strong>再解释三个 Codex 特有的名词，否则下一段读不懂：</strong><br><br>
+    <strong>工具注册表 / <code>build_tool_router</code>。</strong>每次要发请求给模型之前，harness 都得先列一张"你这轮能用哪些工具"的清单，随请求一起发过去（<a href="../foundations/f2-how-llm-is-called.html#toolcall">前置2</a> 里的 tools 数组）。同时本地也要有一张对应的"名字 → 谁来执行"的分发表。Codex 里造这张表的函数就叫 <code>build_tool_router</code>——router（路由器）的意思就是"模型报个工具名，我把这次调用路由给对应的执行体"。想细看这套机制见 <a href="../concepts/03-tool-registry.html">03 · Tool Registry</a>。<br><br>
+    <strong><code>ConfigShellToolType</code>。</strong>Rust 的 <code>enum</code>（枚举），它的取值——Rust 叫"变体"——决定这一轮注册哪种 shell 工具。<code>::</code> 是路径分隔符，<code>ConfigShellToolType::UnifiedExec</code> 读作"这个枚举的 UnifiedExec 那个值"，跟 C++ 的 <code>enum class</code> 写法基本一样。<br><br>
+    <strong>Handler。</strong>Codex 里每个工具的执行体都是一个实现了 <code>ToolExecutor</code> 这个 <code>trait</code> 的类型。<strong><code>trait</code> 就是"接口"</strong>：它规定了"想被当成工具用，就必须提供这几个方法"，谁实现了它谁就能被塞进那张分发表——作用相当于一个只有纯虚函数的抽象基类（详见 <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3</a>）。所以 <code>ShellCommandHandler</code> 就是"实现了工具接口的、那个负责跑 shell 的类型"。
+  </div>
+
+  <p>有了这三个词，这句话就好读了：<code>build_tool_router</code> 会根据当前模型的能力档位，注册不同的 shell 工具（<code>core/src/tools/spec_plan.rs:654-679</code>）——</p>
+  <ul>
+    <li>模型带 <code>UnifiedExec</code> 能力 → 注册 <code>unified_exec</code>（持久 PTY 会话），老的 legacy shell 工具只保留一个 dispatch-only 的空壳；</li>
+    <li>模型是 <code>Default / Local / ShellCommand</code> 档 → 注册老的 <code>ShellCommandHandler</code>（一次性 exec）。</li>
+  </ul>
+  <p>也就是说：<strong>新模型走 unified_exec，老模型走一次性 exec。</strong>两条路都真实存在于代码里，我们一条一条看。</p>
+
+  <h3>一次性 exec：spawn 的确切姿势</h3>
+  <p>起进程的函数是 <code>spawn_child_async</code>（<code>core/src/spawn.rs:51</code>），用的就是刚说过的 <code>tokio::process::Command</code>。这段代码信息密度极高，几乎每一行都在防一个具体的坑：</p>
+  <pre><code>// core/src/spawn.rs:75-125
+cmd.env_clear();                          // 清空环境变量，只放白名单进去
+cmd.envs(env);
+if !network_sandbox_policy.is_enabled() {
+    cmd.env(CODEX_SANDBOX_NETWORK_DISABLED_ENV_VAR, "1");
+}
+#[cfg(unix)] unsafe {
+    let detach_from_tty = matches!(stdio_policy, StdioPolicy::RedirectForShellTool);
+    #[cfg(target_os = "linux")] let parent_pid = libc::getpid();
+    cmd.pre_exec(move || {
+        if detach_from_tty { codex_utils_pty::process_group::detach_from_tty()?; }  // setsid()
+        #[cfg(target_os = "linux")]
+        { codex_utils_pty::process_group::set_parent_death_signal(parent_pid)?; }   // prctl PDEATHSIG
+        Ok(())
+    });
+}
+match stdio_policy {
+    StdioPolicy::RedirectForShellTool =&gt; {
+        cmd.stdin(Stdio::null());                              // 防 ripgrep 之类死等 stdin
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());     // stdout/stderr 分成两条管道
+    }
+    ...
+}
+cmd.kill_on_drop(true).spawn()                                 // Child 句柄一旦析构就 kill</code></pre>
+  <span class="src">core/src/spawn.rs:51,75-125</span>
+
+  <div class="note">
+    <strong>先别管语法——这几行到底在干什么？三件事，每一件都对着一个具体的顾虑。</strong><br><br>
+    <strong>① <code>env_clear()</code> + <code>envs(env)</code>：先把环境变量<em>全部清空</em>，再把一份白名单原样放回去。</strong>为什么要多此一举？因为子进程默认会<strong>原样继承父进程的所有环境变量</strong>——而 harness 自己的环境里躺着什么：API key、云厂商的 token、代理地址、一堆和这条命令毫无关系的私货。跑的又是<em>模型生成的、不完全可信的</em>命令，一句 <code>env</code> 就能把它们全打印出来（然后这些内容会原样进到 <code>tool_result</code> 里）。<br>
+    注意它选的是哪一种做法：<strong>不是"挑几个危险的删掉"（做减法，总会漏），而是"先清空、再把明确允许的放进去"（做加法）。</strong>默认拒绝、白名单放行——这是安全设计里最朴素也最靠得住的一条。<br><br>
+    <strong>② <code>CODEX_SANDBOX_NETWORK_DISABLED_ENV_VAR</code>：一块挂给子进程看的"告示牌"。</strong>先澄清一个容易误会的点：<strong>这个环境变量本身并不断网。</strong>真正把网切掉的是沙箱，那是内核层面的事（<a href="q8-sandbox-runtime.html">q8 · 沙箱运行时</a> 专门讲）。这一行做的只是：<strong>当这次执行<em>没有</em>放开网络时，往子进程的环境里挂一个牌子，写着"你这个环境是没网的"。</strong>好处是跑在里面的脚本和测试可以先看一眼这块牌子，直接跳过要联网的部分——而不是傻乎乎地去连一个根本连不上的地址，白白卡到超时。<br><br>
+    <strong>③ <code>pre_exec</code> 里那两个调用（<code>setsid()</code> 和 PDEATHSIG）：本段的重头戏。</strong>它们是防孤儿、能整组回收的关键，语法拆完立刻展开。
+  </div>
+
+  <div class="note">
+    <strong>逐个符号拆一遍（这是全页最"Rust"的一段，拆完后面就轻松了）：</strong><br><br>
+    <code>cmd.env_clear(); cmd.envs(env); cmd.stdin(...)</code> —— 一路 <code>.</code> 下去，往一个 Command 对象上一条条堆配置，最后 <code>.spawn()</code> 才真正 fork。就是"先把参数攒齐，再一次性起进程"，只是语法糖多一点。<br><br>
+    <code>#[cfg(unix)]</code> / <code>#[cfg(target_os = "linux")]</code> —— 条件编译，作用等同于 <code>#ifdef __unix__</code>，只不过是语言内建的属性，不是预处理器。<br><br>
+    <code>unsafe { ... }</code> —— "这段代码由写的人自己担保安全，编译器不再替他检查"。Rust 默认不允许可能出事的操作，调 libc、动裸指针都得进这个块。（C 和 C++ 里没有这种标记——那里每一行本来就都算 unsafe。）<br><br>
+    <code>matches!(x, Pat)</code> —— 一个宏，问"x 是不是长这个样子"，返回 bool。这里等价于 <code>x == StdioPolicy::RedirectForShellTool</code>，只是它还能匹配更复杂的结构。<br><br>
+    <code>cmd.pre_exec(move || { ... })</code> —— <strong>这行是重点。</strong><code>|| {...}</code> 是闭包（lambda），<code>move</code> 表示按值捕获外面的变量（≈ C++ 的 <code>[=]</code>）。而 <code>pre_exec</code> 的语义非常具体：<strong>这个闭包会在 fork 之后、exec 之前，在子进程里执行</strong>——占的正是手写 fork 时 <code>if (pid == 0) { ...这里... execve(); }</code> 中间那几行的位置。<br><br>
+    <code>Result&lt;T, E&gt;</code> —— 一个"<strong>要么装着成功结果、要么装着错误</strong>"的返回值：<code>T</code> 是成功时的那个值的类型，<code>E</code> 是出错时那个错误的类型，<strong>同一时刻只可能是其中一种</strong>。拿到它必须先问一句"你是哪一种"，不能直接当结果用。<br>
+    好处就一条：<strong>错误没法被无声忽略。</strong>C 里那种"函数返回 -1 表示失败，而调用方压根没看返回值，接着往下跑"的经典 bug，在这里编译器根本不让你写出来。这是 Rust 处理错误的基本方式——<strong>本页所有 Rust 函数的返回值几乎都长这样</strong>，看多了就习惯了。<br><br>
+    <code>foo()?</code> —— 跟在一个 <code>Result</code> 后面的问号：<strong>出错就立刻 return，把错误原样往上抛；成功就把里面的值取出来接着用。</strong>一个字符顶一段 <code>if (!r) return r.error();</code>。这段 spawn 代码里满屏的 <code>?</code>，都是这个意思。<br><br>
+    <code>Ok(())</code> —— 返回"成功，且没有值"。<code>()</code> 是空类型，作用相当于 <code>void</code>。<br><br>
+    <code>match x { A =&gt; ..., B =&gt; ... }</code> —— 相当于 switch，但能解构、且必须穷尽所有分支。
+  </div>
+
+  <div class="note">
+    <strong>插一句：<code>pre_exec</code> 为什么必须写在 <code>unsafe</code> 里？——因为 fork 之后有一条"只准调白名单函数"的铁律，叫 async-signal-safe。</strong><br><br>
+    <code>fork()</code> 之后，子进程<strong>只复制了调用 fork 的那一个线程</strong>，但整个内存镜像是<strong>照抄</strong>过来的——<strong>包括内存里所有的锁，连同它们当时的状态。</strong><br><br>
+    于是有了这个经典死局：假如 fork 的那一瞬间，父进程里<em>另一个</em>线程正好攥着 <code>malloc</code> 的内部锁。那么在子进程里，这把锁就是<strong>永远锁死</strong>的状态——而本该释放它的那个线程，<strong>在子进程里根本不存在</strong>。于是子进程里只要调一次 <code>malloc</code>，当场死锁。<br><br>
+    要命的是"间接调 malloc"的东西<strong>多如牛毛</strong>：<code>printf</code>、<code>getaddrinfo</code>、C++ 的 <code>new</code>、Rust 的 <code>String::from</code>、几乎任何日志库……而且这种死锁是<strong>偶发的</strong>（取决于 fork 那一刻另一个线程的运气），极难复现，堪称噩梦。<br><br>
+    所以 POSIX 划了一条线：<strong>fork 之后到 exec 之前，只准调一份白名单上的函数</strong>——<code>write</code>、<code>dup2</code>、<code>setsid</code>、<code>setpgid</code>、<code>execve</code>、<code>_exit</code> 这类<strong>直接的系统调用</strong>。这份白名单就叫 <strong>async-signal-safe</strong>（名字来自信号处理函数，它面临的是同一类约束）。<br><br>
+    <strong>回头再看这段 <code>pre_exec</code> 闭包，会发现它极其克制：</strong>里面只调了 <code>setsid()</code>、<code>setpgid()</code>、<code>prctl()</code>——<strong>全是直接的系统调用，一次内存分配都没有。</strong>这不是巧合，是必须。而 Rust 之所以强制 <code>pre_exec</code> 必须裹在 <code>unsafe</code> 里，正是因为<strong>编译器没法替它保证这条规矩</strong>——只能靠写代码的人自己守。
+  </div>
+
+  <p class="note"><strong>这一段密度很高，只需带走一句话：<code>pre_exec</code> 里的代码，跑在 fork 完、exec 还没开始的那个"夹缝"里；那个夹缝里只能调最原始的系统调用，连申请一块内存都不敢。</strong>所以下面你会看到那个闭包短得离谱——不是写得潦草，是不敢多写。</p>
+
+  <p>看懂语法之后，这段代码里有<strong>三个进程管控要点</strong>，每一个都对应一个真实的坑：</p>
+  <ol>
+    <li><strong><code>stdin = Stdio::null()</code></strong>——把子进程的 stdin 直接接到 <code>/dev/null</code>。动机跟 ClaudeCode 给命令加 <code>&lt; /dev/null</code> 一模一样：<code>ripgrep</code> 这类工具如果发现 stdin 是个管道且没参数，会以为你要喂数据给它，于是<strong>死等 stdin 永不返回</strong>。Codex 的注释直接贴了 ripgrep 的源码链接（<code>spawn.rs:110-113</code>）。<strong>两个团队独立踩到同一个坑、写下同一条注释</strong>——这种趋同最能说明问题。</li>
+    <li><strong><code>kill_on_drop(true)</code></strong>——tokio 的语义：代表这个子进程的那个 <code>Child</code> 句柄<strong>一旦被销毁，就自动给这个子进程发一发 SIGKILL</strong>。（Rust 里对象销毁时自动调用的清理动作叫 <code>drop</code>，占的就是 C++ 析构函数的位置：出了作用域自动执行，不用手写。）这条规则翻译过来就一句话：<strong>句柄没了 = 没人管这个进程了 = 那就别让它留着。</strong>同样的效果在 C++ 里得自己包一个小类、在析构函数里写 <code>kill(pid, SIGKILL)</code>；这里一个 flag 就够了。<strong>这个小小的 flag 后面还会以一种很漂亮的方式再出场一次，留个印象。</strong></li>
+    <li><strong><code>pre_exec</code> 里的两道保险</strong>：<code>detach_from_tty()</code> 本质是 <code>setsid()</code>，脱离控制终端、自成新会话新进程组——<strong>于是这个子进程成了组长，PID == PGID</strong>（后面 <code>killpg</code> 整组回收全靠它，而且靠得非常直接：代码会直接把子进程的 pid 当 pgid 用）；Linux 上还额外调 <code>set_parent_death_signal</code>，也就是 <code>prctl(PR_SET_PDEATHSIG, SIGTERM)</code>——<strong>"我爹一死，内核就给我发 SIGTERM"</strong>。<strong>这是防孤儿的<em>硬</em>保证</strong>：哪怕 harness 被 <code>kill -9</code> 当场暴毙、一行清理代码都来不及跑，<strong>内核也会替它把子进程收掉</strong>。——对照一下刚才 CC 那边：它只有用户态的 <code>registerCleanup</code>，harness 被强杀就没戏了。<strong>这就是那一层差别。</strong></li>
+  </ol>
+  <p>至于命令怎么拼：<code>derive_exec_args</code>（<code>core/src/shell.rs:22-31</code>）产出的就是 <code>["/bin/bash", "-c", cmd]</code>（登录模式用 <code>-lc</code>）。所以<strong>老路径其实和 ClaudeCode 一样，也是每条命令新起一个 shell</strong>——两者的分歧不在这里，在下面的超时。</p>
+
+  <h3>超时与信号常量：那个 10 秒不是笔误</h3>
+  <pre><code>// core/src/exec.rs:58-89
+pub const DEFAULT_EXEC_COMMAND_TIMEOUT_MS: u64 = 10_000;   // 一次性 shell 默认 10 秒！
+const SIGKILL_CODE: i32 = 9;
+const TIMEOUT_CODE: i32 = 64;
+const EXIT_CODE_SIGNAL_BASE: i32 = 128;                    // 128 + signal 那个老约定
+const EXEC_TIMEOUT_EXIT_CODE: i32 = 124;                   // 业界约定俗成的"超时"退出码
+const CANCELLATION_TERMINATION_GRACE_PERIOD: Duration = Duration::from_millis(50);
+const EXEC_OUTPUT_MAX_BYTES: usize = DEFAULT_OUTPUT_BYTES_CAP;   // = 1 MiB
+pub const IO_DRAIN_TIMEOUT_MS: u64 = 2_000;                // 杀掉子进程后，再花 2 秒排空管道</code></pre>
+  <span class="src">core/src/exec.rs:58-89</span>
+  <p class="note"><strong>这几个词都是直译：</strong><code>pub</code> = public（不写就是模块私有）；<code>u64</code>/<code>i32</code>/<code>usize</code> 就是 <code>uint64_t</code>/<code>int32_t</code>/<code>size_t</code>；<code>Duration::from_millis(50)</code> 就是"50 毫秒"这个时长（≈ <code>std::chrono::milliseconds(50)</code>）。</p>
+  <p>模型看到的工具参数描述原文（<code>shell_spec.rs:169-172</code>）跟常量完全吻合：</p>
+  <pre><code>"timeout_ms": "Maximum command runtime. Defaults to 10000 ms."</code></pre>
+  <span class="src">core/src/tools/spec/shell_spec.rs:169-172</span>
+  <p><strong>10 秒。</strong>你没看错——ClaudeCode 给 120 秒，Codex 给 10 秒，差了一个数量级。这不是抠门，是<strong>拿超时当设计约束用</strong>：10 秒跑不完的活，一律别塞进一次性 shell，请改用持久终端。这个默认值本身就是一句写给模型的话："shell 是用来跑快命令的。"</p>
+
+  <h3>杀进程：进程组 + 三段升级</h3>
+  <p>核心是 <code>consume_output</code>（<code>core/src/exec.rs:1004-1059</code>）里的一个 <code>tokio::select!</code>：三路竞速——子进程自己退出 / 到期（超时或被取消）/ 用户在终端上按了 Ctrl+C。谁先来听谁的。</p>
+
+  <p><strong>但是先别急着看杀进程的逻辑。</strong>这段代码是本页第一次真正碰上 <code>select!</code>，而它的分支写法跟 C++ 里任何东西都不像。<strong>我们先只看骨架，把语法拆干净，再回头填肉。</strong></p>
+
+  <pre><code>// core/src/exec.rs:995-1058 —— 只留骨架，三个分支的分支体全部先掏空
+let expiration_wait = async {
+    if capture_policy.uses_expiration() {
+        Some(expiration.wait_with_outcome().await)      // 等一个"到期通知"：超时了，或者被取消了
+    } else {
+        std::future::pending::&lt;Option&lt;ExecExpirationOutcome&gt;&gt;().await   // 不需要超时：永远等下去
+    }
+};
+tokio::pin!(expiration_wait);
+
+let (exit_status, timed_out) = tokio::select! {
+    status_result = child.wait()      =&gt; { /* ① 子进程自己跑完了 */ }
+    outcome = &amp;mut expiration_wait    =&gt; { /* ② 到期了：超时 or 被取消 */ }
+    _ = tokio::signal::ctrl_c()       =&gt; { /* ③ 用户在终端上按了 Ctrl+C */ }
+};</code></pre>
+  <span class="src">core/src/exec.rs:995-1007</span>
+
+  <p class="note"><strong>先消一个撞名的歧义：代码里那个 <code>std::future::pending</code>，前缀 <code>std::</code> 指的是 <em>Rust 自己的标准库</em>。</strong>Rust 和 C++ 都把标准库叫 <code>std</code>，纯属重名；Rust 的 <code>std::future</code> 模块管的是"异步待办事项"（future），跟 C++ 标准库里那个碰巧同名的东西<strong>毫无关系，不是一码事</strong>。<strong>本页所有 <code>std::</code> 开头的东西都是 Rust 的，别下意识往 C++ 上想。</strong>它具体干什么，下面这个框的最后一条会讲。</p>
+
+  <div class="note">
+    <strong>怎么读 <code>select!</code> 的分支——尤其是那个看不懂的 <code>_ = ... =&gt;</code></strong><br><br>
+    <strong>每个分支的形状永远是这三段：</strong><br>
+    <code>绑定模式&nbsp;&nbsp;=&nbsp;&nbsp;一个异步操作&nbsp;&nbsp;=&gt;&nbsp;&nbsp;{ 这个分支赢了就跑这里 }</code><br><br>
+    <strong>等号右边</strong>是"我在等哪件事"，<strong>等号左边</strong>是"这件事完成后，把它的返回值绑到什么名字上"，<strong><code>=&gt;</code> 后面</strong>是分支体。对着上面三行念一遍：<br><br>
+    <code>status_result = child.wait() =&gt; {...}</code> —— 等 <code>child.wait()</code>（子进程退出）；它一完成，返回值就叫 <code>status_result</code>，分支体里能用。<br><br>
+    <code>_ = tokio::signal::ctrl_c() =&gt; {...}</code> —— <strong>这就是那个怪写法。</strong>等的是"用户按 Ctrl+C"这件事；而左边的 <code>_</code> 是 Rust 的<strong>通配模式</strong>，意思是"<strong>绑到一个压根不打算用的名字上</strong>"，说白了就是<strong>"这个返回值我不要"</strong>。C++ 里对应的写法是 <code>(void)f();</code>。<br>
+    为什么不要？因为 <code>ctrl_c()</code> 返回的东西是"成功，无值"，<strong>压根没有信息量——重要的是"它完成了"这个事实本身，而不是它返回了什么。</strong>所以整行读作一句话：<strong>"如果用户按了 Ctrl+C，就走这个分支。"</strong>就这么简单。<br><br>
+    <strong>再记一条语义：</strong><code>select!</code> 是<strong>竞速</strong>——三件事同时等着，<strong>谁先完成就跑谁的分支体，然后整个 <code>select!</code> 立刻结束，另外两件事当场被丢弃</strong>（不再往前推进）。心智模型就是 <code>epoll</code>：同时盯着一堆东西，返回第一个就绪的那个——只不过这里盯的是一批异步待办事项，而不是一批 fd。整个 <code>select!</code> 还是个<strong>表达式</strong>，赢的那个分支体的值就是它的值——所以能直接 <code>let (exit_status, timed_out) = tokio::select! {...};</code> 接住。<br><br>
+    <strong>顺带把骨架里另外三个小东西也解决掉：</strong><br>
+    <code>tokio::pin!(x)</code> —— 把这个 future"钉"在栈上，保证它之后不会被挪位置。这是 Rust 特有的一道手续（异步状态机内部可能有指向自身的指针，一移动就全废了），<strong>C++ 里没有对应物，读代码时直接把这行跳过即可。</strong><br>
+    <code>&amp;mut expiration_wait</code> —— 传<strong>可变引用</strong>（≈ 非 const 的 <code>T&amp;</code>）而不是把它整个交出去，因为 <code>select!</code> 要反复回来查看它好了没有。<br>
+    <code>std::future::pending::&lt;T&gt;()</code> —— <strong>一个永远不会完成的待办事项</strong>（再强调一遍：这个 <code>std::</code> 是 <strong>Rust 的</strong>标准库）。这一手很妙：如果这次调用压根不需要超时，就让第二个分支去等一件<em>永远不会发生的事</em>——<strong>于是它永远赢不了，等价于把这个分支关掉了。</strong>换成 C++ 大概要用一个 if 分成两条代码路径；这里用"一件永远等不到的事"把两种情况统一成了同一段代码。
+  </div>
+
+  <p class="note"><strong>同样只需带走一句话：<code>select!</code> ＝ "同时等好几件事，谁先完成就走谁的分支，其余的当场作废"。</strong>下面那三个分支就是<strong>互斥的三条路</strong>——命令自己跑完了 / 到期了 / 用户按了 Ctrl+C——只要记住"只会走其中一条"，就能接着往下读了。</p>
+
+  <p>骨架读顺了，现在填肉。<strong>三条路的杀法各不相同，这是 Codex 和 CC 差别最大的地方</strong>——注意分支 ② 里面还套了一层 <code>match</code>，因为"到期"本身分两种（超时 / 被取消），这两种的处理天差地别：</p>
+  <pre><code>// core/src/exec.rs:1008-1058
+// ② 到期了。expiration_wait 送回来的 outcome 告诉我们是哪一种到期：
+outcome = &amp;mut expiration_wait =&gt; { match outcome {
+
+    Some(ExecExpirationOutcome::TimedOut) =&gt; {          // 超时：不废话，直接杀整个进程组
+        kill_child_process_group(&amp;mut child)?;          // 第一发：killpg(pgid, SIGKILL) —— 打整棵树
+        child.start_kill()?;                            // 第二发：对手里这个 Child 句柄补一刀（见下方解释）
+        (synthetic_exit_status(EXIT_CODE_SIGNAL_BASE + TIMEOUT_CODE), true)   // 对外报 128+64 = 124
+    }
+
+    Some(ExecExpirationOutcome::Cancelled) =&gt; {         // 用户取消：先礼后兵，优雅升级
+        // Let TERM-aware processes run cleanup briefly, then kill any
+        // remaining members of the original process group.      ← 源码原注释
+        let pgid = child.id();                          // 子进程的 PID。它是组长，所以 PID == PGID
+        let should_escalate = if let Some(pgid) = pgid {
+            terminate_process_group(pgid)?              // ① 先来一发 SIGTERM，返回"这发有没有打到活人"
+        } else { false };
+
+        match tokio::time::timeout(CANCELLATION_TERMINATION_GRACE_PERIOD,   // ② 给 50ms 宽限
+                                   child.wait()).await {
+            Ok(status) =&gt; {                             // 外层 Ok：50ms 之内等到了，它自己退了
+                status?;                                // 注意：status 自己还是一个 Result，这里再判一次（见下方拆解）
+                if should_escalate &amp;&amp; let Some(pgid) = pgid {   // 「bool && let」拼在同一个 if 里（见下方拆解）
+                    kill_process_group(pgid)?;          // ③a 但组里可能还有残余，补一发 SIGKILL 扫组
+                }
+            }
+            Err(_) =&gt; {                                 // ③b 50ms 到了它还赖着不走：强杀
+                kill_child_process_group(&amp;mut child)?;
+                child.start_kill()?;
+            }
+        }
+    }
+    None =&gt; unreachable!("expiration wait only resolves while expiration is active"),
+}}
+
+// ③ 终端 Ctrl+C：立即强杀，一点宽限都不给
+_ = tokio::signal::ctrl_c() =&gt; {
+    kill_child_process_group(&amp;mut child)?;
+    child.start_kill()?;
+    (synthetic_exit_status(EXIT_CODE_SIGNAL_BASE + SIGKILL_CODE), false)
+}</code></pre>
+  <span class="src">core/src/exec.rs:1004-1059（为排版把源码里 <code>process_group_id</code> 这个长变量名缩写成了 <code>pgid</code>，其余一字未改）</span>
+
+  <p class="note"><strong>这段代码怎么读：</strong><code>Option&lt;T&gt;</code> 是"<strong>可能有值、也可能没有</strong>"的容器：有值时写成 <code>Some(x)</code>，没值时就是 <code>None</code>。它干的是"空指针检查"那份活，区别在于<strong>"这里可能是空的"被写进了类型里</strong>，编译器会盯着你，不检查就不让过。<code>Some(X) =&gt; {...}</code> 是模式匹配的一个分支——"里面确实有值、而且长成 <code>X</code> 这样"时走这里。<code>if let Some(pgid) = pgid { ... }</code> 读作"如果里面真有值，就把它取出来叫 <code>pgid</code>，然后执行大括号里的事；要是空的，整段跳过"。<code>unreachable!(...)</code> 就是"这条路逻辑上走不到"，相当于 <code>assert(false)</code>。<code>&amp;mut child</code> 是可变引用，相当于一个非 const 的 <code>Child&amp;</code>。<code>tokio::time::timeout(d, fut)</code> = "等这件事，但最多等 d 这么久"，返回 <code>Ok</code> 表示等到了、<code>Err</code> 表示等超时了。<code>synthetic_exit_status(...)</code> 是伪造一个退出状态：进程其实是被 harness <em>杀掉</em>的，但对外要报成"它超时退出了，退出码 124"。</p>
+
+  <div class="note">
+    <strong>停一下——为什么要"杀两次"？<code>kill_child_process_group(&amp;mut child)?</code> 紧跟着 <code>child.start_kill()?</code></strong><br><br>
+    这两行在上面出现了三次，看着像复制粘贴的冗余代码。<strong>它不是。这两发打的是两个不同的目标，缺一不可。</strong><br><br>
+    <strong>第一发 <code>kill_child_process_group(&amp;mut child)</code>——打整棵树。</strong>它的实现只有五行（<code>utils/pty/src/process_group.rs:177-183</code>）：从 <code>Child</code> 句柄里取出 pid，然后 <code>killpg(pgid, SIGKILL)</code>。<strong>目标是整个进程组</strong>——bash、npm、node、四个 esbuild worker、还有那个 <code>sleep 30 &amp;</code>，一锅端。就是本页开头那张进程树图上的所有方块。<br><br>
+    <strong>第二发 <code>child.start_kill()</code>——打"我手里这一个"。</strong>这是 tokio 自己的方法，<strong>只对 <code>Child</code> 句柄代表的那一个直接子进程发 SIGKILL</strong>。名字里的 <code>start_</code> 是说它<strong>不阻塞</strong>：只管把信号发出去就返回，不等它真的死（收尸靠后面的 <code>wait()</code>）。<br><br>
+    <strong>为什么不冗余——三个理由：</strong><br>
+    <strong>1. 打的范围根本不同。</strong>第一发打的是"pgid 这个<em>组</em>"，第二发打的是"这个<em>确切的 pid</em>"。万一 spawn 时的 <code>setsid()</code> 失败了、退而求其次走了 <code>setpgid(0,0)</code>，甚至两个都没成功，那这个子进程的 pgid 就未必是它自己——<code>killpg</code> 那一发可能落空（打空气，或者更糟）。而 <code>start_kill()</code> 拿的是 tokio 攥在手里的那个确切 pid，<strong>永远不会认错人</strong>。这是一道"哪怕前面那步出了岔子，这个直接子进程也一定得死"的保险。<br>
+    <strong>2. 得让 tokio 的 <code>Child</code> 状态机知道发生了什么。</strong>你绕过 tokio、自己用 libc 的 <code>killpg</code> 把进程干掉了，tokio 那边并不知情。走一遍 <code>start_kill()</code>，<code>Child</code> 内部才会记下"这孩子已经被杀了"，后续的 <code>child.wait()</code>（以及句柄 drop 时的 <code>kill_on_drop</code>）才能顺利完成回收——<strong>也就是 <code>waitpid</code> 收尸那一步，不留僵尸。</strong><br>
+    <strong>3. 重复发信号的代价是零。</strong>对一个已经死掉的进程再发一次 SIGKILL，内核只会回一个 ESRCH，什么都不会发生；而对一个漏网的进程，这一发就是救命的。<strong>在进程管控这种地方，宁可多发一次，不可漏掉一个。</strong>
+  </div>
+
+  <p>翻译成 C 代码，这两行就是下面这样——<strong>手写 fork/exec 的清理逻辑，最后也都会长成这个样子：看着重复，其实是两道不同的防线</strong>：</p>
+  <pre><code>killpg(getpgid(pid), SIGKILL);   // 第一发：整棵进程树，一个不留
+kill(pid, SIGKILL);              // 第二发：手上这个直接子进程，确保万无一失
+waitpid(pid, &amp;status, 0);        // 然后收尸，别留僵尸</code></pre>
+
+  <div class="note">
+    <strong>再停一下——<code>should_escalate</code> 这个 bool 到底在说什么？"它自己退了"为什么还要补杀？"残余"又是谁？</strong><br><br>
+    这是全页最容易读岔的三行。好在源码的文档注释一句话就把 bool 的含义交代了（<code>utils/pty/src/process_group.rs:136-143</code>）：<br><br>
+    <code>/// Send SIGTERM to a specific process group ID (best-effort).</code><br>
+    <code>/// Returns `Ok(true)` when SIGTERM was delivered to an existing group and</code><br>
+    <code>/// `Ok(false)` when the group no longer exists.</code><br><br>
+    <strong>所以 <code>should_escalate</code> 回答的是一个非常具体的问题："刚才那一发 SIGTERM，到底有没有打到一个还活着的进程组？"</strong>底下的实现就是看 <code>killpg()</code> 的返回值：成功 → <code>true</code>；如果返回 <code>ESRCH</code>（这个组已经一个人都不剩了）→ 就<strong>不当成错误</strong>，而是老老实实返回 <code>false</code>（<code>process_group.rs:120-134</code>）。<br><br>
+    <strong>然后是那个真正让人犯迷糊的问题：<code>Ok(_) =&gt; { if should_escalate { kill_process_group(pgid)?; } }</code>——进程明明"自己退了"，为什么还要再补一发 SIGKILL？</strong><br><br>
+    <strong>关键是要意识到一件事："<em>子进程</em>退了" ≠ "这个<em>组</em>空了"。</strong>这里的 <code>child.wait()</code> 等的<strong>只有 bash 那一个进程</strong>，跟它的子子孙孙没有半毛钱关系。<br><br>
+    回到开头那张进程树图，把 50ms 的宽限期慢放一遍：<br>
+    · 你 <code>killpg(pgid, SIGTERM)</code>，信号确实发给了组里的每一个成员。<br>
+    · <strong>但 SIGTERM 是可以被无视的</strong>（这正是它和 SIGKILL 的本质区别）。node、jest、esbuild worker 完全可以装作没收到，继续跑。<br>
+    · <strong>更要命的是 bash 的行为</strong>：非交互式的 bash 收到 SIGTERM 之后自己退出，<strong>但它不会把这个信号转发给它已经起好的子进程</strong>。<br>
+    · 于是 50ms 后的真实场面很可能是：<strong>bash 死了</strong>（<code>child.wait()</code> 返回 <code>Ok</code>，从 harness 的视角看，"它乖乖自己退了"），<strong>而 npm、node、四个 worker、那个 <code>sleep 30 &amp;</code>——一个都没死</strong>，正走在被 init 领养、变成孤儿的路上。<br><br>
+    <strong>"残余"指的就是它们</strong>——原进程组里除了那个直接子进程之外、还赖着没走的成员。所以：只要刚才那发 SIGTERM 确实打到了一个活着的组（<code>should_escalate == true</code>），<strong>那么不管直接子进程退没退，都要再对这个组补一发 SIGKILL，把没走的成员扫干净。</strong>反过来，如果 <code>should_escalate == false</code>，说明发 SIGTERM 的时候这个组就已经空了，没有任何残余可扫——那就别多此一举。<br><br>
+    <strong>顺手回收一个前面埋的伏笔：</strong>注意源码这里是直接把 <code>child.id()</code>（子进程的 <strong>PID</strong>）当成 <strong>PGID</strong> 传进 <code>terminate_process_group</code> 的。<strong>凭什么能这么干？</strong>因为 spawn 的时候 <code>pre_exec</code> 里调了 <code>setsid()</code>，这个子进程当场成了新会话的首进程（session leader）兼新进程组的组长——<strong>而组长的 PID 就等于 PGID</strong>。前面 OS 速览框里那条不起眼的规矩，在这里兑现了。
+  </div>
+
+  <p>这几个进程组操作全部实现在 <code>utils/pty/src/process_group.rs</code>，一水儿的 libc 直调，全是教科书上的那几个 POSIX 接口：</p>
+  <pre><code>setsid()                                     // detach_from_tty；失败(EPERM)就退而求其次用 setpgid(0,0)
+setpgid(0, 0)                                // set_process_group：让子进程自己当组长
+getpgid(pid) → killpg(pgid, SIGKILL)         // kill_process_group_by_pid：一发信号，整组毙命
+killpg(pgid, SIGTERM)                        // terminate_process_group（返回 bool = 有没有打到活组）
+killpg(pgid, SIGINT)                         // interrupt_process_group（给 PTY 会话发 Ctrl+C 用的）
+prctl(PR_SET_PDEATHSIG, SIGTERM) + getppid() 复查竞态   // set_parent_death_signal（Linux）</code></pre>
+  <span class="src">codex-rs/utils/pty/src/process_group.rs</span>
+  <p>最后那行的 <code>getppid()</code> 复查值得一提：<code>prctl(PR_SET_PDEATHSIG)</code> 有个经典竞态——如果父进程恰好在你 fork 完、还没来得及设置 PDEATHSIG 的那个窗口里死了，信号就永远不会来了。所以设完之后要再 <code>getppid()</code> 确认一下爹还是不是原来那个爹，不是就自己了断。<strong>这种级别的偏执，正是"过程管控"这层该有的样子。</strong></p>
+  <p><strong>对比一下：</strong>ClaudeCode 的 tree-kill 是<em>用户态</em>——起个 <code>ps</code>、解析输出、递归找子孙、一个个 <code>kill(pid)</code>。中间存在竞态（你 ps 完到你 kill 之间，进程树可能又变了），也慢。Codex 走<em>内核进程组</em>——<code>killpg</code> 一个系统调用干掉整棵树，原子、干净、可靠。代价是你必须在 spawn 的时候就把 <code>setsid</code> 做对。</p>
+
+  <figure>
+    <svg viewBox="0 0 780 250" role="img" aria-label="两个项目的杀进程升级流程对比">
+      <defs>
+        <marker id="q7b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <text class="lbl-cc" x="20" y="26">ClaudeCode — 一步到位</text>
+      <g class="arrow">
+        <path d="M172 58 L214 58" marker-end="url(#q7b)"/>
+        <path d="M410 58 L452 58" marker-end="url(#q7b)"/>
+      </g>
+      <rect class="box-cc" x="20" y="38" width="152" height="42" rx="6"/>
+      <text class="lbl-cc" x="96" y="56" text-anchor="middle"><tspan x="96">触发 kill / 超时</tspan><tspan x="96" dy="15">不区分信号</tspan></text>
+      <rect class="box" x="216" y="38" width="192" height="42" rx="6"/>
+      <text class="lbl" x="312" y="56" text-anchor="middle"><tspan x="312">tree-kill（ps 遍历树）</tspan><tspan x="312" dy="15">用户态，逐个 PID</tspan></text>
+      <rect class="box-hi" x="454" y="38" width="150" height="42" rx="6"/>
+      <text class="lbl-hi" x="529" y="56" text-anchor="middle"><tspan x="529">SIGKILL</tspan><tspan x="529" dy="15">退出码 137</tspan></text>
+
+      <line class="arrow dashed" x1="20" y1="108" x2="762" y2="108"/>
+
+      <text class="lbl-cx" x="20" y="138">Codex（取消路径）— 三段升级，给"听得懂 SIGTERM"的进程留清理窗口</text>
+      <g class="arrow">
+        <path d="M154 170 L196 170" marker-end="url(#q7b)"/>
+        <path d="M356 170 L398 170" marker-end="url(#q7b)"/>
+        <path d="M550 170 L592 170" marker-end="url(#q7b)"/>
+      </g>
+      <rect class="box-cx" x="20" y="150" width="134" height="42" rx="6"/>
+      <text class="lbl-cx" x="87" y="168" text-anchor="middle"><tspan x="87">cancel token</tspan><tspan x="87" dy="15">Cancelled</tspan></text>
+      <rect class="box-cx" x="198" y="150" width="158" height="42" rx="6"/>
+      <text class="lbl-cx" x="277" y="168" text-anchor="middle"><tspan x="277">killpg SIGTERM</tspan><tspan x="277" dy="15">① 礼貌地请你退</tspan></text>
+      <rect class="box" x="400" y="150" width="150" height="42" rx="6"/>
+      <text class="lbl" x="475" y="168" text-anchor="middle"><tspan x="475">等 50ms 宽限</tspan><tspan x="475" dy="15">② child.wait()</tspan></text>
+      <rect class="box-hi" x="594" y="150" width="168" height="42" rx="6"/>
+      <text class="lbl-hi" x="678" y="168" text-anchor="middle"><tspan x="678">killpg SIGKILL</tspan><tspan x="678" dy="15">③ 超时或补刀清残余</tspan></text>
+
+      <text class="cap" x="20" y="228">超时路径和 Ctrl+C 路径不给宽限，直接 killpg SIGKILL 整组</text>
+    </svg>
+    <figcaption>CC 永远一步 SIGKILL；Codex 取消时先 SIGTERM、留 50ms、再 SIGKILL，而且打的都是整个进程组</figcaption>
+  </figure>
+
+  <h3>输出捕获：分离 + 合成，字节封顶</h3>
+  <p><code>consume_output</code>（<code>exec.rs:983-994</code>）给 stdout 和 stderr 各起一个 <code>tokio::spawn(read_output(...))</code>——就是前面说的"往运行时里扔一个异步任务"。用起来像起了一个线程，但代价小得多：它<strong>不是</strong>真的 OS 线程，而是运行时里的一条待办事项，起几千个都不心疼。<code>read_output</code>（<code>exec.rs:1100</code>）循环读 8KB 一块，边读边往 UI 发 <code>ExecCommandOutputDelta</code> 事件做流式显示，同时用 <code>append_capped</code> 给缓冲区封顶：</p>
+  <pre><code>// core/src/exec.rs:69-80
+const READ_CHUNK_SIZE: usize = 8192;
+const AGGREGATE_BUFFER_INITIAL_CAPACITY: usize = 8 * 1024;
+pub(crate) const MAX_EXEC_OUTPUT_DELTAS_PER_CALL: usize = 10_000;   // 一次调用最多推 1 万个增量事件</code></pre>
+  <span class="src">core/src/exec.rs:69-80,983-994,1100</span>
+  <p class="note"><strong>一个可见性标记：</strong><code>pub(crate)</code> = "只在本 crate（≈ 一个库）内部可见"，作用跟不对外导出的内部符号差不多。</p>
+  <p>和 ClaudeCode 最大的不同：<strong>Codex 保留 stdout / stderr 分离</strong>（两条管道、两个读任务），同时另外合成一份 <code>aggregated_output</code> 给模型看。两条流抢那 1 MiB 额度时的分配策略挺有意思：</p>
+  <pre><code>// Under contention, reserve 1/3 for stdout and 2/3 for stderr; rebalance unused stderr to stdout.
+let want_stdout = stdout.text.len().min(max_bytes / 3);</code></pre>
+  <span class="src">core/src/exec.rs:872-880</span>
+  <p>翻译过来：<strong>空间不够时，给 stderr 留 2/3，stdout 只给 1/3；stderr 没用完的再还给 stdout。</strong>这是一个很有品味的判断——命令失败时，救命的信息几乎总在 stderr 里。</p>
+  <p>还有一处必须提：<strong>杀掉子进程之后，还要再给读任务 2 秒（<code>IO_DRAIN_TIMEOUT_MS</code>）去排空管道</strong>，2 秒还排不空就 abort 掉（<code>exec.rs:1064-1088</code>）。注释解释了原因：你杀掉的只是直接的子进程，孙进程可能还攥着管道的写端不放，管道就永远不会 EOF。<strong>——这不就是 ClaudeCode 那个"监听 exit 而不是 close"的同一个问题吗？</strong>同一个坑，一个用"不等 stdio 关闭"绕过，一个用"限时排空"兜住。两条路，同一个教训。</p>
+
+  <h3>持久 PTY：unified_exec 进程池</h3>
+  <p>终于轮到开头那个让你先记住的词了。<strong><code>unified_exec</code> 是 Codex 的杀手锏，也是它敢把一次性 exec 的超时压到 10 秒的底气所在。</strong>它提供的是一个<strong>真正常驻的终端会话</strong>：模型第一次调用它启动一个进程（比如 <code>python -i</code>），拿到一个 <code>process_id</code>；之后用 <code>write_stdin</code> 往<em>同一个会话</em>里继续喂输入。REPL（还记得吧，那个"你敲一行它答一行"的交互式命令行）、<code>ssh</code>、需要交互确认的安装脚本——全靠它。</p>
+
+  <div class="note">
+    <strong><code>portable_pty</code> 是什么？它跟 <code>unified_exec</code> 是什么关系？</strong>（前面那张表里出现过这个词，这里把它讲清楚。）<br><br>
+    <strong><code>portable_pty</code> 是一个第三方 Rust 库</strong>（Rust 管库叫 <strong>crate</strong>），出自终端模拟器 <em>wezterm</em> 项目，版本钉在 <code>0.9.0</code>（<code>codex-rs/Cargo.toml:363</code>）。<br><br>
+    <strong>它只干一件事：把"开一个 PTY"这件事的<em>平台差异</em>抹平。</strong>Unix 上就是 <code>openpty</code>/<code>forkpty</code> 那一套；Windows 上完全是另一套东西，叫 ConPTY。<code>pty.rs:113-122</code> 就能看到这个切换：<code>#[cfg(windows)]</code> 用 <code>ConPtySystem</code>，其它平台用 <code>native_pty_system()</code>。<strong>就是一个跨平台封装库</strong>，省得每处都自己写两套 <code>#ifdef</code>。<br><br>
+    <strong>三层套娃关系，从上到下：</strong><br>
+    ① <code>unified_exec</code>（<code>core/src/unified_exec/</code>）—— 面向模型的那个工具，管会话池、超时、以及池子塞满之后<strong>淘汰谁</strong>（用的是 <strong>LRU</strong>＝Least Recently Used，"<strong>最久没被碰过的那个先踢掉</strong>"，下面还会再碰到这个词）；<br>
+    ② 调用自家的 <code>codex-utils-pty</code> crate（<code>utils/pty/</code>）—— 封装 spawn / 进程组 / 信号；<br>
+    ③ 它内部再用 <code>portable_pty</code> 真正把 PTY 开出来。<br><br>
+    <span class="src">core/src/unified_exec/process_manager.rs:1100 → utils/pty/src/pty.rs:113-122 → codex-rs/Cargo.toml:363</span><br><br>
+    <strong>所以：后面讲 <code>unified_exec</code> 的每个持久会话时，底下真正开 PTY 的那一下，就是它。</strong><br><br>
+    另外顺带一提一个正好接上前文的细节：<code>portable_pty</code> 在 Unix 上会把 PTY 里的子进程<strong>直接立成新的 session leader</strong>——就是 OS 速览框里 <code>setsid()</code> 那一条讲的"会话首进程"，也就是我们一直在说的那个"组长"——<strong>所以 PID == PGID</strong>。这正好让前面那套"拿 pid 当 pgid、<code>killpg</code> 整组回收"的逻辑<strong>可以原样复用到 PTY 会话上</strong>（<code>pty.rs:185-190</code> 的注释就是这么写的）。
+  </div>
+
+  <pre><code>// core/src/unified_exec/mod.rs:64-73
+pub(crate) const MIN_YIELD_TIME_MS: u64 = 250;                     // 至少等 250ms 再回话，好收点输出
+pub(crate) const MIN_EMPTY_YIELD_TIME_MS: u64 = 5_000;             // 空的 write_stdin（纯轮询）至少等 5s
+pub(crate) const MAX_YIELD_TIME_MS: u64 = 30_000;                  // 单次最多等 30s
+pub(crate) const DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS: u64 = 300_000;  // 后台终端 5 分钟
+pub(crate) const DEFAULT_MAX_OUTPUT_TOKENS: usize = 10_000;
+pub(crate) const UNIFIED_EXEC_OUTPUT_MAX_BYTES: usize = 1024 * 1024;         // 1 MiB
+pub(crate) const MAX_UNIFIED_EXEC_PROCESSES: usize = 64;           // 进程池上限 64 个</code></pre>
+  <span class="src">core/src/unified_exec/mod.rs:64-73</span>
+  <p>这里的 <strong>yield time</strong>（让步时间）是个有意思的概念，值得解释：交互式会话不像一次性命令有明确的"结束"——你敲一行 <code>print(1+1)</code>，输出可能 5 毫秒就来了；也可能这条命令要跑半天。<strong>所以 harness 必须自己决定"我等多久，就把目前收到的输出打包回给模型"。</strong>至少等 250ms（免得话没说完就急着回）、最多等 30s（免得让模型干等）——这两个数字划定的就是这个权衡区间。</p>
+  <p>会话本身存在 <code>ProcessStore</code> 里（<code>HashMap&lt;i32, ProcessEntry&gt;</code> ≈ <code>std::unordered_map&lt;int, ProcessEntry&gt;</code>，<code>mod.rs:122</code>），每条记录带一个 <code>last_used</code> 时间戳做 LRU 淘汰——池子满了 64 个，就把最久没碰过的那个踢掉。</p>
+  <p>PTY 的底层在 <code>utils/pty/src/pty.rs</code>：spawn 时同样在 <code>pre_exec</code> 里 <code>setsid()</code>（<code>pty.rs:336</code>），并记下 <code>process_group_id</code>（<code>pty.rs:355</code>）；终止走 <code>RawPidTerminator</code>（<code>pty.rs:419</code>）——名字直白，就是"拿着裸 pid 去发信号的那个家伙"，SIGINT / SIGKILL 都是打进程组。<code>ProcessHandle</code> 实现了 <code>Drop</code>（<code>process.rs:267-269</code>）——<code>Drop</code> 就是"对象销毁时自动执行的清理动作"，也就是析构函数那个位置；而它这里的清理动作正是 terminate。<strong>于是句柄一没人持有，会话进程就跟着被收掉，天然防孤儿。</strong>terminate 还分两级：<code>request_terminate()</code>（<code>process.rs:221</code>）只杀子进程、保留读写任务好把剩下的输出收完；<code>terminate()</code>（<code>process.rs:241</code>）杀子进程 + abort 掉辅助任务，彻底清场。</p>
+  <p>最后一个细节很关键：<code>signal(ProcessSignal::Interrupt)</code>（<code>process.rs:229</code>）会往会话的进程组发 SIGINT——<strong>也就是说，模型可以对一个持久会话"按 Ctrl+C"</strong>。一个跑飞了的 <code>pytest</code>，模型能自己把它掐掉，而不用把整个会话炸掉重来。<strong>这是 CC 那套"每命令新 shell"在结构上就给不了的能力。</strong></p>
+
+  <h3>中断（Ctrl+C）传播：一条三层嵌套的取消链</h3>
+
+  <div class="note">
+    <strong>又是几个 Codex 特有名词，先垫一下：</strong><br><br>
+    <strong>submission queue / event queue（双通道）。</strong>Codex 的核心不是一条函数调用链，而是两个队列：外面（UI / CLI）往 <em>submission queue</em> 里投递"操作"（<code>Op</code>），核心处理完从 <em>event queue</em> 里吐"事件"回去。生产者-消费者，两个方向解耦。架构全貌见 <a href="../foundations/f4-two-architectures.html">前置4 · 两个项目的架构地图</a>。<br><br>
+    <strong><code>Op::Interrupt</code>。</strong><code>Op</code> 是个 Rust <code>enum</code>（枚举），每一种操作是它的一个变体，<code>Op::Interrupt</code> 就是"用户要中断"这一种。<br>
+    这里有一处跟平常见的枚举不一样，值得说一句：<strong>Rust 的枚举变体后面还能自己挂一份数据</strong>——"用户发言"那个变体挂着用户输入的那句话，而 <code>Interrupt</code> 什么都不用挂（中断这件事本身就是全部信息）。<strong>所以 <code>Op</code> 与其说是"一堆整数常量"，不如说是一个<em>消息类型</em>：一个值同时说清了"这是哪种操作"和"这次操作带了什么参数"</strong>——正好可以整个扔进队列里。<br><br>
+    <strong>turn（回合）。</strong>模型和 harness 之间"你一句我一句"的一轮完整交互——从用户提问开始，到模型不再要求调工具、给出最终答复为止，中间可能来回调十几次工具（详见 <a href="../foundations/f2-how-llm-is-called.html">前置2</a>）。中断的粒度就是 turn：<strong>取消一个 turn，意味着这一轮里所有还在跑的东西都得停。</strong><br><br>
+    <strong><code>CancellationToken</code>（取消令牌）。</strong>tokio 提供的一个<strong>共享的取消开关</strong>：一处 <code>cancel()</code>，所有持有它、正在 <code>await</code> 的地方都会醒过来，各自收手。注意它是<strong>协作式</strong>的——它只负责通知，真正的收手动作要各处自己写（比如 exec 那边收到通知后才去发信号杀进程）。跟 CC 那个 <code>AbortSignal</code> 是同一类东西，区别是它能一路贯穿整棵异步调用树。<strong>（前面 exec 里那条 <code>Cancelled</code> 分支，就是被它触发的。）</strong>
+  </div>
+
+  <p>链路是这样的：<code>Op::Interrupt</code> 进 <code>submission_loop</code>（<code>handlers.rs:726-727</code>）→ <code>interrupt(&amp;sess)</code> → <code>sess.interrupt_task()</code>（<code>session/mod.rs:3950</code>）→ <code>abort_all_tasks(TurnAbortReason::Interrupted)</code>。真正的关键在 <code>handle_task_abort</code>：</p>
+  <pre><code>// codex-rs/core/src/tasks/mod.rs:841-855
+task.cancellation_token.cancel();            // 触发上面 exec 里那条 Cancelled 路径（SIGTERM→50ms→SIGKILL）
+task.turn_context.turn_metadata_state.cancel_git_enrichment_task();   // 这一行下面单独解释
+select! {
+    _ = task.done.notified() =&gt; {},          // 任务自己优雅收尾了
+    _ = tokio::time::sleep(Duration::from_millis(GRACEFULL_INTERRUPTION_TIMEOUT_MS)) =&gt; {  // 100ms
+        warn!("task {sub_id} didn't complete gracefully after {}ms", ...);
+    }
+}
+task.handle.abort();                         // 兜底：直接把这个 tokio 任务抹掉</code></pre>
+  <span class="src">codex-rs/core/src/tasks/mod.rs:67(=100ms),492,840-855 · session/mod.rs:3950</span>
+  <p class="note"><strong>这段代码怎么读：</strong><code>select!</code> 又出现了——分支写法跟前面拆过的一模一样：<code>_ = task.done.notified() =&gt; {}</code> 就是"等'任务说完事了'这个通知，返回值我不要"；<code>_ = tokio::time::sleep(100ms) =&gt; {...}</code> 就是"等 100 毫秒"。两者<strong>赛跑，谁先到算谁</strong>——这就是"给 100ms 宽限"的实现方式。<code>done.notified()</code> 是在等一个通知，作用跟条件变量的 <code>wait()</code> 一样。最后 <code>task.handle.abort()</code> 是 tokio 特有的能力：<strong>直接把一个异步任务从运行时里抹掉。</strong>线程可没这个待遇——强杀一个 OS 线程是不安全的，做不了；而这里的"任务"只是运行时里的一条待办事项，<strong>抹掉它不涉及任何操作系统层面的暴力操作</strong>。</p>
+
+  <div class="note">
+    <strong>那个 <code>cancel_git_enrichment_task()</code> 是从哪冒出来的？——它看着像噪音，其实是整套设计的一个缩影。</strong><br><br>
+    <strong>先说 "git enrichment"（给这一轮的元数据"补料"）是什么。</strong>Codex 每开一个 turn，都会给这一轮记一份元数据：谁问的、什么时候、在哪个仓库里、<strong>当时代码是什么状态</strong>（用于会话记录和日志）。而最后那项"当时代码是什么状态"，得<strong>真的去跑几条 git 命令</strong>才知道：<br>
+    · <code>git rev-parse HEAD</code> —— 当前 commit 的 sha<br>
+    · <code>git remote</code> —— 远端地址<br>
+    · 工作区脏不脏 —— 有没有未提交的改动<br>
+    <span class="src">codex-rs/git-utils/src/info.rs:174-186 · core/src/turn_metadata.rs:315-321</span><br><br>
+    <strong>跑 git 是要花时间的</strong>（源码给这几条命令的超时是 5 秒，<code>info.rs:69</code>）。所以 Codex 不让这件事挡住主流程，而是在 turn 一开始就 <code>tokio::spawn</code> 一个<strong>后台任务</strong>去采集，采完了再把结果补进这一轮的元数据里（<code>turn_metadata.rs:272-303</code>，从 <code>session/turn_context.rs:787</code> 发起）。<br><br>
+    <strong>于是这一行就自明了：turn 都被用户中断了，这份元数据没人要了。</strong>那个还在后台跑 git 的任务再跑下去纯属浪费——甚至会往一个已经作废的 turn 上写东西。所以中断的第一时间就把它的任务句柄 <code>abort()</code> 掉（<code>turn_metadata.rs:305-312</code>）。<br><br>
+    <strong>而这里有一个非常漂亮的连锁反应，正好把前面那个 <code>kill_on_drop(true)</code> 兑现了一次：</strong><br>
+    <code>task.abort()</code> → 那个后台任务被<strong>抹掉、它持有的东西跟着销毁</strong> → 里头那个 <code>git</code> 子进程的 <code>Child</code> 句柄也就跟着销毁 → <strong>而那个 <code>git</code> 进程 spawn 的时候正好写了 <code>.kill_on_drop(true)</code></strong>（<code>git-utils/src/info.rs:455</code>）→ <strong>于是正在跑的那个 <code>git</code> 进程当场被 SIGKILL 收掉。</strong><br>
+    一行 <code>abort()</code>，连带把它孵出来的 git 子进程也一起清干净了。<strong>这就是"析构即清理"顺着异步调用树一路传导下去：上层任务一没，它手里攥着的句柄跟着销毁，句柄背后的那个真实进程也就跟着被收走。</strong><br><br>
+    <strong>所以这一行不是噪音，它是本页那条主线的又一次体现：取消一个 turn，就意味着这一轮里所有还在跑的东西都得停。</strong>正在跑的 bash 命令要停（上一行的 <code>cancellation_token.cancel()</code>），后台采集 git 的任务要停（这一行），最后连 tokio 任务本身也要被抹掉（下面的 <code>handle.abort()</code>）。<strong>一个都不许留。</strong>
+  </div>
+
+  <p>所以完整的中断链是<strong>三层嵌套的宽限期</strong>，像剥洋葱一样一层层加压：</p>
+  <ol>
+    <li><strong>取消令牌</strong> <code>cancel()</code> ——礼貌地通知所有人"这轮不干了"（顺便把 git 采集这类后台尾巴一并掐掉）；</li>
+    <li><strong>命令层</strong>：正在跑的 bash 收到 SIGTERM → 50ms 宽限 → SIGKILL 打整个进程组；</li>
+    <li><strong>任务层</strong>：等 100ms 看这个 turn 能不能自己收干净 → 不能就 <code>handle.abort()</code> 强行抹掉。</li>
+  </ol>
+  <p>对比一下 CC：<strong>CC 的中断是"你先接着跑，我旁边看着"，Codex 的中断是"层层宽限之后，一定给你收干净"。</strong>没有对错，是两种产品直觉。</p>
+
+  <figure>
+    <svg viewBox="0 0 780 234" role="img" aria-label="两个项目的中断语义对比">
+      <defs>
+        <marker id="q7c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <text class="lbl-cc" x="20" y="26">ClaudeCode — interrupt 不杀，转后台保住部分输出</text>
+      <g class="arrow">
+        <path d="M186 58 L226 58" marker-end="url(#q7c)"/>
+        <path d="M420 58 L460 58" marker-end="url(#q7c)"/>
+      </g>
+      <rect class="box-cc" x="20" y="38" width="166" height="42" rx="6"/>
+      <text class="lbl-cc" x="103" y="56" text-anchor="middle"><tspan x="103">abort('interrupt')</tspan><tspan x="103" dy="15">用户插了句新话</tspan></text>
+      <rect class="box" x="228" y="38" width="192" height="42" rx="6"/>
+      <text class="lbl" x="324" y="56" text-anchor="middle"><tspan x="324">reason==='interrupt'?</tspan><tspan x="324" dy="15">是 → return，不 kill</tspan></text>
+      <rect class="box-hi" x="462" y="38" width="182" height="42" rx="6"/>
+      <text class="lbl-hi" x="553" y="56" text-anchor="middle"><tspan x="553">转后台，进程继续跑</tspan><tspan x="553" dy="15">模型还能看部分输出</tspan></text>
+
+      <line class="arrow dashed" x1="20" y1="106" x2="762" y2="106"/>
+
+      <text class="lbl-cx" x="20" y="136">Codex — 取消即杀，协作式 token 贯穿整个回合</text>
+      <g class="arrow">
+        <path d="M156 168 L196 168" marker-end="url(#q7c)"/>
+        <path d="M356 168 L396 168" marker-end="url(#q7c)"/>
+        <path d="M576 168 L616 168" marker-end="url(#q7c)"/>
+      </g>
+      <rect class="box-cx" x="20" y="148" width="136" height="42" rx="6"/>
+      <text class="lbl-cx" x="88" y="166" text-anchor="middle"><tspan x="88">Op::Interrupt</tspan><tspan x="88" dy="15">token.cancel()</tspan></text>
+      <rect class="box-cx" x="198" y="148" width="158" height="42" rx="6"/>
+      <text class="lbl-cx" x="277" y="166" text-anchor="middle"><tspan x="277">命令层升级</tspan><tspan x="277" dy="15">TERM/50ms/KILL</tspan></text>
+      <rect class="box" x="398" y="148" width="178" height="42" rx="6"/>
+      <text class="lbl" x="487" y="166" text-anchor="middle"><tspan x="487">任务层 100ms 宽限</tspan><tspan x="487" dy="15">等 done.notified()</tspan></text>
+      <rect class="box-hi" x="618" y="148" width="144" height="42" rx="6"/>
+      <text class="lbl-hi" x="690" y="166" text-anchor="middle"><tspan x="690">handle.abort()</tspan><tspan x="690" dy="15">兜底抹掉任务</tspan></text>
+
+      <text class="cap" x="20" y="222">CC：中断是"暂停 + 旁观"；Codex：中断是"层层宽限之后的强制取消"</text>
+    </svg>
+    <figcaption>同样是 Ctrl+C，CC 保命转后台让模型继续观察，Codex 层层宽限后一定收干净</figcaption>
+  </figure>
+
+  <h3>exec-server：更新的重构方向</h3>
+  <p>顺带一提：<code>codex-rs/exec-server/</code>（其中 <code>local_process.rs</code> 有 47KB）正在把"进程执行 / 文件系统访问"抽成一个独立的 server 进程（还带 <code>process_sandbox.rs</code>），和现在这套直接 spawn 并存。这是较新的路径，默认走的还是上面 core 里的直接 spawn，所以本页不展开——但它指向的方向很清楚：<strong>把执行这件事从 harness 主进程里彻底隔离出去</strong>。沙箱那条线见 <a href="q8-sandbox-runtime.html">q8 · 沙箱运行时</a>。</p>
+
+  <h2>直接对照</h2>
+
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode</span></h4>
+      <p><strong>宽松 + 保命。</strong>默认 120s、上限 600s，超时优先"转后台不打断"，把长命令当正常事，靠后台任务 + 完成通知消化掉。杀进程用 tree-kill 一律 SIGKILL，简单粗暴、跨平台。中断故意不杀——很为 agent 着想。代价：<strong>没有真正的交互能力</strong>，想让模型用 REPL，得靠单独的 <strong>tmux</strong> 集成（tmux 是<em>终端复用器</em>：一个常驻后台、替你把一堆终端会话一直开着不关的程序，别的程序可以往某个会话里"敲键盘"、再把当前屏幕内容读回来。CC 用它<strong>从外部借来"持久终端"这个能力</strong>，相当于把 Codex 内建的 <code>unified_exec</code> 外包给了一个外部工具；见 <code>src/setup.ts:196-236</code>、<code>src/history.ts:412</code>）。另外退出码要靠 128+signal 约定自己拼。</p>
+      <span class="src">120s · tree-kill/SIGKILL · interrupt 转后台 · 合并进单文件</span>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex</span></h4>
+      <p><strong>极紧 + 系统化。</strong>默认 10s，逼你把长任务挪去持久终端；杀进程用 killpg 打整组 + SIGTERM→50ms→SIGKILL 三段升级，给听得懂 SIGTERM 的进程留清理窗口，再叠上 PDEATHSIG + kill_on_drop 双保险。真交互能力强（<code>write_stdin</code>、能对会话发 SIGINT）。代价：得管一整套进程生命周期、LRU、64 上限。</p>
+      <span class="src">10s · killpg/三段升级 · cancel token · 分离双管道</span>
+    </div>
+  </div>
+
+  <p class="note"><strong>现在再看这张全表，每个词都应该认识了</strong>——它是前面那张"路标表"的完整版，把所有源码级细节一次摆齐。</p>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>维度</th><th>ClaudeCode (Node/TS)</th><th>Codex (Rust)</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>底层原语</td><td><code>child_process.spawn</code>（无 PTY）</td><td><code>tokio::process::Command</code>（一次性）+ <code>portable_pty</code>（持久会话）</td></tr>
+        <tr><td>shell 模型</td><td>每命令新 shell + cwd/env 快照回写（伪持久）</td><td>老模型一次性 exec；新模型 unified_exec 真 PTY 池</td></tr>
+        <tr><td>默认超时</td><td><strong>120s</strong>（上限 600s）</td><td><strong>10s</strong>（持久终端 300s）</td></tr>
+        <tr><td>超时后行为</td><td>优先<strong>转后台，不打断</strong></td><td>直接杀，报 <code>EXEC_TIMEOUT_EXIT_CODE=124</code></td></tr>
+        <tr><td>杀进程机制</td><td><code>tree-kill</code>（用户态 ps 遍历）</td><td><code>killpg</code>（内核进程组，一次 syscall）+ <code>start_kill</code> 补刀</td></tr>
+        <tr><td>信号策略</td><td><strong>始终 SIGKILL</strong></td><td>取消时 <strong>SIGTERM→50ms→SIGKILL</strong> 三段升级</td></tr>
+        <tr><td>进程组</td><td><code>spawn({detached:true})</code>（新 pgid）</td><td><code>pre_exec</code> 里 <code>setsid()</code> / <code>setpgid(0,0)</code>（PID==PGID）</td></tr>
+        <tr><td>防孤儿</td><td>registerCleanup + killShellTasksForAgent（<strong>纯用户态</strong>）</td><td><code>PR_SET_PDEATHSIG</code> + <code>kill_on_drop</code> + <code>Drop</code>（<strong>内核兜底 + 析构自动清理</strong>）</td></tr>
+        <tr><td>输出捕获</td><td>stdout+stderr <strong>合并</strong>进单个文件 fd（O_APPEND）</td><td><strong>分离</strong>双管道 + 合成 aggregated + delta 事件</td></tr>
+        <tr><td>进度方式</td><td>轮询文件尾部（tail）</td><td>实时推 8KB 的 delta 事件流给 UI</td></tr>
+        <tr><td>中断语义</td><td>reason=<code>interrupt</code> 时<strong>不杀，转后台</strong></td><td><code>cancellation_token.cancel()</code> → SIGTERM 优雅升级</td></tr>
+        <tr><td>后台/交互</td><td><code>LocalShellTask</code> 框架，写盘 + 完成通知</td><td><code>unified_exec</code> 进程池（≤64），<code>write_stdin</code> 复用</td></tr>
+        <tr><td>输出上限</td><td>盘上 5GB · 给模型 30k 字符（上限 150k）</td><td>1 MiB（一次性 &amp; unified_exec 缓冲）</td></tr>
+        <tr><td>不等孙进程</td><td>监听 <code>exit</code> 而非 <code>close</code></td><td>杀完之后限时 2s 排空管道</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>共同点：两边独立长出来的同一套工程智慧</h3>
+  <div class="note">
+    <p>这五条是本页最值得记的东西——两个团队、两种语言、互不相干，却在同样的地方拐了同样的弯。<strong>凡是你要写"跑外部命令"的代码，这五个坑迟早也会来找你。</strong></p>
+    <ol>
+      <li><strong>把 stdin 关掉 / 重定向</strong>，防 ripgrep 这类命令死等输入（CC 加 <code>&lt; /dev/null</code>；Codex 用 <code>Stdio::null()</code>）。两边的注释指向的是同一个 ripgrep 行为。</li>
+      <li><strong>让子进程自成新进程组 / 新会话</strong>（CC <code>detached:true</code>；Codex <code>setsid</code>/<code>setpgid</code>），这样才能整组回收。</li>
+      <li><strong>输出必须封顶</strong>（CC 盘上 5GB + 给模型 30k 字符；Codex 1MiB）。不封顶，迟早有一次 768GB。</li>
+      <li><strong>绝不等孙进程</strong>（CC 监听 <code>exit</code> 而非 <code>close</code>；Codex 杀完限时 2s 排空管道就放手）。孙进程攥着 fd 不放是挂死的头号原因。</li>
+      <li><strong>要有一条不依赖"优雅退出"的兜底防线</strong>（CC 的 registerCleanup + killShellTasksForAgent；Codex 的 PDEATHSIG + kill_on_drop + Drop impl）。你的清理代码总有跑不到的时候。</li>
+    </ol>
+  </div>
+
+  <h2>附：关键常量速查</h2>
+  <div class="tw">
+    <table>
+      <thead><tr><th></th><th>常量</th><th>值</th><th>位置</th></tr></thead>
+      <tbody>
+        <tr><td><span class="tag tag-cc">CC</span></td><td>exec 兜底超时</td><td>30 min</td><td><code>Shell.ts:44</code></td></tr>
+        <tr><td><span class="tag tag-cc">CC</span></td><td>bash 默认 / 上限超时</td><td>120s / 600s</td><td><code>timeouts.ts:2-3</code></td></tr>
+        <tr><td><span class="tag tag-cc">CC</span></td><td>助手模式阻塞预算</td><td>15s</td><td><code>BashTool.tsx:57</code></td></tr>
+        <tr><td><span class="tag tag-cc">CC</span></td><td>磁盘看门狗间隔</td><td>5s</td><td><code>ShellCommand.ts:54</code></td></tr>
+        <tr><td><span class="tag tag-cc">CC</span></td><td>卡死检查间隔 / 阈值 / 尾窥</td><td>5s / 45s / 1KB</td><td><code>LocalShellTask.tsx:24-38</code></td></tr>
+        <tr><td><span class="tag tag-cc">CC</span></td><td>输出磁盘上限</td><td>5GB</td><td><code>diskOutput.ts:30</code></td></tr>
+        <tr><td><span class="tag tag-cc">CC</span></td><td>给模型的字符上限</td><td>30k / 150k</td><td><code>outputLimits.ts</code></td></tr>
+        <tr><td><span class="tag tag-cc">CC</span></td><td>kill 信号 / 退出码</td><td>始终 SIGKILL / 137</td><td><code>ShellCommand.ts:340,49</code></td></tr>
+        <tr><td><span class="tag tag-cx">CX</span></td><td>一次性 exec 默认超时</td><td>10s</td><td><code>exec.rs:58</code></td></tr>
+        <tr><td><span class="tag tag-cx">CX</span></td><td>取消时 SIGTERM→KILL 宽限</td><td>50ms</td><td><code>exec.rs</code></td></tr>
+        <tr><td><span class="tag tag-cx">CX</span></td><td>杀完排空管道</td><td>2s</td><td><code>exec.rs:89</code></td></tr>
+        <tr><td><span class="tag tag-cx">CX</span></td><td>timeout 退出码</td><td>124</td><td><code>exec.rs</code></td></tr>
+        <tr><td><span class="tag tag-cx">CX</span></td><td>读块大小 / delta 上限</td><td>8192B / 10,000</td><td><code>exec.rs:69,80</code></td></tr>
+        <tr><td><span class="tag tag-cx">CX</span></td><td>输出字节上限</td><td>1 MiB</td><td><code>exec.rs</code></td></tr>
+        <tr><td><span class="tag tag-cx">CX</span></td><td>任务中断宽限</td><td>100ms</td><td><code>tasks/mod.rs:67</code></td></tr>
+        <tr><td><span class="tag tag-cx">CX</span></td><td>git 元数据采集超时</td><td>5s</td><td><code>git-utils/src/info.rs:69</code></td></tr>
+        <tr><td><span class="tag tag-cx">CX</span></td><td>持久终端超时</td><td>300s</td><td><code>unified_exec/mod.rs:69</code></td></tr>
+        <tr><td><span class="tag tag-cx">CX</span></td><td>持久会话 yield 区间</td><td>250ms–30s</td><td><code>unified_exec/mod.rs:64,68</code></td></tr>
+        <tr><td><span class="tag tag-cx">CX</span></td><td>持久进程池上限</td><td>64</td><td><code>unified_exec/mod.rs:73</code></td></tr>
+        <tr><td><span class="tag tag-cx">CX</span></td><td>PTY 库</td><td><code>portable-pty</code> 0.9.0</td><td><code>codex-rs/Cargo.toml:363</code></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2>可以内化什么</h2>
+  <div class="note">
+    <ul>
+      <li><strong>超时策略反过来决定了整个执行模型。</strong>Codex 把默认超时压到 10s，不是抠门——是拿它当设计约束，把长任务从一次性 shell 里挤出去，逼模型改用持久终端。CC 给 120s + 自动转后台，则是把长命令当一等公民来伺候。所以定超时之前先问自己一句：<strong>你想鼓励哪种用法？</strong>这个数字会替你回答。</li>
+      <li><strong>杀进程有"礼貌"和"可靠"两个独立维度，别混为一谈。</strong>SIGTERM→宽限→SIGKILL 是<em>礼貌</em>，给进程留清理窗口；打<strong>进程组</strong>而不是单个 PID 才是<em>可靠</em>，能连孙进程一起收干净。Codex 两样都占（killpg + 三段升级），CC 用 tree-kill 换来了简单和跨平台。<strong>最要命的错误是只给主进程发一发 SIGKILL 就以为完事了——孙进程一定会漏。</strong></li>
+      <li><strong>"子进程退了" ≠ "这棵树空了"。</strong>这是本页最反直觉、也最值得刻进肌肉记忆的一条：bash 收到 SIGTERM 会自己退，但<strong>不会把信号转发给它的孩子</strong>；<code>wait()</code> 返回成功，只说明你手里那一个句柄对应的进程死了，跟它孵出来的一大家子毫无关系。<strong>所以 Codex 那个"进程都自己退了还要再补一发 killpg"看似多余，实际是唯一正确的做法。</strong></li>
+      <li><strong>"新进程组 + 关 stdin + 不等孙进程"是三条长出来的通用防线。</strong>两个独立项目在这三点上完全趋同：<code>setsid</code>/<code>detached</code> 是为了整组回收、<code>/dev/null</code> 是为了防 ripgrep 死等、<code>exit</code>/限时排空是为了防孙进程攥着 fd 把你挂死。任何要跑外部命令的代码都会踩到，早防早好。</li>
+      <li><strong>"中断"可以是两种完全不同的语义，别想当然。</strong>CC 的 interrupt 是"暂停 + 旁观"（不杀、转后台、让模型继续看部分输出），Codex 是"层层宽限后的强制取消"。前者更为 agent 着想，后者更系统化。选哪个取决于你要处理的是"用户想插句话"还是"用户想叫停"——<strong>这两件事在 UI 上长得一模一样，在语义上天差地别。</strong></li>
+      <li><strong>取消一件事，就要把它拖出来的所有尾巴一起取消。</strong>Codex 中断一个 turn 时，不光杀正在跑的 bash，还顺手 abort 掉那个在后台采集 git 元数据的任务——而因为那个任务里的 git 子进程带着 <code>kill_on_drop</code>，abort 会一路传导下去把 git 进程也收掉。<strong>问自己：我这个"取消"，取消的是整棵树，还是只是树干？</strong></li>
+      <li><strong>把"省 token 的裁剪"和"防崩溃的兜底"分成两套数字。</strong>给模型的 30k 字符 / 1MiB，和防写爆盘的 5GB、防 OOM 的内存上限，是两个量级、两个目的。只用一个上限，结果要么撑爆模型的上下文，要么截掉救命的数据。</li>
+      <li><strong>兜底防线的"层级"决定了它在什么情况下失效。</strong>用户态的清理（CC 的 registerCleanup）只在"程序还活着、还来得及跑代码"时有效；内核级的兜底（Codex 的 PDEATHSIG，加上句柄销毁即杀进程）连"harness 被 kill -9 当场打死"都扛得住。<strong>问自己一句：我的清理代码，在我自己崩溃的那一刻还跑得到吗？</strong></li>
+      <li><strong>无状态和有状态各有各的账要还。</strong>CC 每命令新 shell = 崩溃后不留残留会话，代价是那套 cwd 写盘回读的伪持久 hack，而且永远做不了真交互（只能外接 tmux）；Codex 持久 PTY 池 = 真交互能力，代价是 LRU、64 上限、Drop 兜底一整套生命周期管理。选哪种，取决于你有多需要"让模型坐在一个终端前面"。</li>
+    </ul>
+  </div>
+
+  <div class="rel">
+    <h4>相关</h4>
+    <ul>
+    <li><a href="../foundations/f1-what-is-agent-harness.html">前置1 · 什么是 agent、什么是 harness</a></li>
+    <li><a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 怎么被调用</a></li>
+    <li><a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · TS / Rust 语法速览</a></li>
+    <li><a href="../foundations/f4-two-architectures.html">前置4 · 两个项目的架构地图</a></li>
+    <li><a href="../concepts/04-policy-sandbox.html">04 · Policy & Sandbox</a></li>
+    <li><a href="../deep-dives/q3-long-output.html">Q3 · 超长输出怎么截</a></li>
+    <li><a href="../deep-dives/q8-sandbox-runtime.html">q8-sandbox-runtime · 沙箱到底限制了什么</a></li>
+    </ul>
+  </div>
+
+  <div class="foot">
+    源码分析基于 <a href="https://github.com/Rito-w/ClaudeCode">Rito-w/ClaudeCode</a> 与 <a href="https://github.com/openai/codex">openai/codex</a>。
+  </div>
+
+</div>
+</body>
+</html>

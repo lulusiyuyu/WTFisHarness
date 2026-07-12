@@ -1,0 +1,1315 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tool、MCP、Skill 到底有什么区别？ · WTFisHarness</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<div class="wrap">
+
+  <nav class="nav">
+    <a href="../index.html" class="home">WTFisHarness</a>
+    <a href="../index.html#foundations">前置知识</a>
+    <a href="../index.html#concepts">九大组件</a>
+    <a href="../index.html#deep">专项深挖</a>
+    <a href="../graph.html">关系图</a>
+    <span class="spacer"></span>
+    <a href="https://github.com/Rito-w/ClaudeCode">ClaudeCode</a>
+    <a href="https://github.com/openai/codex">Codex</a>
+  </nav>
+
+  <div class="crumb"><a href="../index.html#deep">专项深挖</a> / q13 · tool-mcp-skill</div>
+
+  <h1>Tool、MCP、Skill 到底有什么区别？</h1>
+
+  <p class="lede">这三个词几乎总是被并列着提，像是三种可以互相替代的插件——"写个 Tool，或者接个 MCP，或者做个 Skill"。这种并列是个错觉：它们<strong>根本不在同一个层级上</strong>。先给一个粗糙、但方向正确的印象——把这三样并列，就像把<strong>「函数」「动态链接库」「操作手册」</strong>并列：函数是干活的；动态链接库是把别人写好的函数拿进来、拿进来之后照样当函数用；而操作手册什么活都不干，它只是写着"这类活该按什么步骤干"。这一页要做的，是把这个印象换成<em>源码级的确证</em>。用的尺子从头到尾只有一把：<strong>这东西最后在发给模型的那次请求里，究竟变成了什么？</strong>量下来的结果很干脆——前两个变成同一样东西，第三个变成另一样。究竟是哪两样，下面第一个方框先把要用到的几个词交代清楚，然后从两个真实项目的源码里一层层证出来。</p>
+
+  <div class="note">
+    <strong>先备几个词。</strong>下面会反复用到；第一次实质出现时正文还会就地再点一句，这里只求建立粗糙印象。
+    <ul>
+      <li><strong>harness</strong>——包在大模型外面、真正动手干活的那层程序。全站的中心句是「<strong>模型只产生意图，不产生效果</strong>」：模型只能<em>请求</em>读文件，真去读硬盘的是 harness。（<a href="../foundations/f1-what-is-agent-harness.html">前置1 · 什么是 agent、什么是 harness</a>）</li>
+      <li><strong>tool_use / tool_result</strong>——模型"调用工具"的实际形态：它在回复里吐出一小块结构化数据（<code>tool_use</code>：我想调 Read，参数是这些），harness 读到后替它执行，再把结果作为一条 <code>tool_result</code> 消息塞回对话，重新发一次请求。这一来一回是本页的主线索。（<a href="../foundations/f2-how-llm-is-called.html">前置2 · 一次 LLM 调用长什么样</a>）</li>
+      <li><strong>role</strong>——每条消息都带一个角色标签：<code>system</code> 是"规矩"，<code>user</code> 是"人说的话"，<code>assistant</code> 是"模型说的话"。<strong>这个标签在本页末尾会突然变得非常重要</strong>，因为它决定一段文字落在请求的哪一段。</li>
+      <li><strong>Responses API</strong>——这个名字下面会碰到两次，一句话讲完：<strong>调大模型不止一种请求格式。</strong>本页会出现两家的格式，<strong>字段名不一样，骨架完全一样</strong>（都是"模型吐出一个工具调用 → harness 替它执行 → 结果回填"这一套）。上面两条讲 <code>tool_use</code> / <code>tool_result</code> / <code>system</code> 用的是 Anthropic 那一套；OpenAI 较新的那套请求格式就叫 <strong>Responses API</strong>，Codex 走的是它。<strong>现在不用背两边的字段名对照</strong>——第二节真正见到 Codex 代码时，会当场把对照表摆出来。</li>
+      <li><strong>schema</strong>——"参数说明书"：描述一个东西有哪些字段、每个字段什么类型、哪些必填。工具的 schema 就相当于一份函数声明。（形状细节见 <a href="q2-tool-schema-wire.html">Q2 · 工具以何形式告诉 LLM</a>）</li>
+      <li><strong>MCP</strong>（Model Context Protocol）——一套让<em>外部程序</em>把能力注册进 harness 的开放协议。本页第四节会说明：它不是"另一种模型调用格式"。</li>
+      <li><strong>Skill</strong>——一个目录，核心是一份 <code>SKILL.md</code>：写着"这类任务该按什么步骤做"。本页第五节会说明：它不执行任何东西。</li>
+      <li><strong>frontmatter</strong>——Markdown 文件<em>开头</em>那一小段按固定格式写的元数据，可以理解成"文件头上的配置块"。<code>SKILL.md</code> 的 <code>name</code> / <code>description</code> / <code>allowed-tools</code> 就写在这里，正文在它下面。</li>
+      <li><strong>context window / token</strong>——模型一次能读进去的篇幅有硬上限，按 token 计。本页后半反复提到的"省 context"，省的就是这个。（<a href="../foundations/f2-how-llm-is-called.html">前置2</a>）</li>
+      <li><strong>缓存前缀 / prompt cache</strong>——这一条<strong>现在只求一个模糊印象，不必弄懂</strong>：每轮对话都要把整段历史重新完整发一遍，而服务端答应，<em>只要这次输入的开头一大段和上次逐字节相同，那一段就不用重算</em>，省的既是钱也是延迟。关键词是"<strong>开头</strong>"。<strong>这条约束是本页后半的暗线，第四节会用一整个方框把它讲透</strong>——它为什么苛刻、为什么工具定义首当其冲、为什么它逼出了"延迟加载"。到那里再真正弄懂也不迟。（完整推演见 <a href="q12-prompt-cache-engineering.html">Q12 · prompt cache 工程</a>）</li>
+      <li><strong>关于代码</strong>——本页贴 TypeScript 和 Rust 源码。<strong>不必事先熟悉这两门语言</strong>：每段代码前后都有中文讲解，凡是不常见的语法都在<em>用到它的前一刻</em>就地拆开说明，顺着读就行。真读到后半篇某个符号一时想不起来，也不用往回翻正文——<a href="#marks">页尾附了一张记号速查表</a>，全页的记号都收在那一处，当字典查即可。系统对照表见 <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · TS/Rust 语法速览</a>。</li>
+    </ul>
+  </div>
+
+  <div class="key">
+    <span class="l">直接回答</span>
+    <strong>它们不在一个层级上，判别法只有一条：看它最终在上下文里留下什么。</strong><br><br>
+    <strong>Tool = 能做什么</strong>——一个可执行函数，模型直接生成调用参数，结果落成 <code>tool_result</code>。<br>
+    <strong>MCP = 外部能力怎么接进来</strong>——一个<em>供应与通信协议</em>。它注册进来的东西，<strong>在模型眼里就是普通 Tool</strong>，字节级一模一样；换掉的只是 harness 内部那段执行代码。结果同样落成 <code>tool_result</code>。<br>
+    <strong>Skill = 应该如何组织这些能力去完成一类任务</strong>——一包提示词与工作流。<strong>它不执行任何东西</strong>，它被展开成一条<em>注入的指令消息</em>进入会话，然后模型照着它去调那些<em>本来就有的</em>工具。<br><br>
+    换句话说：Tool 和 MCP 的区别在<strong>执行后端</strong>（一个在本进程，一个在别的进程），这是一条水平的分工线；而 Skill 和它们的区别在<strong>层级</strong>——它高一层，它是<em>指挥</em>工具的东西，不是工具本身。把三者并列，就像把"函数"、"动态链接库"和"操作手册"并列。
+  </div>
+
+  <p><strong>怎么读这一页。</strong>接下来是从源码一层层往上证。如果更想先看这三样东西<em>合起来</em>是怎么跑的，可以先跳到<a href="#sec10">第十节那个完整的例子</a>——一个"修 GitHub issue"的场景，八步走完，Skill / MCP / Tool 各自站在哪一格看得很清楚——然后再回来看证据。</p>
+
+  <div class="note">
+    <strong>证据边界（本页反复适用）。</strong>ClaudeCode <strong>没有官方开源仓库</strong>——它是以<em>打包压缩后</em>的形式发布出去的。这里有几个词值得当场解释清楚。<strong>Node.js</strong> 是一个<strong>让 JavaScript 脱离浏览器、直接在机器上跑起来的运行环境</strong>——命令行工具和服务端程序都能用它写，ClaudeCode 就是这么一个跑在 Node.js 上的命令行程序。<strong>npm</strong> 则是 Node.js 的包管理平台，大家从上面装 CLI 工具和库，相当于一个"软件源"。<strong>source map</strong> 是打包工具在压缩代码时顺手生成的一张<strong>对照表</strong>，记着"压缩后的这一段，原本对应哪个源文件的第几行"，本意是给开发者调试时把出错位置映射回去用的。有人拿这张对照表反着推，把原始源码大体还原了出来——本站读的 <code>claudecode-src/</code>（对应 <a href="https://github.com/Rito-w/ClaudeCode">Rito-w/ClaudeCode</a>）就是这么来的一份<strong>非官方快照</strong>。因此函数名、常量、行号都可能随版本漂移。Codex 侧的 <code>codex-src/</code> 则是 <a href="https://github.com/openai/codex">openai/codex</a> 官方公开仓库，没有这个问题。<br><br>
+    另外，凡是"某某项目没有 X"，本页一律写成"<strong>当前公开源码中没有看到 X</strong>"。看不到和不存在，是两件事。
+  </div>
+
+  <h2>一、为什么会有这个问题</h2>
+
+  <p>混乱的根源是：这三样东西<strong>在配置界面里长得很像</strong>。要给 agent 加能力，会看到三个入口——写一个工具、连一个 MCP server、放一个 Skill 目录。三个入口并排摆着，很自然就会以为它们是三种同级的方案，接下来的问题就变成"我该选哪个"。</p>
+
+  <p>但"选哪个"是个坏问题。真正该问的是：<strong>这东西最后会以什么形态出现在发给模型的那次请求里？</strong>这个问题只有几个可能的答案，而这几个答案就把三者彻底分开了。</p>
+
+  <p>要看清这一点，得先建立一组对偶——本页所有结论都从它推出来。</p>
+
+  <h2>二、基础对偶：运行时注册表 vs 模型可见的投影</h2>
+
+  <p>harness 内部有一个<strong>真正的工具对象</strong>。它是个很胖的东西——里面装着执行代码、权限规则、并发规则、结果格式化逻辑。ClaudeCode 里这个类型叫 <code>Tool</code>，定义在 <code>Tool.ts</code>，光类型声明就有一百多行。</p>
+
+  <p>下面这段是 TypeScript 的<strong>类型声明</strong>：它只说明"这个对象有哪些字段、每个字段是什么类型"，不含任何实现，作用相当于一个头文件。读之前先把五个记号交代清楚，本页后面还会反复遇到（系统对照表见 <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3</a>）：</p>
+
+  <div class="note">
+    <strong>这段代码里的五个记号。</strong>
+    <ul>
+      <li><code>name: string</code>——<strong>冒号后面是类型</strong>，名字在前、类型在后（和 C 系语言的 <code>string name</code> 正好相反）。函数后面的冒号则是<em>返回值</em>类型。</li>
+      <li><code>readonly</code>——这个字段<strong>只读</strong>：对象造出来之后不能再改它。</li>
+      <li><code>onProgress?</code>、<code>isDestructive?</code>——名字后面挂一个<strong>问号</strong>，表示这一项是<strong>可选的</strong>，可以完全不提供；用之前得先判断它在不在。</li>
+      <li><code>Promise&lt;...&gt;</code>——尖括号里写的是"装在里面的那个类型"（和模板参数的写法一样）。<code>Promise&lt;X&gt;</code> 表示"<strong>现在还没有、将来会给你一个 X</strong>"的异步返回值；函数前面的 <code>async</code> 标记的就是这种函数，调用方要 <code>await</code> 一下才能拿到里面的 X。所以 <code>Promise&lt;ToolResult&lt;Output&gt;&gt;</code> 读作：将来会给你一个 <code>ToolResult</code>，而这个 <code>ToolResult</code> 里装着一个 <code>Output</code>。尖括号套尖括号，只是嵌套。</li>
+      <li>没有函数体的行（如 <code>call(...): Promise&lt;...&gt;</code>）——只是在<strong>声明签名</strong>："凡是想当 Tool 的对象，都必须提供一个这样的方法。"</li>
+    </ul>
+  </div>
+
+  <p>摘几个有代表性的字段：</p>
+
+  <pre><code>export type Tool&lt;...&gt; = {
+  readonly name: string
+  description(input, options): Promise&lt;string&gt;
+  readonly inputSchema: Input
+
+  call(args, context, canUseTool, parentMessage, onProgress?): Promise&lt;ToolResult&lt;Output&gt;&gt;   // 真正的执行代码
+
+  isConcurrencySafe(input): boolean     // 能不能和别的工具并行跑
+  isReadOnly(input): boolean            // 会不会写盘
+  isDestructive?(input): boolean        // 是不是不可逆操作
+  validateInput?(input, context): Promise&lt;ValidationResult&gt;   // 参数校验
+  checkPermissions(...)                 // 要不要问用户
+  maxResultSizeChars: number            // 结果多大就卸载到磁盘
+  isMcp?: boolean
+  readonly shouldDefer?: boolean        // 要不要延迟加载 schema
+  ...
+}</code></pre>
+  <p><span class="src">claudecode-src/src/Tool.ts:362-500</span></p>
+
+  <p>这里面绝大多数字段，<strong>模型一个都看不到</strong>。发给模型的 <code>tools[]</code> 数组，是这个胖对象的一个<strong>投影</strong>——用这个词，取的就是"物体投在墙上的影子"那个意思：<strong>轮廓还在，实体没了。</strong>这层影子是<em>有损</em>的，而且是<em>刻意</em>做成有损的：胖对象里的绝大多数字段被主动扔掉，只留下几项。这次投影发生在一个很具体的地方：</p>
+
+  <pre><code>// Per-request overlay: defer_loading and cache_control vary by call
+// (tool search defers different tools per turn; cache markers move).
+// Explicit field copy avoids mutating the cached base ...
+const schema: BetaToolWithExtras = {
+  name: base.name,
+  description: base.description,
+  input_schema: base.input_schema,
+  ...(base.strict &amp;&amp; { strict: true }),
+  ...(base.eager_input_streaming &amp;&amp; { eager_input_streaming: true }),
+}</code></pre>
+  <p><span class="src">claudecode-src/src/utils/api.ts:211-221</span></p>
+
+  <p>最后那两行 <code>...(base.strict &amp;&amp; { strict: true })</code> 把两个记号叠在了一起，一个一个来：</p>
+
+  <ul>
+    <li><strong>开头的三个点</strong>是 JavaScript 的<strong>展开语法</strong>：把右边那个对象里的字段，<em>原样铺进</em>我正在写的这个对象里。</li>
+    <li><strong><code>A &amp;&amp; B</code> 在这里不是在做真假判断，它是一个<em>会算出一个值来</em>的表达式。</strong>先看这一处的具体含义，不用绕：<code>base.strict &amp;&amp; { strict: true }</code> 这个表达式的值是——<strong><code>base.strict</code> 为真，它的值就是右边那个对象 <code>{ strict: true }</code>；<code>base.strict</code> 为假，它的值就是"什么都没有"（一个空值）。</strong>而把"什么都没有"展开进一个对象里，自然是一个字段都不铺。（这背后是 JavaScript 的一条通用规则：<code>A &amp;&amp; B</code> 在 A 为真时取 B 的值，在 A 为假时取 A 自己的值。）</li>
+  </ul>
+
+  <p>叠起来的效果，就是一句<strong>写在对象字面量内部的 if</strong>。这写法要转个弯才反应得过来，所以直接把它翻译成不用任何技巧的笨写法——下面这段和上面那段<strong>完全等价</strong>：</p>
+
+  <pre><code>// 与上面那段等价的「笨写法」
+const schema = {
+  name: base.name,
+  description: base.description,
+  input_schema: base.input_schema,
+}
+if (base.strict) schema.strict = true                                // ← 为真，才添上这个字段
+if (base.eager_input_streaming) schema.eager_input_streaming = true  // ← 为真，才添上这个字段</code></pre>
+
+  <p>对着笨写法就看清了它的用意：<strong>这两个字段是"有条件地出现"，而不是先铺一个 <code>strict: false</code> 占着位子。</strong>为什么要费这个劲？因为不写，发出去的 JSON 里就<em>一个字节都不会多</em>——第四节会讲清楚，工具定义里多出来的字节，代价比看上去大得多。（三点展开语法第四节还会再用一次，那里才是它真正的高光时刻。）</p>
+
+  <p>看清楚这一点之后再看整体：这是一次<strong>显式的字段逐个拷贝</strong>，不是把整个对象序列化出去。剩下那两个可选字段（<code>strict</code>、<code>eager_input_streaming</code>）也不是"能力描述"，而是给 API 的传输开关。真正描述"这个工具是什么"的，就<strong>三个字段</strong>：<code>name</code>、<code>description</code>、<code>input_schema</code>。</p>
+
+  <figure>
+    <svg viewBox="0 0 760 300" role="img" aria-label="运行时 Tool 对象投影成 API tools 数组，只剩三个字段">
+      <defs>
+        <marker id="q13-ar1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <text class="cap" x="20" y="20">harness 进程内（模型永远看不到）</text>
+      <rect class="box-cc" x="20" y="30" width="270" height="240" rx="8"/>
+      <text class="lbl-cc" x="155" y="54" text-anchor="middle">运行时 Tool 对象</text>
+
+      <rect class="box" x="40" y="68" width="230" height="26" rx="4"/>
+      <text class="lbl mono" x="52" y="86">name</text>
+      <rect class="box" x="40" y="98" width="230" height="26" rx="4"/>
+      <text class="lbl mono" x="52" y="116">description</text>
+      <rect class="box" x="40" y="128" width="230" height="26" rx="4"/>
+      <text class="lbl mono" x="52" y="146">inputSchema</text>
+
+      <rect class="box-hi" x="40" y="162" width="230" height="26" rx="4"/>
+      <text class="lbl-hi mono" x="52" y="180">call()</text>
+      <rect class="box-hi" x="40" y="192" width="230" height="26" rx="4"/>
+      <text class="lbl-hi mono" x="52" y="210">checkPermissions()</text>
+      <rect class="box-hi" x="40" y="222" width="230" height="26" rx="4"/>
+      <text class="lbl-hi mono" x="52" y="240">isConcurrencySafe() / maxResultSize…</text>
+
+      <path class="arrow" d="M300,150 L430,150" marker-end="url(#q13-ar1)"/>
+      <text class="cap" x="365" y="132" text-anchor="middle">投影</text>
+      <text class="cap" x="365" y="170" text-anchor="middle">api.ts:215</text>
+
+      <line class="arrow dashed" x1="365" y1="30" x2="365" y2="272"/>
+      <text class="cap" x="378" y="288">↑ 这道墙就是「模型能看到的边界」</text>
+
+      <text class="cap" x="440" y="20">发出去的 JSON（模型只有这个）</text>
+      <rect class="box" x="440" y="30" width="300" height="130" rx="8"/>
+      <text class="lbl" x="590" y="54" text-anchor="middle">API tools[] 里的一项</text>
+      <rect class="box" x="460" y="68" width="260" height="26" rx="4"/>
+      <text class="lbl mono" x="472" y="86">name</text>
+      <rect class="box" x="460" y="98" width="260" height="26" rx="4"/>
+      <text class="lbl mono" x="472" y="116">description</text>
+      <rect class="box" x="460" y="128" width="260" height="26" rx="4"/>
+      <text class="lbl mono" x="472" y="146">input_schema</text>
+
+      <text class="cap" x="440" y="196">模型知道：工具叫什么、什么时候用、</text>
+      <text class="cap" x="440" y="212">参数长什么样。</text>
+      <text class="cap" x="440" y="236">模型不知道：它怎么实现、跑在哪个进程、</text>
+      <text class="cap" x="440" y="252">要不要问用户、能不能并行。</text>
+    </svg>
+    <figcaption>图 1 · 一个胖对象，投影成三个字段。左边被砍掉的每一样东西，都是 harness 独占的权力。</figcaption>
+  </figure>
+
+  <p>Codex 是另一个团队、另一门语言、另一套 API，却做了<strong>一模一样的事</strong>。它的"发出去的工具"是一个专门的结构体，注释直说这个类型的存在意义就是序列化。</p>
+
+  <p>这段是 Rust，几个记号先讲清楚。<code>pub</code> = 公开；<code>struct</code> 就是结构体，字段写法同样是"名字在前、类型在后"；<code>enum</code> 则和 C 的枚举<strong>不一样</strong>——Rust 的 enum <em>每个分支都可以自带数据</em>，<code>Function(ResponsesApiTool)</code> 的意思是"这个分支里装着一个 <code>ResponsesApiTool</code>"，整体相当于一个带标签的联合体。<code>Option&lt;bool&gt;</code> 表示"<strong>要么有一个 bool，要么什么都没有</strong>"——一个显式可空的字段，Rust 用它代替空指针。</p>
+
+  <p><strong>还有一个符号，从这一节起会一路出现到结尾，先认下来</strong>：<code>A::B</code> 里的 <code>::</code> 是<strong>作用域符号</strong>，读作"<strong>A 里面的 B</strong>"。本节马上要见的 <code>ToolExposure::Hidden</code>，就是"<code>ToolExposure</code> 这个 enum 里的 <code>Hidden</code> 这个分支"；后面还会见到 <code>Vec::new()</code>（"<code>Vec</code> 这个类型身上的 <code>new</code> 这个函数"）和 <code>connectors::AppInfo</code>（"<code>connectors</code> 这个模块里的 <code>AppInfo</code> 这个类型"）。<strong>它和 C++ 里的 <code>::</code> 写法一样、意思也一样</strong>，见到就按"点进去取里面那个东西"读即可。</p>
+
+  <pre><code>/// When serialized as JSON, this produces a valid "Tool" in the OpenAI
+/// Responses API.
+pub enum ToolSpec {
+    Function(ResponsesApiTool),
+    ...
+}
+
+pub struct ResponsesApiTool {
+    pub name: String,                    // ← 发给模型
+    pub description: String,             // ← 发给模型
+    pub strict: bool,
+    pub defer_loading: Option&lt;bool&gt;,
+    pub parameters: JsonSchema,          // ← 发给模型（就是 input_schema 的 Responses 叫法）
+    #[serde(skip)]                       // ← 这一行的意思是：下面那个字段不要写进 JSON
+    pub output_schema: Option&lt;Value&gt;,    // ← 于是它只留在本地，模型看不到
+}</code></pre>
+  <p><span class="src">codex-src/codex-rs/tools/src/tool_spec.rs:13-19</span> · <span class="src">codex-src/codex-rs/tools/src/responses_api.rs:25-38</span></p>
+
+  <p>顶上那两行 <code>///</code> 是 Rust 的文档注释，说的是"<em>这个类型序列化成 JSON 之后，就是 OpenAI Responses API 里一个合法的 Tool</em>"——<strong>Responses API 就是开头笔记框里提过的那套请求格式</strong>，Codex 走的是它，所以这个结构体的字段名是对着它排的。开头那笔账现在兑现，<strong>两家的名字对照，全部只有两条</strong>：</p>
+
+  <div class="tw">
+  <table>
+    <thead><tr><th>同一样东西</th><th>Anthropic 的叫法</th><th>Responses API 的叫法（Codex 用）</th></tr></thead>
+    <tbody>
+      <tr><td>装"规矩"的那条消息，它的 role</td><td><code>system</code></td><td><code>developer</code></td></tr>
+      <tr><td>工具的参数说明书（schema）</td><td><code>input_schema</code></td><td><code>parameters</code></td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>就这两条，也<strong>不用背</strong>：往后每次撞上 <code>developer</code> 或 <code>parameters</code>，把它们当成 <code>system</code> 和 <code>input_schema</code> 的另一个名字读就行。<strong>换掉的只是名字，不是"另一套调用工具的机制"</strong>——依旧是模型吐出一个工具调用、harness 替它执行、结果回填。（<code>developer</code> 这个名字到第七节会突然变得极其关键；到时候回这张表看一眼也来得及。）</p>
+
+  <p>所以还是那三个字段。倒数第二行特别值得看：<code>#[serde(skip)]</code> 是 Rust 序列化库的一个标记，写在字段头上，意思是"<strong>这个字段不要写进 JSON</strong>"。也就是说 <code>output_schema</code> 这个字段<em>存在于运行时结构体里</em>，但被明确排除在发给模型的内容之外。这道边界画得极其清楚：<strong>同一个结构体里的字段都被分成了两组——一组要发给模型，一组只留在本地。</strong></p>
+
+  <p>而 Codex 还提供了这条边界的<strong>极端证据</strong>。它给每个工具标了一个"曝光度"：</p>
+
+  <pre><code>/// Controls where a tool is exposed to the model.
+pub enum ToolExposure {
+    /// Include this tool in the initial model-visible tool list.
+    ///
+    /// When code mode is enabled, this tool is also available as a nested
+    /// code-mode tool.
+    Direct,
+
+    /// Register this tool for later discovery, but omit it from the initial
+    /// model-visible tool list. Deferred tools must provide search metadata ...
+    Deferred,
+
+    /// Include this tool in the initial model-visible tool list only.
+    ///
+    /// In code-mode-only sessions, this keeps the tool callable as a normal
+    /// model tool while excluding it from the nested code-mode tool surface.
+    DirectModelOnly,
+
+    /// Keep this tool registered for dispatch without exposing it to the model.
+    Hidden,
+}</code></pre>
+  <p><span class="src">codex-src/codex-rs/tools/src/tool_executor.rs:13-36</span></p>
+
+  <div class="note">
+    <strong>代码里那四段英文注释，逐句译过来。</strong>（原文照抄在上面，方便和源码对上；这里只做直译，一句不漏。）
+    <ul>
+      <li><code>Direct</code>——"<em>把这个工具放进最初那份、模型能看到的工具清单。</em>"下面还跟一句："<em>启用 code mode 时，这个工具在 code mode 里也能作为嵌套工具使用。</em>"</li>
+      <li><code>Deferred</code>——"<em>把这个工具注册进来、留着以后被发现，但不要放进最初那份、模型能看到的工具清单。被推迟的工具必须提供供搜索用的元数据……</em>"</li>
+      <li><code>DirectModelOnly</code>——"<em>把这个工具放进最初那份、模型能看到的工具清单，<strong>仅此而已</strong>。</em>"下面还跟一句："<em>在只用 code mode 的会话里，这样标记能让它仍然作为普通的模型工具被调用，同时把它从 code mode 那一层的工具面里排除掉。</em>"</li>
+      <li><code>Hidden</code>——"<em>让这个工具保持注册、可以被派发执行，但不把它暴露给模型。</em>"</li>
+    </ul>
+    <p>可以看到，<code>Direct</code> 和 <code>DirectModelOnly</code> 的措辞几乎一模一样，<strong>全部差别就压在那个 <code>only</code>（"仅此而已"）上</strong>。</p>
+  </div>
+
+  <p>四个分支里，<strong>撑起本页主线的是两条</strong>。一条是 <code>Deferred</code>：第四节会看到，MCP 工具走的正是它——注释里说的"留着以后被发现"，意思是模型可以调一个叫 <code>ToolSearch</code> 的工具，把这些没摆出来的工具重新捞回来（这个名字第四节就要反复用；它究竟<em>怎么</em>把 schema 送回上下文，第六节专门拆）。另一条是 <code>Hidden</code>：下面马上就用它来坐实本节的结论。</p>
+
+  <p>剩下 <code>Direct</code> 和 <code>DirectModelOnly</code> 那个 <code>only</code>——它到底在排除什么？要回答这个，得先认识一个叫 <strong>code mode</strong> 的东西。<strong>它只是为了读懂这四个分支而临时借来的，本页别处不会再出现，看完放下即可。</strong>（也不用回头翻：前面确实没讲过它，不是漏读了。）</p>
+
+  <div class="note">
+    <strong>一句话讲完：什么是 code mode。</strong>
+    <p>平常模型调工具，是发一个 <code>tool_use</code>（"我要调 Read，参数是这些"）——<strong>一次一个，来回一轮</strong>。而在 <strong>code mode</strong> 下换了个玩法：模型改成<em>写一小段代码</em>，在代码里<strong>把工具当普通函数来调</strong>，于是一段代码里可以连着调好几个工具，还能写循环和判断。</p>
+    <p>这么一来，"工具对模型可见"就有了<strong>两个面</strong>：<strong>常规工具清单</strong>是一个面，<strong>代码里能调到的那批函数</strong>是另一个面。<code>ToolExposure</code> 这四个分支管的，正是"这两个面各露不露"。</p>
+  </div>
+
+  <p>对着这两个面，四个分支就各就各位了：</p>
+
+  <div class="tw">
+  <table>
+    <thead><tr><th>分支</th><th>进初始工具清单？</th><th>code mode 里能当函数调？</th><th>典型用途</th></tr></thead>
+    <tbody>
+      <tr><td><code>Direct</code></td><td>进</td><td><strong>能</strong></td><td>默认档：两个面都露出来</td></tr>
+      <tr><td><code>Deferred</code></td><td>不进（但注册着，可被搜索发现）</td><td>——</td><td>MCP 工具走的就是这条</td></tr>
+      <tr><td><code>DirectModelOnly</code></td><td>进</td><td><strong>不能</strong>（"only"就在说这个）</td><td>只该由模型直接调、不该从生成的代码里调的工具</td></tr>
+      <tr><td><code>Hidden</code></td><td>不进</td><td>不能</td><td>注册着可派发，但完全不告诉模型</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>所以 <code>DirectModelOnly</code> 读作"<strong>只出现在常规工具清单里，仅此而已</strong>"——代码模式那一层要把它排除掉，源码里就是一句 <code>if exposure == ToolExposure::DirectModelOnly { continue; }</code>（<span class="src">codex-src/codex-rs/core/src/tools/spec_plan.rs:468-470</span>）。被这样标记的都是些什么工具？<code>RequestUserInputHandler</code>（向用户提问）和 <code>NewContextWindowHandler</code>（开一个新的 context window）（<span class="src">codex-src/codex-rs/core/src/tools/spec_plan.rs:715-730</span>）——都是<em>与人和会话本身打交道</em>的动作，让模型在自己生成的代码里循环调用它们，没有意义，也不安全。而在"进不进初始清单"这个问题上两者是一伙的，源码里有个小函数把它们并了起来：<code>is_direct()</code> 对 <code>Direct | DirectModelOnly</code> 都返回真（<span class="src">codex-src/codex-rs/tools/src/tool_executor.rs:38-42</span>）。<strong>借来的 code mode 到此用完，本页后面不再需要它。</strong></p>
+
+  <p>不过对本节的论点来说，真正致命的是 <code>Hidden</code> 那一条：<strong>注册进来、可以被派发执行、但完全不告诉模型。</strong>一个工具可以在运行时注册表里活得好好的，而它在模型侧的投影是<em>空</em>。这就坐实了「注册表」和「投影」是两样东西——它们里面的元素数量甚至可以不相等。</p>
+
+  <div class="key">
+    <span class="l">记住这一组对偶</span>
+    <strong>运行时注册表</strong>（执行实现 / 权限规则 / 并发规则 / 结果格式化）<strong>——投影——▶ API tools[]</strong>（name / description / input_schema）。<br><br>
+    这组对偶是理解 MCP 的<strong>钥匙</strong>：接下来会看到，MCP 改变的<em>只有左边</em>，右边一个字节都不变。
+  </div>
+
+  <h2>三、Built-in Tool：最直接的那种</h2>
+
+  <p>先把最简单的情况过一遍，后面两种都是拿它当参照系。</p>
+
+  <p>内置工具就是 harness 自己进程里的一个函数。模型发出 <code>tool_use</code>，harness 查表找到对应的 <code>Tool</code> 对象，跑一遍权限检查，调它的 <code>call()</code>，把返回值格式化成 <code>tool_result</code>：</p>
+
+  <pre><code>模型:      tool_use { name: "Read", input: { file_path: "src/a.ts" } }
+                ↓
+harness:   findToolByName(tools, "Read")   →  ReadTool 对象
+           → checkPermissions()            →  允许
+           → await tool.call({file_path})  →  真的去读硬盘
+           → mapToolResultToToolResultBlockParam(...)
+                ↓
+下一轮:    user / tool_result { tool_use_id, content: "文件内容…" }</code></pre>
+  <p><span class="src">claudecode-src/src/Tool.ts:358（findToolByName）</span></p>
+
+  <p>注意最后一步那个方法名 <code>mapToolResultToToolResultBlockParam</code>——"把工具结果映射成 tool_result 块"。<strong>每个工具都得自己实现它</strong>，它决定了这个工具在上下文里留下什么。记住这个方法，第五节它会给出一个巨大的惊喜。</p>
+
+  <p>（执行的时序细节——什么时候启动、能不能并发、结果怎么回填——见 <a href="q10-streaming-tool-calls.html">Q10 · 流式 tool call</a>；schema 的字节形状见 <a href="q2-tool-schema-wire.html">Q2</a>。）</p>
+
+  <h2>四、MCP：不是另一种调用格式，是外部供应协议</h2>
+
+  <p>最常见的误解是把 MCP 想成"和 tool_use 平行的另一种模型调用方式"——好像模型会发出某种 <code>mcp_call</code>。<strong>不会。</strong>模型侧压根没有 MCP 这个概念。</p>
+
+  <p>MCP 真正的位置是：<strong>外部系统通过一个统一协议，把工具<em>注册进</em> harness 的运行时注册表。</strong>注册完了之后，这些工具就和内置工具躺在同一个数组里，走同一条投影，在模型眼里长得一模一样。</p>
+
+  <p>这话听起来像个漂亮的比喻。但翻开 ClaudeCode 的源码会发现，<strong>它根本不是比喻，源码就是照着这句话写的</strong>——MCP 工具是拿内置 <code>Tool</code> 对象<em>复制粘贴</em>出来的。</p>
+
+  <p>这一节接下来的路线，先摆在这里，免得读到中间不知道走到哪了。要证的<strong>只有一件事</strong>：<em>MCP 换掉的只有执行后端，模型那一侧一个字节都没变。</em>证据分三步——<strong>① 先看 MCP 工具的那个半成品模板对象；② 再看它怎么被复制成一个普普通通的 <code>Tool</code>；③ 最后看它为什么反而必须被推迟加载。</strong></p>
+
+  <p>先看那个模板。<code>MCPTool.ts</code> 整个文件只有 77 行，而且它是个<strong>半成品</strong>——注释直说好几个字段是占位符：</p>
+
+  <pre><code>export const MCPTool = buildTool({
+  isMcp: true,
+  // Overridden in mcpClient.ts
+  name: 'mcp',
+  maxResultSizeChars: 100_000,
+  // Overridden in mcpClient.ts
+  async description() { return DESCRIPTION },
+  // Overridden in mcpClient.ts
+  async call() {
+    return { data: '' }          // ← 空实现
+  },
+  mapToolResultToToolResultBlockParam(content, toolUseID) {
+    return { tool_use_id: toolUseID, type: 'tool_result', content }
+  },
+  ...
+})</code></pre>
+  <p><span class="src">claudecode-src/src/tools/MCPTool/MCPTool.ts:27-77</span></p>
+
+  <p>一个名字叫 <code>'mcp'</code>、<code>call()</code> 返回空字符串的工具——它自己什么也干不了。它是一个<strong>模板对象</strong>：只搭好架子，具体内容留空等着被填。真正的 MCP 工具，是在连上 MCP server、拉到工具清单之后，<strong>以这个模板为底复制出来的</strong>：</p>
+
+  <pre><code>// 向 MCP server 要工具清单
+const result = await client.client.request({ method: 'tools/list' }, ...)
+
+// Convert MCP tools to our Tool format
+return toolsToProcess.map((tool): Tool =&gt; {
+  const fullyQualifiedName = buildMcpToolName(client.name, tool.name)
+  return {
+    ...MCPTool,                                    // ← 把模板对象的所有字段先原样铺进来
+    name: skipPrefix ? tool.name : fullyQualifiedName,
+    mcpInfo: { serverName: client.name, toolName: tool.name },
+    isMcp: true,
+    alwaysLoad: tool._meta?.['anthropic/alwaysLoad'] === true,
+    async description() { return tool.description ?? '' },
+    isConcurrencySafe() { return tool.annotations?.readOnlyHint ?? false },
+    isReadOnly()        { return tool.annotations?.readOnlyHint ?? false },
+    isDestructive()     { return tool.annotations?.destructiveHint ?? false },
+    inputJSONSchema: tool.inputSchema as Tool['inputJSONSchema'],
+    async call(args, context, _canUseTool, parentMessage, onProgress) {
+      // ← 唯一真正被换掉的东西：执行后端
+      const connectedClient = await ensureConnectedClient(client)
+      const mcpResult = await callMCPToolWithUrlElicitationRetry({ ... })
+      ...
+    },
+  }
+})</code></pre>
+  <p><span class="src">claudecode-src/src/services/mcp/client.ts:1765-1875</span></p>
+
+  <p>这段代码有三处写法值得点一句：</p>
+  <ul>
+    <li><code>toolsToProcess.map((tool): Tool =&gt; { ... })</code>——<code>map</code> 是"对数组里的每一项做一次转换，得到一个等长的新数组"（和 Python 的 <code>map</code> 一个意思）。<code>(tool) =&gt; { ... }</code> 是 JavaScript 的<strong>箭头函数</strong>，也就是匿名函数：括号里是参数，箭头后面是函数体。中间那个 <code>: Tool</code> 还是老规矩——冒号后面是<em>返回值类型</em>，即"这个匿名函数吐出来的东西是一个 <code>Tool</code>"。</li>
+    <li><code>...MCPTool</code>——第二节见过的<strong>三点展开语法</strong>：把 <code>MCPTool</code> 这个模板对象的所有字段原样铺进新对象里，后面写的同名字段再把它们盖掉。效果就是"<strong>以模板为底，覆盖掉 name、description、schema 和 call</strong>"。</li>
+    <li><code>tool.inputSchema as Tool['inputJSONSchema']</code>——这里有<strong>两个</strong>记号叠在一起。<br>
+      其一，<code>x as T</code> 是 TypeScript 的<strong>类型断言</strong>：运行时什么也不做，纯粹是告诉类型检查器"别推了，就当它是 T"。<br>
+      其二，这里的 <code>T</code> 本身写成了 <code>Tool['inputJSONSchema']</code> 这种方括号形式。别被方括号骗了，<strong>它不是在取值，是在取<em>类型</em></strong>：读作"<code>Tool</code> 这个类型里，<code>inputJSONSchema</code> 那个字段是什么类型，我要的就是那个类型"。好处是不必把一长串类型名再抄一遍，将来字段的类型改了，这里自动跟着改。<br>
+      合起来：把 MCP 协议给的 schema，直接认作 <code>Tool</code> 所要求的那个 schema 类型。（第六节还有一个更狠的版本。）</li>
+  </ul>
+
+  <p>再看这段代码里唯一那个陌生的函数名 <code>callMCPToolWithUrlElicitationRetry</code>。<strong>Elicitation</strong>（"征询"）是 MCP 协议里的一个正式概念：<strong>server 执行到一半，可以反过来向用户要东西</strong>——补一个缺失的参数，或者去点一个链接完成授权。所以这个函数名的字面意思是"调用 MCP 工具；如果对方回话说'请用户先去这个 URL 授权'，那就等授权完成后自动重试一次"。它是 MCP 除工具之外的另一项能力，本节末尾还会再提到。</p>
+
+  <p>把这些拼起来：一个 MCP 工具，<strong>它的类型就是 <code>Tool</code></strong>——和 Read、Bash、Grep 是同一个类型，进同一个数组，走同一个 <code>api.ts:215</code> 的投影。它和内置工具的差别，被压缩进了<strong>一个方法体</strong>：<code>call()</code> 里不是读硬盘，而是把参数打包成消息发给另一个进程，等它回话。</p>
+
+  <p>还有一个细节值得单独拎出来：<code>isConcurrencySafe()</code> 的实现是 <code>tool.annotations?.readOnlyHint ?? false</code>。这一行里两个记号：<code>?.</code> 是"<strong>如果 <code>annotations</code> 是空的，整个表达式就算空，别报错</strong>"；<code>??</code> 是"<strong>如果左边是空的，就用右边的值</strong>"。合起来读作：取 MCP server <em>自己声明</em>的 <code>readOnlyHint</code> 注解，对方没声明就当 <code>false</code>。</p>
+
+  <p>也就是说，<strong>"这个外部工具能不能和别的工具并行跑"这个调度决定，是外部 server 自己报上来的；而 harness 选择了在拿不到答案时往保守里走（默认不安全，不并发）。</strong>这是一个很小但很典型的信任边界设计。</p>
+
+  <figure>
+    <svg viewBox="0 0 760 330" role="img" aria-label="内置工具与 MCP 工具在模型侧完全相同，只在执行后端分叉">
+      <defs>
+        <marker id="q13-ar2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <rect class="box-hi" x="250" y="16" width="260" height="46" rx="6"/>
+      <text class="lbl-hi" x="380" y="36" text-anchor="middle">模型发出的 tool_use</text>
+      <text class="cap mono" x="380" y="53" text-anchor="middle">{ name, input }  ← 两条路完全同形</text>
+
+      <path class="arrow" d="M330,62 L200,96" marker-end="url(#q13-ar2)"/>
+      <path class="arrow" d="M430,62 L560,96" marker-end="url(#q13-ar2)"/>
+
+      <rect class="box" x="40" y="100" width="300" height="34" rx="5"/>
+      <text class="lbl" x="190" y="122" text-anchor="middle">name = "Read"</text>
+      <rect class="box-cx" x="420" y="100" width="300" height="34" rx="5"/>
+      <text class="lbl-cx" x="570" y="122" text-anchor="middle">name = "mcp__github__get_issue"</text>
+
+      <path class="arrow" d="M190,134 L190,164" marker-end="url(#q13-ar2)"/>
+      <path class="arrow" d="M570,134 L570,164" marker-end="url(#q13-ar2)"/>
+
+      <text class="cap" x="190" y="156" text-anchor="middle">tool.call()</text>
+      <text class="cap" x="570" y="156" text-anchor="middle">tool.call()</text>
+
+      <rect class="box" x="40" y="168" width="300" height="44" rx="5"/>
+      <text class="lbl" x="190" y="188" text-anchor="middle">本进程的 TypeScript 函数</text>
+      <text class="cap" x="190" y="204" text-anchor="middle">直接读硬盘</text>
+
+      <rect class="box-cx" x="420" y="168" width="300" height="100" rx="5"/>
+      <text class="lbl-cx" x="570" y="188" text-anchor="middle">MCP client</text>
+      <text class="cap" x="570" y="205" text-anchor="middle">↓  stdio / HTTP  （跨进程）</text>
+      <text class="lbl-cx" x="570" y="224" text-anchor="middle">外部 MCP server</text>
+      <text class="cap" x="570" y="241" text-anchor="middle">↓</text>
+      <text class="lbl-cx" x="570" y="258" text-anchor="middle">GitHub API</text>
+
+      <path class="arrow" d="M190,212 L190,284 L340,284" marker-end="url(#q13-ar2)"/>
+      <path class="arrow" d="M570,268 L570,284 L420,284" marker-end="url(#q13-ar2)"/>
+
+      <rect class="box-hi" x="250" y="286" width="260" height="34" rx="6"/>
+      <text class="lbl-hi" x="380" y="308" text-anchor="middle">user / tool_result</text>
+
+      <text class="cap" x="20" y="92">← 差别只存在于这个虚线框内 →</text>
+      <rect class="box dashed" x="16" y="96" width="728" height="180" rx="8" fill="none"/>
+    </svg>
+    <figcaption>图 2 · 上下两端完全相同，分叉只发生在中间那一层。MCP 换掉的是执行后端，不是调用协议。</figcaption>
+  </figure>
+
+  <h3>MCP 不只提供 tools</h3>
+
+  <p>这是"三分法"讲得太顺口时容易漏掉的一块：MCP server 除了 tools，还能提供别的东西，而<strong>这些东西的落点不一样</strong>。</p>
+
+  <p>最有意思的是 <strong>MCP Prompt</strong>。ClaudeCode 拉取 MCP server 的 prompt 清单之后，把每一个都转换成——注意——一个 <code>Command</code> 对象：</p>
+
+  <pre><code>const result = await client.client.request({ method: 'prompts/list' }, ...)
+
+// Convert MCP prompts to our Command format
+return promptsToProcess.map(prompt =&gt; {
+  return {
+    type: 'prompt' as const,
+    name: 'mcp__' + normalizeNameForMCP(client.name) + '__' + prompt.name,
+    description: prompt.description ?? '',
+    isMcp: true,
+    source: 'mcp',
+    async getPromptForCommand(args: string) { ... },
+    ...
+  }
+})</code></pre>
+  <p><span class="src">claudecode-src/src/services/mcp/client.ts:2053-2073</span></p>
+
+  <p>（<code>'prompt' as const</code> 里的 <code>as const</code> 只是对类型检查器说"这个字段的类型就是 <code>'prompt'</code> 这个字面量本身，别放宽成任意 string"，运行时没有任何影响，可以当它不存在。）</p>
+
+  <p>关键是 <code>type: 'prompt'</code>。记住这个类型——第五节会发现，<strong>Skill 在 ClaudeCode 里也是 <code>type: 'prompt'</code> 的 <code>Command</code></strong>。一个来自外部 MCP server 的提示模板，和一个本地的 Skill，在 harness 内部是<em>同一个运行时类型</em>，走<em>同一条注入通道</em>。这不是巧合，这正是"按最终落点分类"的力量：它们落在同一个槽位，所以它们就该是同一种东西。</p>
+
+  <p>此外还有两样：<strong>MCP Resource</strong>——外部可读取的资源，作为附件 / 消息内容引入（ClaudeCode 里有专门的 <code>ListMcpResourcesTool</code> 和 <code>ReadMcpResourceTool</code>）；以及前面已经解释过的 <strong>Elicitation</strong>——server 执行到一半时反过来向用户要信息或要授权，上面 <code>call()</code> 里那个 <code>callMCPToolWithUrlElicitationRetry</code> 走的就是这条路。<strong>这两样都不落在 <code>tool_result</code> 里</strong>，所以它们不是"工具"，这一点在第八节的总图里会看得更清楚。</p>
+
+  <h3>MCP 工具会被延迟加载——两家的规则不一样</h3>
+
+  <p>接几十个 MCP server，工具 schema 能轻松吃掉几万 token。两家的对策方向一致：<strong>先只报工具名，schema 按需现拉</strong>。但<em>怎么决定谁被延迟</em>，两家的粒度完全不同，这一点值得掰开。</p>
+
+  <div class="note">
+    <strong>先把 ToolSearch 这个名字钉死，下面要一直用它。</strong>
+    <p><code>ToolSearch</code> 就是<strong>一个普普通通的内置工具</strong>——和 Read、Bash 同一个类型，进同一个数组，走同一条投影，模型照样用 <code>tool_use</code> 调它。它只干一件事：<strong>模型给它几个关键词，它把那些被推迟、没铺进初始清单的工具的 schema 重新拉回上下文</strong>；拉回来之后，模型才知道这些工具的参数长什么样，才能真的调它们。</p>
+    <p>所以下文会把它叫作"<strong>钥匙</strong>"：schema 被藏起来了，得有它才找得回来。<strong>它具体<em>怎么</em>把 schema 送进上下文（那个做法比想象的精巧），第六节会整节拆开讲</strong>——读到这里，只要认准"它能把工具找回来"这一件事就够了。</p>
+  </div>
+
+  <p><span class="tag tag-cc">ClaudeCode</span> 是<strong>逐个工具</strong>判断的，规则写在一个函数里，第二条就是 MCP：</p>
+
+  <pre><code>export function isDeferredTool(tool: Tool): boolean {
+  // Explicit opt-out via _meta['anthropic/alwaysLoad'] — tool appears in the
+  // initial prompt with full schema. Checked first so MCP tools can opt out.
+  if (tool.alwaysLoad === true) return false
+
+  // MCP tools are always deferred (workflow-specific)
+  if (tool.isMcp === true) return true
+
+  // Never defer ToolSearch itself — the model needs it to load everything else
+  if (tool.name === TOOL_SEARCH_TOOL_NAME) return false
+  ...
+}</code></pre>
+  <p><span class="src">claudecode-src/src/tools/ToolSearchTool/prompt.ts:62-72</span></p>
+
+  <p><strong>"MCP tools are always deferred."</strong> 除非 server 自己在元数据里挂 <code>anthropic/alwaysLoad</code> 显式反悔——反悔权在<em>提供方</em>手里，一个工具一个工具地行使。被延迟的工具，投影时会多带一个字段 <code>defer_loading: true</code>（<span class="src">claudecode-src/src/utils/api.ts:223-226</span>）。</p>
+
+  <p><span class="tag tag-cx">Codex</span> 则是<strong>全有或全无</strong>，而且开关不在工具身上，在<em>会话有没有搜索能力</em>上：</p>
+
+  <pre><code>pub(crate) fn build_mcp_tool_exposure(
+    all_mcp_tools: &amp;[McpToolInfo],
+    connectors: Option&lt;&amp;[connectors::AppInfo]&gt;,
+    config: &amp;Config,
+    search_tool_enabled: bool,
+) -&gt; McpToolExposure {
+    let mut deferred_tools = filter_non_codex_apps_mcp_tools_only(all_mcp_tools);
+    ...
+    if !search_tool_enabled {
+        return McpToolExposure {
+            direct_tools: deferred_tools,      // ← 没有搜索能力：全部直接摆出来
+            deferred_tools: None,
+        };
+    }
+
+    McpToolExposure {
+        direct_tools: Vec::new(),              // ← 有搜索能力：一个都不摆
+        deferred_tools: (!deferred_tools.is_empty()).then_some(deferred_tools),
+    }
+}</code></pre>
+  <p><span class="src">codex-src/codex-rs/core/src/mcp_tool_exposure.rs:20-45</span></p>
+
+  <p><strong>先记住这个函数在干什么，剩下的都是外壳</strong>：<em>会话里有 ToolSearch 这把钥匙，MCP 工具就一个都不摆进初始清单；没有钥匙，就全摆出来。</em>就这一句。</p>
+
+  <p>外壳里有五个记号，但<strong>真正需要停下来想的只有一个</strong>（也就是最后那个 <code>then_some</code>）。前四个都只是路牌，看一眼就能放下：</p>
+
+  <ul>
+    <li><code>pub(crate) fn</code>——<code>fn</code> 是"函数"；<code>pub</code> 是"公开"（前面见过）。括号里的 <code>crate</code> 给这个"公开"划了个范围：<strong>只在本包内公开，包外面调不到</strong>（<strong>crate</strong> 就是 Rust 的一个包，一个库或一个可执行程序就是一个 crate）。<strong>它只管谁能调这个函数，和函数体里的逻辑无关。</strong></li>
+    <li><code>&amp;[McpToolInfo]</code>——大致就是"<strong>数组的一段</strong>"，而且是只读视图（<code>&amp;</code> 表示不拷贝、只借来看一眼）。</li>
+    <li><code>let mut deferred_tools</code>——<code>let</code> 声明变量；<code>mut</code> 是"<strong>这个变量后面还要改</strong>"（Rust 变量默认不能改）。同段里的 <code>Vec::new()</code> 就是"造一个空的动态数组"。</li>
+    <li><code>Option&lt;...&gt;</code>——第二节的老熟人：<strong>要么装着一个值（<code>Some(x)</code>），要么什么都没有（<code>None</code>）</strong>。所以 <code>deferred_tools: None</code> 就是把这个字段置空。</li>
+  </ul>
+
+  <p>剩下的那一个，是整段里唯一的 Rust 特有写法：<code>(!deferred_tools.is_empty()).then_some(deferred_tools)</code>。拆成两截看——</p>
+
+  <ul>
+    <li>左边括号里的 <code>!deferred_tools.is_empty()</code> 算出一个<strong>布尔值</strong>：<code>is_empty()</code> 问"是不是空的"，前面的 <code>!</code> 取反，合起来就是"<em>它不是空的</em>"。</li>
+    <li>右边的 <code>.then_some(x)</code> 是<strong>挂在布尔值身上的一个方法</strong>：<strong>布尔值为真，就交出 <code>Some(x)</code>；为假，就交出 <code>None</code>。</strong>说白了，它把一个布尔值变成了上面那个"要么有、要么没有"。</li>
+  </ul>
+
+  <p>合起来一句话：<strong>列表里有东西，就把列表装进这个字段；列表是空的，这个字段就置空。</strong>这个方法名不认得也没关系，把它翻译成不用任何技巧的笨写法——下面这段和上面那一行<strong>完全等价</strong>：</p>
+
+  <pre><code>// 与 (!deferred_tools.is_empty()).then_some(deferred_tools) 等价的「笨写法」
+let field_value = if !deferred_tools.is_empty() {
+    Some(deferred_tools)      // ← 列表非空：把它装进去
+} else {
+    None                      // ← 列表是空的：这个字段置空
+};</code></pre>
+
+  <p>外壳拆完，回到开头那句话——整个函数就只是它：<strong>如果这个会话里没有 ToolSearch 这把钥匙，就把 MCP 工具原样全摆进初始清单；如果有钥匙，就一个都不摆，全推进 deferred。</strong></p>
+
+  <p>这个 if 里藏着一条硬约束，而且两家用完全不同的代码说了同一句话——把上面两段并排看：</p>
+
+  <div class="key">
+    <span class="l">延迟加载的前提，是有一把能把工具找回来的钥匙</span>
+    ClaudeCode：<code>Never defer ToolSearch itself — the model needs it to load everything else</code>（<strong>钥匙本身绝不能被藏起来</strong>）。<br>
+    Codex：<code>if !search_tool_enabled { ...全部 direct... }</code>（<strong>没有钥匙，就什么都不许藏</strong>）。<br><br>
+    同一条约束的两个方向：藏东西之前，先确保还能找回来。一个用"永不延迟这一个工具"表达，一个用"没有它就整体不延迟"表达。<br><br>
+    （被找回来的 schema 究竟以什么形态进入上下文——这是一个专门的落点，<a href="#sec6">第六节</a>讲。）
+  </div>
+
+  <p>顺带还有一个细节，是"注册表 ≠ 投影"的又一个实证：Codex 在挑 MCP 工具时会先过一道 <code>tool_is_model_visible(tool)</code> 的筛子（<span class="src">codex-src/codex-rs/codex-mcp/src/connection_manager.rs:95-106</span>）——MCP server 可以在自己的 <code>_meta</code> 元数据里声明某个工具<strong>不对模型可见</strong>（默认可见）。这样的工具依然连着、依然注册着，就是不进投影。和上一节 Codex 那个 <code>ToolExposure::Hidden</code> 是同一个思想，只不过这次<strong>行使权力的是外部 server</strong>。</p>
+
+  <p>那么，为什么要这么费劲地把工具藏起来？<strong>两个动机，第二个远比第一个重要：</strong></p>
+  <ul>
+    <li><strong>省 context</strong>——显然的那个：工具清单本身就要占篇幅，几十个 server 的 schema 能吃掉几万 token，把真正干活的空间挤没了。</li>
+    <li><strong>保住缓存前缀的稳定性</strong>——不显然的那个，也是本页反复要用到的一条线。要讲清楚它，得先花一小段把 prompt cache 这个机制本身说明白。</li>
+  </ul>
+
+  <div class="note">
+    <strong>就地补一课：缓存前缀是什么？为什么"开头相同"就能省钱省延迟？</strong>
+    <p>先记住一个反直觉的事实：<strong>这套对话是无状态的</strong>。模型并不"记得"上一轮——每要它说一句话，harness 都得把 <em>system 指令 + 全部工具定义 + 从第一轮到现在的整段历史</em> 重新拼成一个大 JSON，<strong>完整地再发一次</strong>。第 21 轮的那个请求里，装着前 20 轮的全部内容。（请求怎么拼出来的，见 <a href="../foundations/f2-how-llm-is-called.html">前置2 · 一次 LLM 调用长什么样</a>。）</p>
+    <p>服务端收到之后，在吐出第一个字之前，得先把发过去的<strong>全部输入从头读一遍</strong>，为每个 token 算出一堆中间结果——这一步的开销跟输入长度成正比。也就是说，那几万 token 的历史，<strong>每一轮都要重算一遍</strong>。这既是账单上的钱，也是盯着屏幕等的那几秒。</p>
+    <p><strong>prompt cache</strong> 就是服务端的一句承诺：<em>如果这次输入的开头一大段，和上次逐字节完全一样，那上次为这一段算好的中间结果还留着，直接拿来用，只算新增的那部分。</em>命中的那一段按远低于原价计费，也不用重算——<strong>省钱和省延迟是同一件事的两面</strong>，因为省掉的本来就是同一份计算。</p>
+    <p>但条件苛刻到只剩两个字：<strong>前缀</strong>。它只认<strong>从第一个字节开始、连续相同</strong>的那一段；中间任何一个位置变了，<strong>从那个位置往后的缓存全部作废</strong>——哪怕后面的内容一个字都没动。就像两个字符串求最长公共前缀：第 3 个字符对不上，第 4 个开始就不用比了。</p>
+    <p>于是整件事变成一道<strong>排序题</strong>：越稳定的内容越要往前放，越易变的越要往后挪。而 Anthropic 的拼接顺序是 <code>tools → system → messages</code>——<strong><code>tools</code> 排在最前面，比 system 指令还靠前。</strong></p>
+  </div>
+
+  <p>把这一课装回来，那句黑话就变成大白话了：<strong>动一个工具的 schema，等于改了整条前缀链的最开头；它后面的所有东西——system 指令、几十轮历史——缓存<em>全部</em>失配，这一轮要从头重算。</strong>而 MCP 工具恰恰是全场最易变的一类：随时会装一个 server、拆一个 server，对方还可能自己改 schema。把它们挪出初始清单，就是<strong>把"最容易变的东西"从"最不能变的位置"上搬走</strong>。</p>
+
+  <p>所以两个动机的主次是清楚的：省 context 是顺带的收益，<strong>不让最前面那一层抖动，才是真正的动机</strong>。（完整推演见 <a href="q12-prompt-cache-engineering.html">Q12 · prompt cache 工程</a>；schema 的字节稳定性见 <a href="q2-tool-schema-wire.html">Q2</a>。）</p>
+
+  <h2>五、Skill：它不执行任何东西</h2>
+
+  <p>现在到了本页真正有意思的地方。</p>
+
+  <p>Skill 的核心是一份 <code>SKILL.md</code>，一个纯文本文件，分成两段：开头是一小块 <strong>frontmatter</strong>——Markdown 世界里的老规矩，指文件<em>最开头</em>按固定格式写的一段元数据，相当于"文件头上的配置块"，这里写着 <code>name</code>（叫什么）/ <code>description</code>（什么时候该用它）/ <code>allowed-tools</code>（准许用哪些工具）；配置块下面才是正文，一段编号的工作流。</p>
+
+  <p>就这么一个文件。它<strong>不是</strong>一个外部 API，<strong>不实现</strong> <code>read_file()</code> 或 <code>create_pull_request()</code>。它描述的是"什么时候该启用这套知识、任务按什么步骤做、可以用哪些<em>已有的</em>工具"。</p>
+
+  <p>那问题来了：ClaudeCode 里明明有一个叫 <code>Skill</code> 的<strong>工具</strong>（<code>SKILL_TOOL_NAME = 'Skill'</code>，<span class="src">claudecode-src/src/tools/SkillTool/constants.ts:1</span>），模型是通过发 <code>tool_use { name: "Skill", input: { skill: "fix-issue" } }</code> 来触发它的。它既然是个 Tool，那它的 <code>tool_result</code> 里装的是什么？</p>
+
+  <p>凭直觉，应该是 <code>SKILL.md</code> 的内容。<strong>不是。</strong>去看它的 <code>mapToolResultToToolResultBlockParam</code>——就是第三节要求记住的那个方法：</p>
+
+  <pre><code>mapToolResultToToolResultBlockParam(result: Output, toolUseID: string): ToolResultBlockParam {
+  // Handle forked skill result
+  if ('status' in result &amp;&amp; result.status === 'forked') {
+    return { type: 'tool_result' as const, tool_use_id: toolUseID,
+             content: `Skill "${result.commandName}" completed (forked execution).\n\nResult:\n${result.result}` }
+  }
+
+  // Inline skill result (default)
+  return {
+    type: 'tool_result' as const,
+    tool_use_id: toolUseID,
+    content: `Launching skill: ${result.commandName}`,
+  }
+}</code></pre>
+  <p><span class="src">claudecode-src/src/tools/SkillTool/SkillTool.ts:843-862</span></p>
+
+  <p>（两个小记号：<code>'status' in result</code> 是在问"这个对象里<em>有没有</em> status 这个字段"；反引号包起来的字符串里的 <code>${...}</code> 是 JavaScript 的字符串插值，花括号里的值会被填进去，和 Python 的 f-string 一个意思。）</p>
+
+  <p>默认路径下，Skill 这个工具的 <code>tool_result</code> 内容<strong>只有一句话</strong>：<code>Launching skill: fix-issue</code>。</p>
+
+  <p>一张<strong>收据</strong>。没有工作流，没有步骤，没有 <code>SKILL.md</code> 的任何一个字。</p>
+
+  <p>那 <code>SKILL.md</code> 去哪了？答案在 <code>call()</code> 的返回值里，而这个返回值用到了一个<strong>普通工具几乎不用的字段</strong>：</p>
+
+  <pre><code>export type ToolResult&lt;T&gt; = {
+  data: T                        // ← 这个会变成 tool_result 的内容（普通工具就到此为止）
+
+  // ↓ 另一条通道：一组直接塞进会话的消息
+  newMessages?: (UserMessage | AssistantMessage | AttachmentMessage | SystemMessage)[]
+
+  // contextModifier is only honored for tools that aren't concurrency safe.
+  contextModifier?: (context: ToolUseContext) =&gt; ToolUseContext   // ← 一个函数：拿走上下文，还回一个改过的
+
+  mcpMeta?: { ... }
+}</code></pre>
+  <p><span class="src">claudecode-src/src/Tool.ts:321-336</span></p>
+
+  <p>这几行里有两个记号必须停一下：</p>
+  <ul>
+    <li><strong><code>|</code> 在 TypeScript 里既不是按位或、也不是逻辑或</strong>——它是<strong>联合类型</strong>：<code>A | B</code> 读作"<em>要么是 A，要么是 B</em>"。所以 <code>(UserMessage | AssistantMessage | AttachmentMessage | SystemMessage)[]</code> 整体的意思是：<strong>一个数组</strong>（末尾的 <code>[]</code> 就是"数组"），<strong>里面每一项是这四种消息中的任意一种</strong>。字段名后面的 <code>?</code> 还是"可选"：这个字段可以完全不给。</li>
+    <li><code>contextModifier?: (context: ToolUseContext) =&gt; ToolUseContext</code>——冒号后面写的是<em>类型</em>，所以这个箭头不是在定义函数体，而是在描述<strong>一个函数的形状</strong>："接受一个 <code>ToolUseContext</code>，还你一个 <code>ToolUseContext</code>。"换句话说，这个字段装的是<strong>一个函数</strong>，它拿走当前上下文、返回一个改过的上下文。记住这一点，下一小节全靠它。</li>
+  </ul>
+
+  <p>看懂了就会发现：一个工具的返回值里，除了 <code>data</code>（会变成 <code>tool_result</code>），还可以夹带 <code>newMessages</code>——<strong>一组直接塞进会话的消息</strong>。SkillTool 走的就是这条道：</p>
+
+  <pre><code>// Return success with newMessages and contextModifier
+return {
+  data: { success: true, commandName, allowedTools: ..., model },
+  newMessages,                       // ← 渲染后的 SKILL.md 在这里
+  contextModifier(ctx) { ... },      // ← 见下
+}</code></pre>
+  <p><span class="src">claudecode-src/src/tools/SkillTool/SkillTool.ts:766-775</span></p>
+
+  <p>而 <code>newMessages</code> 在工具执行层被原样追加进消息流：</p>
+
+  <pre><code>// If the tool provided new messages, add them to the list to return.
+if (result.newMessages &amp;&amp; result.newMessages.length &gt; 0) {
+  for (const message of result.newMessages) {
+    resultingMessages.push({ message })
+  }
+}</code></pre>
+  <p><span class="src">claudecode-src/src/services/tools/toolExecution.ts:1565-1570</span></p>
+
+  <div class="key">
+    <span class="l">这就是那条分界线</span>
+    <strong>Skill 是一个工具，但它的产物不走 <code>tool_result</code> 这条路。</strong><br><br>
+    <code>tool_result</code> 里只有一句 <code>Launching skill: X</code> —— 一张收据，用来满足"每个 <code>tool_use</code> 必须配一个 <code>tool_result</code>"的协议约束（这条硬约束见 <a href="q10-streaming-tool-calls.html">Q10</a>）。<br><br>
+    真正的载荷 <code>SKILL.md</code> 从 <strong>另一条通道</strong> <code>newMessages</code> 进入会话，成为一条<strong>独立的消息</strong>。<br><br>
+    所以 Skill 在上下文里的落点，和 Tool / MCP Tool <em>物理上就不是同一个槽位</em>。这不是概念上的类比，是数据结构上的区别。
+  </div>
+
+  <h3>还有更进一步的：Skill 能改 harness 自己</h3>
+
+  <p>回头看 <code>ToolResult</code> 里那个 <code>contextModifier</code>——一个"拿到当前上下文、返回一个改过的上下文"的函数。翻遍 <code>src/tools/</code> 目录，<strong>只有 SkillTool 一个工具用了它</strong>（其余几处引用都在 <code>Tool.ts</code> 的类型定义和 <code>services/tools/</code> 的执行管线里，是接线，不是使用）。它用来干三件事：</p>
+
+  <ul>
+    <li>把 <code>SKILL.md</code> frontmatter 里声明的 <code>allowed-tools</code> 并进当前会话的<strong>权限允许列表</strong>（<span class="src">claudecode-src/src/tools/SkillTool/SkillTool.ts:779-806</span>）；</li>
+    <li>如果 Skill 指定了 <code>model</code>，<strong>换掉主循环的模型</strong>（<span class="src">claudecode-src/src/tools/SkillTool/SkillTool.ts:809-822</span>）；</li>
+    <li>如果 Skill 指定了 <code>effort</code>，<strong>改掉这一档「思考投入」</strong>（<span class="src">claudecode-src/src/tools/SkillTool/SkillTool.ts:824-836</span>）。</li>
+  </ul>
+
+  <div class="note">
+    <strong><code>effort</code> 是什么？</strong>今天不少模型允许调用方指定一个档位（低 / 中 / 高），用来控制模型<strong>在给出最终答案之前，先自己"想"多少</strong>——档位越高，它在开口前铺开的推理越多，答案通常更稳，但也更慢、更贵（那些"想"出来的中间内容同样按 token 计费）。它调的<em>不是</em>换一个模型，模型还是那个模型；调的是这一次让它<strong>花多大力气</strong>。<br><br>
+    所以一个 Skill 可以在自己的配置块里写"我这类任务要用高档位"，Skill 一被调用，整个会话的这档就被改掉了。
+  </div>
+
+  <p>一个普通工具只能<em>产生数据</em>。Skill 能<strong>改写 harness 的运行参数</strong>——权限、模型、思考投入档位。它确实高一层。</p>
+
+  <p>顺带解开一个小谜题。<code>ToolResult</code> 那行注释说 <code>contextModifier</code> 只对<strong>非并发安全</strong>的工具生效。SkillTool 没有覆写 <code>isConcurrencySafe()</code>，于是吃 <code>buildTool</code> 的默认值——<code>false</code>，注释写的是 <code>assume not safe</code>（<span class="src">claudecode-src/src/Tool.ts:748-759</span>）。而源码里另有一句注释解释了为什么本来就该这样：</p>
+
+  <div class="note">
+    <p><em>Only one skill/command should run at a time, since the tool expands the command into a full prompt that Claude must process before continuing.</em></p>
+    <p><span class="src">claudecode-src/src/tools/SkillTool/SkillTool.ts:346-348</span></p>
+  </div>
+
+  <p>一个会往会话里注入整段提示词、还会改权限和模型的工具，当然不能和别的工具并行跑——不然模型看到的上下文会在半路上变形。<strong>"不并发"和"能改上下文"这两件事，在这里是同一个设计决定的两面。</strong></p>
+
+  <h3>Codex 侧：同一件事，讲得更直白</h3>
+
+  <p>Codex 完全独立地得出了同一个结构，而且它的代码<strong>把答案直接写在类型上</strong>。Skill 的内容被读进这么一个结构体：</p>
+
+  <pre><code>pub struct SkillInjection {
+    pub name: String,
+    pub path: String,
+    pub contents: String,     // ← SKILL.md 的正文
+}</code></pre>
+  <p><span class="src">codex-src/codex-rs/core-skills/src/injection.rs:25-30</span></p>
+
+  <p>然后它变成一个 <code>SkillInstructions</code>，而这个类型实现了一个叫 <code>ContextualUserFragment</code>（"上下文里的用户片段"）的 <strong>trait</strong>——trait 大致相当于一个接口，规定"想当这种东西，就必须提供以下几个方法"。</p>
+
+  <p>下面这段代码的语法，一次讲完：</p>
+  <ul>
+    <li><code>impl A for B { ... }</code>——读作"<strong>给类型 B 实现接口 A</strong>"。花括号里就是 A 要求的那几个方法。</li>
+    <li><code>fn role(&amp;self) -&gt; &amp;'static str</code>——<code>fn</code> 是"函数"；<code>&amp;self</code> 相当于成员函数里那个隐含的 <code>this</code>（这里是只读的）；<code>-&gt;</code> 后面是<strong>返回值类型</strong>。</li>
+    <li><code>&amp;'static str</code>——拆成两半：<code>str</code> 是字符串，前面的 <code>&amp;</code> 表示"这是个引用，不是拷贝"；中间那个 <code>'static</code> 是 Rust 特有的<strong>生命周期标注</strong>，意思是"<em>这块数据活到程序结束</em>"。代码里写死的字符串字面量（比如 <code>"user"</code>）天生就是这样，所以这里可以直接把它当成"返回一个固定的字符串"来读。<strong>这个标注不认识也完全不影响读结论。</strong></li>
+    <li><code>-&gt; (&amp;'static str, &amp;'static str)</code>——箭头后面本该是<em>一个</em>返回值类型，这里却是<strong>圆括号里用逗号并排写了两个类型</strong>。这是 Rust 的<strong>元组</strong>：把几个值打包成一个整体，当作一个值来传、来返回，<strong>相当于一次返回两个东西</strong>（Python 里 <code>return a, b</code> 是同一个意思）。所以 <code>type_markers()</code> 的返回值读作"<strong>一对字符串</strong>"——下面代码里那行 <code>("&lt;skill&gt;", "&lt;/skill&gt;")</code> 就是这一对：一个开标签、一个闭标签，用来把 Skill 正文夹在中间。</li>
+    <li><code>format!(...)</code>——Rust 的字符串格式化宏（名字后面带 <code>!</code> 的是宏）。<code>{}</code> 是占位符，按顺序填进后面列出的值，和 <code>printf</code> 是同一回事。</li>
+  </ul>
+
+  <pre><code>impl ContextualUserFragment for SkillInstructions {
+    fn role(&amp;self) -&gt; &amp;'static str {
+        "user"                                   // ← 它是一条 user 消息
+    }
+
+    fn type_markers() -&gt; (&amp;'static str, &amp;'static str) {
+        ("&lt;skill&gt;", "&lt;/skill&gt;")                  // ← 用这对标签包起来
+    }
+
+    fn body(&amp;self) -&gt; String {
+        format!("\n&lt;name&gt;{}&lt;/name&gt;\n&lt;path&gt;{}&lt;/path&gt;\n{}\n",
+                self.name, self.path, self.contents)
+    }
+}</code></pre>
+  <p><span class="src">codex-src/codex-rs/core-skills/src/skill_instructions.rs:22-41</span></p>
+
+  <p><code>role() -&gt; "user"</code>。<strong>Skill 的内容，是一条 user 角色的消息。</strong>不是 tool 输出，不是 system 指令——就是一条被包在 <code>&lt;skill&gt;</code> 标签里的用户消息。最后它被转成会话条目丢进本轮上下文：</p>
+
+  <pre><code>let skill_items: Vec&lt;ResponseItem&gt; = skill_injections
+    .iter()
+    .map(|skill| ContextualUserFragment::into(crate::context::SkillInstructions::from(skill)))
+    .collect();</code></pre>
+  <p><span class="src">codex-src/codex-rs/core/src/session/turn.rs:622-625</span></p>
+
+  <p>这是 Rust 的链式写法，一行一行拆开就没什么了：</p>
+  <ul>
+    <li><code>let skill_items: Vec&lt;ResponseItem&gt; = ...</code>——<code>let</code> 声明一个变量，冒号后面是它的类型。<code>Vec&lt;T&gt;</code> 就是<strong>动态数组</strong>（相当于 Python 的 list），所以这里是"一串 <code>ResponseItem</code>"。</li>
+    <li><code>.iter()</code>——把 <code>skill_injections</code> 变成一个可以逐个走的<strong>遍历器</strong>，准备挨个处理里面的元素。</li>
+    <li><code>.map(|skill| ...)</code>——对每个元素做一次转换。<code>|skill| ...</code> 是 Rust 的<strong>闭包</strong>（匿名函数）写法：两根竖线中间是参数名，后面跟函数体，完全等价于 Python 的 <code>lambda skill: ...</code>。<strong>这两根竖线不是"或"，只是包住参数的括号。</strong></li>
+    <li><code>SkillInstructions::from(skill)</code>——<code>::</code> 就是第二节认过的<strong>作用域符号</strong>（"A 里面的 B"）。<code>类型::from(x)</code> 是 Rust 的一个惯用法："用 x 造一个这种类型的值"，这里就是把 <code>SkillInjection</code> 转成 <code>SkillInstructions</code>。</li>
+    <li><code>ContextualUserFragment::into(...)</code>——再按上面那个 trait 定的规矩（role = user、包 <code>&lt;skill&gt;</code> 标签、拼 body），把它变成一条会话条目 <code>ResponseItem</code>。</li>
+    <li><code>.collect()</code>——把逐个转换出来的结果<strong>收集成最终那个 <code>Vec</code></strong>。</li>
+  </ul>
+
+  <p>上面那行 <code>ContextualUserFragment::into(x)</code> 的<em>写法</em>值得单独说一句，因为它和这段代码里其它调用（<code>.iter()</code>、<code>.map()</code>、<code>.collect()</code> 这种"贴在值后面的点方法"）看着不像同一路，第一次撞见容易怀疑它是不是有什么特殊含义。<strong>没有——<code>接口::方法(x)</code> 和 <code>x.方法()</code> 是<em>同一件事</em>的两种等价写法。</strong>点号那种写法只是把接收者挪到了点号左边的简写；写成 <code>接口::方法(x)</code>，不过是把接收者当成<strong>普普通通的第一个参数</strong>显式传进去而已。所以这一行完全可以改写成下面这样，行为一模一样：</p>
+
+  <pre><code>// 与 ContextualUserFragment::into(SkillInstructions::from(skill)) 等价的写法
+SkillInstructions::from(skill).into()</code></pre>
+
+  <p>那为什么源码要挑啰嗦的那种写？因为 <code>into</code>（"把自己转成另一种类型"）这个名字在 Rust 里被<strong>很多个接口共用</strong>，光写 <code>x.into()</code>，编译器还得去猜"到底要转成什么类型、按哪个接口的规矩转"。把接口名 <code>ContextualUserFragment</code> 写全，等于当场指名"<strong>按<em>这个</em>接口的 <code>into</code> 来</strong>"，歧义就没有了。<strong>纯粹是写法上的取舍，不改变任何行为。</strong></p>
+
+  <p>整段就是一句话：<strong>把每份 <code>SKILL.md</code> 的正文包成一条 user 消息，攒成一个列表，塞进本轮上下文。</strong></p>
+
+  <p>两个团队、两门语言、两套 API，<strong>把 Skill 落在了同一个槽位上</strong>：一条注入的、user 角色的指令消息。这种独立收敛，比任何一家的单独实现都更能说明问题——它<strong>不是某个团队的口味，而是约束逼出来的唯一解</strong>：Skill 的产物是"一段要让模型读进去的指令"，而一次 API 请求里能装指令的地方，本来就只有消息这一种。换谁来实现，大概率也会落到这里。</p>
+
+  <h2 id="sec6">六、ToolSearch 把 schema 送回上下文的方式</h2>
+
+  <p>前面欠的账，这一节还上。第四节已经说清楚 <code>ToolSearch</code> <em>是什么</em>——一个普通的内置工具，模型调它，把被推迟的工具 schema 拉回上下文。现在问的是<em>怎么拉</em>：MCP 工具的 schema 已经不在初始清单里了，模型调完 <code>ToolSearch</code>，这份 schema 到底是<strong>以什么形态</strong>进上下文的？</p>
+
+  <p>直觉答案是"作为 tool_result 的文本内容"。但源码给了一个更精巧的做法：</p>
+
+  <pre><code>/**
+ * Returns a tool_result with tool_reference blocks.
+ * This format works on 1P/Foundry. Bedrock/Vertex may not support
+ * client-side tool_reference expansion yet.
+ */
+mapToolResultToToolResultBlockParam(content: Output, toolUseID: string): ToolResultBlockParam {
+  ...
+  return {
+    type: 'tool_result',
+    tool_use_id: toolUseID,
+    content: content.matches.map(name =&gt; ({
+      type: 'tool_reference' as const,
+      tool_name: name,
+    })),
+  } as unknown as ToolResultBlockParam
+}</code></pre>
+  <p><span class="src">claudecode-src/src/tools/ToolSearchTool/ToolSearchTool.ts:439-469</span></p>
+
+  <div class="note">
+    <strong>先认一下注释里那几个名字。</strong>它们都是<strong>厂商和网关的产品名</strong>，不认识不影响结论，但每次跳过去心里都会硌一下，索性一次说清：同一个模型，往往有<em>好几条</em>不同的接入线路。<strong>1P</strong> 是 first-party（第一方）的缩写，指模型厂商自己的官方 API；<strong>Foundry</strong>（Azure AI Foundry）、<strong>Bedrock</strong>（AWS）、<strong>Vertex</strong>（Google Cloud）都是云厂商把模型托管转售出来的入口；<strong>LiteLLM</strong> 则是个开源<strong>网关</strong>——夹在客户端和各家之间，把不同厂商的请求格式统一成一种。<br><br>
+    要点只有一条：<strong>这些线路对新字段的支持度并不一致。</strong>官方 API 认得的一个新字段，请求中途要经手的那几条线路<strong>未必肯原样转发过去</strong>（这件事有个行话叫"<strong>透传</strong>"——中间那一层不理解、也不改动，只是<em>原封不动地把内容递到下一站</em>），运气差一点，它还会因为不认识这个字段而直接报错。下面这段注释和本节末尾的"证据边界"，说的都是这件事。
+  </div>
+
+  <p>回到代码。这里有一处很怪的写法，得专门拆一下：结尾那个 <code>as unknown as ToolResultBlockParam</code>。</p>
+
+  <p>前面说过 <code>x as T</code> 是<strong>类型断言</strong>：运行时什么也不做，只是对类型检查器说"别推了，就当它是 T"。而 <code>as unknown as T</code> 是<strong>连做两次</strong>：先把值断言成 <code>unknown</code>（TypeScript 里"什么都可能是"的顶层类型），再从 <code>unknown</code> 断言成目标类型。之所以要绕这一道，是因为如果两个类型差得太远，编译器会拒绝一步到位的断言；<strong>而经过 <code>unknown</code> 中转，检查就绕过去了。</strong>它是个纯粹的类型层动作，不产生任何运行时行为，也没有任何"魔法"。</p>
+
+  <p>为什么这里非绕不可？因为它往 <code>content</code> 里塞的 <code>tool_reference</code> 是个 beta 阶段的新块类型，官方 SDK 的类型定义还没收录它——<strong>需要用双重断言绕过类型检查，本身就是这个字段"还没转正"的信号</strong>（下面的"证据边界"会接着说这件事）。另外，<code>content.matches.map(name =&gt; ({ ... }))</code> 里又是箭头函数：对每个匹配到的工具名，造出一个块；箭头后面那对包住花括号的圆括号只是语法要求，用来表明"我返回的是一个对象，不是一个函数体"。</p>
+
+  <p>看懂写法之后，看它做了什么：客户端<strong>只发工具名</strong>。<code>tool_reference</code> 是一种特殊的内容块，服务端看到它，会<em>自己</em>把对应工具的完整 schema 展开进模型的上下文——因为那份 schema 本来就在 <code>tools[]</code> 里发过去了，只是当时带着 <code>defer_loading: true</code>，没有铺开给模型看。</p>
+
+  <p>好处很直接：一个几 KB 的 JSON Schema，客户端一个字节都不用重传，<strong>请求体里也就不会多出一大段会破坏缓存前缀的内容</strong>。</p>
+
+  <p>但也别把它当成理所当然的能力。注释自己划了边界——这个格式在第一方 API 上工作，<strong>Bedrock / Vertex 可能还不支持客户端的 tool_reference 展开</strong>。这是一条依赖服务端配合的路径，不是纯客户端技巧。</p>
+
+  <div class="note">
+    <strong>证据边界。</strong><code>defer_loading</code> 和 <code>tool_reference</code> 都是<strong>beta 阶段的 API 字段</strong>。源码里有一个专门的"杀手开关"<code>CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS</code>，会把 <code>name / description / input_schema / cache_control</code> 之外的所有字段<strong>全部剥掉</strong>，注释说明的理由是代理网关（<code>ANTHROPIC_BASE_URL → LiteLLM → Bedrock</code> 这类）会因为不认识这些字段而直接返回错误（<span class="src">claudecode-src/src/utils/api.ts:232-259</span>）。<br><br>
+    所以：<strong>不能推断任意 API 用户都能用上这套延迟加载机制</strong>。它在不同 provider 上的可用性是不一样的，源码自己就在为这件事写兜底。
+  </div>
+
+  <h2>七、最精妙的一处：清单和正文，连 role 都不一样</h2>
+
+  <p>到这里，"Skill 的正文变成一条注入的消息"已经坐实了。但还有半个问题没问：<strong>那份常驻的 Skill <em>清单</em>呢？</strong></p>
+
+  <p>清单是必须常驻的——模型得先知道有哪些 Skill 可用，才谈得上去调其中一个。所以上下文里永远躺着一份 <code>名字: 描述</code> 的列表；真正被调用时，全文才作为消息进来，并在此后的会话中<strong>保留</strong>（不是用完就扔）。这是典型的<strong>渐进式披露</strong>，和 MCP 的延迟加载是同一招：<em>常驻的只是"有什么"，"具体怎么用"按需现拉。</em></p>
+
+  <p>清单既然常驻，它就有严格的预算。ClaudeCode 把常量写得很直白：</p>
+
+  <pre><code>// Skill listing gets 1% of the context window (in characters)
+export const SKILL_BUDGET_CONTEXT_PERCENT = 0.01
+export const CHARS_PER_TOKEN = 4
+export const DEFAULT_CHAR_BUDGET = 8_000 // Fallback: 1% of 200k × 4
+
+// Per-entry hard cap. The listing is for discovery only — the Skill tool loads
+// full content on invoke, so verbose whenToUse strings waste turn-1 cache_creation
+// tokens without improving match rate.
+export const MAX_LISTING_DESC_CHARS = 250</code></pre>
+  <p><span class="src">claudecode-src/src/tools/SkillTool/prompt.ts:20-29</span></p>
+
+  <p>（代码里 <code>8_000</code>、<code>100_000</code> 这种数字里的下划线只是<strong>位数分隔符</strong>，方便肉眼数零，<code>8_000</code> 就是 8000。TS 和 Rust 都支持这么写。）</p>
+
+  <p>清单只拿 <strong>context window 的 1%</strong>（按 4 字符 ≈ 1 token 折算；200k 窗口下兜底 8,000 字符），每条描述硬上限 <strong>250 字符</strong>。超预算时还有分级降级：内置 Skill 保留完整描述，其余的按剩余预算等分截断，实在不够就只留名字（<span class="src">claudecode-src/src/tools/SkillTool/prompt.ts:31-135</span>）。</p>
+
+  <p>注意那句注释的落点：冗长的描述"<strong>浪费第一轮的 cache_creation token，却并不提升匹配率</strong>"。<code>cache_creation</code> token 就是<strong>第一次把一段内容写进缓存时付的那笔费用</strong>（写进去比普通读取略贵，但只付一次，后面每一轮都能靠它省钱）。这句注释于是有了很实在的含义：Skill 清单常驻在最前面，<strong>写进去的字越多，这笔一次性开销越大——而多写的那些字并不能让模型更准地挑中该用的 Skill</strong>，纯亏。</p>
+
+  <p>Codex 有一模一样的预算逻辑，连兜底常量都撞上了。这段 Rust 是一串点号接点号的链式调用，看着密，其实每一环都很小——先把环认全，再看代码：</p>
+
+  <div class="note">
+    <strong>下面这段代码里的六个记号。</strong>（读到这里，前面认过的老记号如果开始打架，<a href="#marks">页尾那张记号速查表</a>里全都有，翻一眼再回来。）
+    <ul>
+      <li><code>const NAME: usize = 8_000;</code>——常量声明，冒号后面还是类型。<code>usize</code> 是"用来做长度和计数的无符号整数"，<code>i64</code> 是 64 位有符号整数；对读结论来说，<strong>知道它们都是整数就够了</strong>。</li>
+      <li><code>context_window: Option&lt;i64&gt;</code>——参数类型又是那个"<strong>要么有一个值，要么什么都没有</strong>"：窗口大小<em>可能知道，也可能拿不到</em>（拿不到就是 <code>None</code>）。整个函数就是围绕这两种情况分岔的。</li>
+      <li><code>.map(|window| { ... })</code>——<strong>注意，这是 <code>Option</code> 身上的 <code>map</code>，和前面讲过的"对数组每一项做转换"那个 <code>map</code> 不是一回事。</strong>它的意思是：<strong>如果里面确实有值，就把这个值取出来做一次转换，转换结果重新包成"有"；如果本来就是空的，什么都不做，结果依然是空。</strong>（两根竖线包起来的 <code>|window|</code> 还是闭包的参数，见第五节。）</li>
+      <li><code>.unwrap_or(x)</code>——接在后面收尾：<strong>如果走到这里还是空的，就改用括号里这个默认值。</strong>和字典取值时给一个默认值是同一个意思。</li>
+      <li><code>.saturating_mul(...)</code> / <code>.saturating_div(100)</code>——<strong>饱和乘</strong>和<strong>饱和除</strong>。算出来的结果和普通的 <code>*</code>、<code>/</code> 一模一样，区别只在<em>溢出</em>那一刻：普通乘法一旦溢出，Rust 会直接让程序崩掉；饱和版本则是<strong>顶到这个整数类型能表示的最大（或最小）值就停住</strong>，不崩、也不会绕回一个负数。这里纯属防御性写法，正常的窗口大小根本乘不溢出——<strong>读的时候可以直接当成 <code>window * 2 / 100</code>。</strong></li>
+      <li><code>.max(1)</code>——取两者中较大的那个，<strong>保证结果至少是 1</strong>，别算出个 0 来。</li>
+    </ul>
+    <p>还有一个老熟人：<code>SkillMetadataBudget::Tokens(...)</code> 和 <code>::Characters(...)</code> 是第二节讲过的 <strong>Rust enum——每个分支都能自带数据</strong>。所以这个返回值要么是"<em>多少个 token</em>"，要么是"<em>多少个字符</em>"，<strong>分支名自己就把单位说明白了</strong>。代码中间那行 <code>...</code> 是本页省掉的几行样板（做类型转换），与结论无关。</p>
+  </div>
+
+  <pre><code>const DEFAULT_SKILL_METADATA_CHAR_BUDGET: usize = 8_000;
+const SKILL_METADATA_CONTEXT_WINDOW_PERCENT: usize = 2;
+
+pub fn default_skill_metadata_budget(context_window: Option&lt;i64&gt;) -&gt; SkillMetadataBudget {
+    context_window
+        ...
+        .map(|window| {
+            SkillMetadataBudget::Tokens(
+                window
+                    .saturating_mul(SKILL_METADATA_CONTEXT_WINDOW_PERCENT)   // ← 2%
+                    .saturating_div(100)
+                    .max(1),
+            )
+        })
+        .unwrap_or(SkillMetadataBudget::Characters(
+            DEFAULT_SKILL_METADATA_CHAR_BUDGET,                              // ← 兜底 8,000 字符
+        ))
+}</code></pre>
+  <p><span class="src">codex-src/codex-rs/core-skills/src/render.rs:18-19, 138-152</span></p>
+
+  <p>这条链子读起来是"<em>拿到窗口大小 → 有的话按 2% 折算成 token 数 → 没有的话退回一个固定的字符数</em>"。照例翻译成不用任何技巧的笨写法，下面这段和上面那个函数<strong>完全等价</strong>：</p>
+
+  <pre><code>// 与上面那个函数等价的「笨写法」
+if 拿得到 context_window {                      // ← 上面 .map(|window| ...) 走的就是这条
+    let n = context_window * 2 / 100            // ← 窗口的 2%（saturating_ 只是保证算不溢出）
+    SkillMetadataBudget::Tokens(max(n, 1))      // ← .max(1)：再小也得给 1 个 token
+} else {                                        // ← 上面 .unwrap_or(...) 走的就是这条
+    SkillMetadataBudget::Characters(8_000)      // ← 拿不到窗口大小：兜底 8,000 字符
+}</code></pre>
+
+  <p>对着笨写法，那两个常量的位置就一目了然了：<code>2</code> 是比例，<code>8_000</code> 是拿不到窗口大小时的退路。</p>
+
+  <p>两个项目都把 Skill 清单的预算定义成"<strong>context window 的百分之几</strong>"，都在拿不到窗口大小时兜底到<strong>同一个数字 8,000 字符</strong>（比例本身不同：ClaudeCode 是按字符算的 1%，Codex 是按 token 算的 2%）。<strong>常驻在前缀里的东西，必须按比例限量</strong>——这个结论强到两拨人各自写出了同一条规则。</p>
+
+  <h3>而真正精妙的，是那个 role</h3>
+
+  <p>现在把两件事并排：</p>
+
+  <ul>
+    <li>Skill 的<strong>正文</strong>（被调用时才进来）：<code>SkillInstructions::role() -&gt; "user"</code>（<span class="src">codex-src/codex-rs/core-skills/src/skill_instructions.rs:23-25</span>）</li>
+    <li>Skill 的<strong>清单</strong>（一直常驻）：<code>AvailableSkillsInstructions::role() -&gt; "developer"</code>（<span class="src">codex-src/codex-rs/core/src/context/available_skills_instructions.rs:47-50</span>）</li>
+  </ul>
+
+  <p><strong>同一个 Skill 的两半，落在两个不同的 role 上。</strong>而清单那一半的去处，在源码里写得毫不含糊——它被推进 <code>developer_sections</code>，也就是那份<em>在线程开头拼好、此后逐字节不变</em>的指令区：</p>
+
+  <pre><code>if turn_context.config.include_skill_instructions {
+    let available_skills = build_available_skills(
+        turn_context.turn_skills.snapshot.outcome(),
+        default_skill_metadata_budget(turn_context.model_info.context_window),  // ← 就是上面那 2%
+        SkillRenderSideEffects::ThreadStart { ... },                            // ← 注意：线程开始时
+    );
+    ...
+    developer_sections.push(skills_instructions.render());                      // ← 进"指令区"，不是进对话
+}</code></pre>
+  <p><span class="src">codex-src/codex-rs/core/src/session/mod.rs:3291-3315</span></p>
+
+  <p>把第四节那一课接上，这个设计的全部用意就出来了：</p>
+
+  <div class="key">
+    <span class="l">清单进前缀，正文进尾部</span>
+    <strong>Skill 清单</strong>是<em>稳定</em>的（一个会话里基本不变），所以它被放进 <code>developer</code> 指令区——<strong>缓存前缀的靠前位置</strong>。稳定的东西放前面，才能被反复复用。代价是：一旦放进去，它就<strong>每一轮都在那儿占着篇幅</strong>，所以必须按百分比限量、每条描述砍到 250 字符。<br><br>
+    <strong>Skill 正文</strong>是<em>易变</em>的（哪次调用哪份、什么时候调，全看模型当时的决定），所以它被做成 <code>user</code> 消息——<strong>追加在对话的尾部</strong>。放在尾部，它就<em>不会打断前面已经缓存好的任何东西</em>；它只是让前缀又长了一截。<br><br>
+    <strong>同一份 <code>SKILL.md</code>，因为"稳不稳定"不同，被拆成两半，放进请求的两个不同区段，贴上两个不同的 role。</strong>这不是随手选的角色标签，这是把"按变化频率排序"这条缓存戒律，一路贯彻到了 role 这一层。
+  </div>
+
+  <figure>
+    <svg viewBox="0 0 760 330" role="img" aria-label="Skill 清单落在 developer 前缀区，Skill 正文落在 user 尾部">
+      <defs>
+        <marker id="q13-ar3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <text class="cap" x="20" y="20">一次请求，从头到尾（越往下越靠后）</text>
+
+      <rect class="box-hi" x="20" y="32" width="330" height="34" rx="5"/>
+      <text class="lbl-hi mono" x="34" y="54">tools[]  ← 工具定义</text>
+
+      <rect class="box-cx" x="20" y="72" width="330" height="34" rx="5"/>
+      <text class="lbl-cx mono" x="34" y="94">developer / system  ← 全局指令</text>
+
+      <rect class="box-cx" x="20" y="112" width="330" height="46" rx="5"/>
+      <text class="lbl-cx mono" x="34" y="132">developer: &lt;skills&gt; 清单 &lt;/skills&gt;</text>
+      <text class="cap" x="34" y="150">名字 + 描述，每条 ≤ 250 字符</text>
+
+      <rect class="box" x="20" y="164" width="330" height="30" rx="5"/>
+      <text class="lbl mono" x="34" y="184">user: 你的第一句话</text>
+      <rect class="box" x="20" y="200" width="330" height="30" rx="5"/>
+      <text class="lbl mono" x="34" y="220">assistant / tool_use / tool_result …</text>
+
+      <rect class="box-hi" x="20" y="236" width="330" height="46" rx="5"/>
+      <text class="lbl-hi mono" x="34" y="256">user: &lt;skill&gt; 整份 SKILL.md &lt;/skill&gt;</text>
+      <text class="cap" x="34" y="274">被调用时才追加到这里</text>
+
+      <rect class="box" x="20" y="288" width="330" height="30" rx="5"/>
+      <text class="lbl mono" x="34" y="308">…会话继续往下长</text>
+
+      <path class="arrow" d="M360,135 L440,135" marker-end="url(#q13-ar3)"/>
+      <path class="arrow" d="M360,259 L440,259" marker-end="url(#q13-ar3)"/>
+
+      <rect class="box-cx" x="446" y="100" width="294" height="72" rx="6"/>
+      <text class="lbl-cx" x="460" y="122">清单 · role = developer</text>
+      <text class="cap" x="460" y="142">稳定 → 放进缓存前缀的靠前位置，</text>
+      <text class="cap" x="460" y="160">每轮都能复用。代价：必须限量。</text>
+
+      <rect class="box-hi" x="446" y="224" width="294" height="72" rx="6"/>
+      <text class="lbl-hi" x="460" y="246">正文 · role = user</text>
+      <text class="cap" x="460" y="266">易变 → 追加到尾部，不打断</text>
+      <text class="cap" x="460" y="284">前面任何已缓存的内容。</text>
+
+      <line class="arrow dashed" x1="446" y1="196" x2="740" y2="196"/>
+      <text class="cap" x="446" y="212">↑ 稳 / ↓ 变</text>
+    </svg>
+    <figcaption>图 3 · 同一份 <code>SKILL.md</code> 被拆成两半：稳定的清单进 <code>developer</code> 前缀区，易变的正文进 <code>user</code> 尾部。role 在这里不是语义标签，是<strong>缓存位置的选择</strong>。</figcaption>
+  </figure>
+
+  <h3>顺带：Codex 有一整个"会变成注入消息"的类型家族</h3>
+
+  <p>把 <code>SkillInstructions</code> 找出来之后，很自然会去看它的邻居——结果 <code>codex-src/codex-rs/core/src/context/</code> 这个目录下，<strong>有 31 个类型都实现了 <code>ContextualUserFragment</code></strong>。挑几个：</p>
+
+  <div class="tw">
+  <table>
+    <thead><tr><th>片段类型</th><th>role</th><th>它是什么</th></tr></thead>
+    <tbody>
+      <tr><td><code>SkillInstructions</code></td><td><code>user</code></td><td>被调用的那份 SKILL.md 正文</td></tr>
+      <tr><td><code>AvailableSkillsInstructions</code></td><td><code>developer</code></td><td>常驻的 Skill 清单</td></tr>
+      <tr><td><code>PluginInstructions</code></td><td><code>developer</code></td><td>Plugin 的说明（<span class="src">core/src/context/plugin_instructions.rs:14-17</span>）</td></tr>
+      <tr><td><code>UserInstructions</code></td><td><code>user</code></td><td>项目级的用户指令</td></tr>
+      <tr><td><code>EnvironmentsState</code></td><td><code>developer</code></td><td>环境/工作目录信息</td></tr>
+      <tr><td><code>TurnAborted</code></td><td><code>user</code></td><td>"上一轮被打断了"的通知</td></tr>
+      <tr><td><code>SubagentNotification</code></td><td><code>user</code></td><td>子 agent 的完成通知</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p><span class="src">codex-src/codex-rs/core/src/context/（目录）</span> · <span class="src">codex-src/codex-rs/core/src/context/contextual_user_message.rs:20-62（注册表）</span></p>
+
+  <p>这个目录本身就是本页论点的<strong>结构性证据</strong>：Codex 专门为"<strong>不执行任何东西、只是要变成一条注入消息</strong>"的这一类东西，立了一个 trait、开了一个目录、建了一张注册表。<strong>Skill 不是一个特例，它只是这个家族里的一员。</strong>而"落在哪个 role"是这个家族里每个成员都必须回答的问题——回答就是它在请求里的坐标。</p>
+
+  <h2>八、总图：按"最终落点"给一切分类</h2>
+
+  <p>把前面所有的源码证据收拢，得到本页唯一需要背下来的东西——<strong>不要问"它是什么"，问"它最后在上下文里变成了什么"</strong>：</p>
+
+  <figure>
+    <svg viewBox="0 0 760 400" role="img" aria-label="六种扩展机制穿过 harness，落进上下文的四个不同槽位">
+      <defs>
+        <marker id="q13-ar4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <text class="cap" x="20" y="20">扩展机制</text>
+      <text class="cap" x="300" y="20">harness 做的事</text>
+      <text class="cap" x="560" y="20">在上下文里的最终落点</text>
+
+      <rect class="box-cc" x="20" y="34" width="150" height="40" rx="5"/>
+      <text class="lbl-cc" x="95" y="59" text-anchor="middle">Built-in Tool</text>
+
+      <rect class="box-cx" x="20" y="86" width="150" height="40" rx="5"/>
+      <text class="lbl-cx" x="95" y="111" text-anchor="middle">MCP Tool</text>
+
+      <rect class="box" x="20" y="152" width="150" height="40" rx="5"/>
+      <text class="lbl" x="95" y="177" text-anchor="middle">ToolSearch</text>
+
+      <rect class="box-hi" x="20" y="218" width="150" height="40" rx="5"/>
+      <text class="lbl-hi" x="95" y="243" text-anchor="middle">Skill</text>
+
+      <rect class="box-hi" x="20" y="270" width="150" height="40" rx="5"/>
+      <text class="lbl-hi" x="95" y="295" text-anchor="middle">MCP Prompt</text>
+
+      <rect class="box" x="20" y="336" width="150" height="40" rx="5"/>
+      <text class="lbl" x="95" y="361" text-anchor="middle">MCP Resource</text>
+
+      <rect class="box" x="230" y="34" width="180" height="92" rx="5"/>
+      <text class="cap" x="320" y="60" text-anchor="middle">调 call()</text>
+      <text class="cap" x="320" y="80" text-anchor="middle">本进程函数 / MCP client</text>
+      <text class="cap" x="320" y="104" text-anchor="middle">→ 结果格式化</text>
+
+      <rect class="box" x="230" y="152" width="180" height="40" rx="5"/>
+      <text class="cap" x="320" y="177" text-anchor="middle">返回工具名，服务端展开</text>
+
+      <rect class="box" x="230" y="218" width="180" height="92" rx="5"/>
+      <text class="cap" x="320" y="244" text-anchor="middle">加载并渲染全文</text>
+      <text class="cap" x="320" y="264" text-anchor="middle">→ newMessages</text>
+      <text class="cap" x="320" y="288" text-anchor="middle">（不产生 tool_result 内容）</text>
+
+      <rect class="box" x="230" y="336" width="180" height="40" rx="5"/>
+      <text class="cap" x="320" y="361" text-anchor="middle">从 server 取回内容</text>
+
+      <path class="arrow" d="M172,54 L228,64" marker-end="url(#q13-ar4)"/>
+      <path class="arrow" d="M172,106 L228,96" marker-end="url(#q13-ar4)"/>
+      <path class="arrow" d="M172,172 L228,172" marker-end="url(#q13-ar4)"/>
+      <path class="arrow" d="M172,238 L228,248" marker-end="url(#q13-ar4)"/>
+      <path class="arrow" d="M172,290 L228,280" marker-end="url(#q13-ar4)"/>
+      <path class="arrow" d="M172,356 L228,356" marker-end="url(#q13-ar4)"/>
+
+      <path class="arrow" d="M412,80 L556,80" marker-end="url(#q13-ar4)"/>
+      <path class="arrow" d="M412,172 L556,172" marker-end="url(#q13-ar4)"/>
+      <path class="arrow" d="M412,264 L556,264" marker-end="url(#q13-ar4)"/>
+      <path class="arrow" d="M412,356 L556,356" marker-end="url(#q13-ar4)"/>
+
+      <rect class="box-cc" x="560" y="52" width="185" height="56" rx="5"/>
+      <text class="lbl-cc mono" x="652" y="76" text-anchor="middle">user / tool_result</text>
+      <text class="cap" x="652" y="96" text-anchor="middle">它就是 Tool</text>
+
+      <rect class="box" x="560" y="146" width="185" height="52" rx="5"/>
+      <text class="lbl mono" x="652" y="170" text-anchor="middle">tool_reference 块</text>
+      <text class="cap" x="652" y="188" text-anchor="middle">服务端补上 schema</text>
+
+      <rect class="box-hi" x="560" y="236" width="185" height="56" rx="5"/>
+      <text class="lbl-hi" x="652" y="260" text-anchor="middle">注入的指令消息</text>
+      <text class="cap" x="652" y="280" text-anchor="middle">role = user</text>
+
+      <rect class="box" x="560" y="330" width="185" height="52" rx="5"/>
+      <text class="lbl" x="652" y="354" text-anchor="middle">attachment / 消息内容</text>
+      <text class="cap" x="652" y="372" text-anchor="middle">当资料读</text>
+    </svg>
+    <figcaption>图 4 · 总图。六种机制、四个落点。Built-in 和 MCP Tool 汇进同一个槽位——所以它们是同一类东西；Skill 和 MCP Prompt 汇进另一个槽位——所以它们也是同一类东西。分类的依据从来不是名字。</figcaption>
+  </figure>
+
+  <div class="tw">
+  <table>
+    <thead>
+      <tr><th>概念</th><th>本质</th><th>模型如何触发</th><th>harness 做什么</th><th>最终进入上下文的东西</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Built-in Tool</strong></td><td>内置可执行函数</td><td><code>assistant/tool_use</code></td><td>调本进程实现</td><td><code>user/tool_result</code></td></tr>
+      <tr><td><strong>MCP Tool</strong></td><td>外部 server 提供的可执行函数</td><td><strong>同样是</strong> <code>assistant/tool_use</code></td><td>经 MCP client 请求 server</td><td><code>user/tool_result</code></td></tr>
+      <tr><td><strong>ToolSearch</strong></td><td>把延迟加载的 schema 拉回来</td><td><code>assistant/tool_use</code></td><td>返回工具名，服务端展开</td><td><code>tool_reference</code> 块</td></tr>
+      <tr><td><strong>Skill</strong>（正文）</td><td>一包可复用的提示词与工作流</td><td><code>/skill</code> 或通用 <code>Skill</code> 工具</td><td>加载并展开 <code>SKILL.md</code></td><td><strong>注入的指令消息</strong>（+ 一张空收据）</td></tr>
+      <tr><td><strong>Skill</strong>（清单）</td><td>可用 Skill 的目录</td><td>——（常驻）</td><td>按预算渲染 名字+描述</td><td><code>developer</code> 指令区，进缓存前缀</td></tr>
+      <tr><td><strong>MCP Prompt</strong></td><td>server 提供的提示模板</td><td><code>/mcp__server__prompt</code></td><td>取回并展开</td><td><strong>注入的指令消息</strong></td></tr>
+      <tr><td><strong>MCP Resource</strong></td><td>外部可读取资源</td><td><code>@resource</code> 或资源读取工具</td><td>从 server 获取</td><td>attachment / 消息内容</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p><strong>这张表真正要看的是最后一列——"最终进入上下文的东西"。</strong>把它当作唯一的分类轴，前面所有的困惑都会消失：MCP Tool 和 Built-in Tool 落在同一格，所以"Tool 还是 MCP"根本不是一个层级的选择题——它只是"这段代码跑在哪个进程"；而 Skill 落在另一格，所以它和它们不构成竞争关系，它是<em>用来指挥它们的</em>。</p>
+
+  <h2>九、两家对照</h2>
+
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode</span></h4>
+      <p><strong>Tool</strong>：<code>Tool</code> 类型（<code>src/Tool.ts:362</code>），胖对象；投影发生在 <code>utils/api.ts:215</code>，只留 name / description / input_schema。</p>
+      <p><strong>MCP</strong>：<code>{...MCPTool, name, call, ...}</code> 展开克隆成普通 <code>Tool</code>（<code>services/mcp/client.ts:1770</code>）。名字前缀 <code>mcp__&lt;server&gt;__&lt;tool&gt;</code>。延迟加载是<strong>逐工具</strong>决定的：<code>isMcp</code> → 一律延迟，除非 server 挂 <code>anthropic/alwaysLoad</code> 反悔。</p>
+      <p><strong>Skill</strong>：一个名为 <code>Skill</code> 的工具；<code>tool_result</code> 只有 <code>Launching skill: X</code>，全文走 <code>newMessages</code>；独占 <code>contextModifier</code>，能改权限 / 模型 / effort。</p>
+      <p><strong>Skill 清单预算</strong>：context window 的 <strong>1%</strong>（按字符，4 字符 ≈ 1 token），兜底 <strong>8,000 字符</strong>，每条描述 ≤ <strong>250 字符</strong>。</p>
+      <p><strong>延迟加载回填</strong>：<code>tool_reference</code> 块，服务端展开 schema。</p>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex</span></h4>
+      <p><strong>Tool</strong>：<code>ToolSpec</code>（<code>tools/src/tool_spec.rs:17</code>）是纯序列化类型；运行时是 executor + 曝光度。<code>output_schema</code> 用 <code>#[serde(skip)]</code> 挡在模型之外；<code>ToolExposure::Hidden</code> 可让投影为空。</p>
+      <p><strong>MCP</strong>：<code>McpHandler::new(tool)</code> 加进同一个 <code>planned_tools</code>（<code>core/src/tools/spec_plan.rs:881-902</code>）。延迟加载是<strong>全有或全无</strong>：<code>search_tool_enabled</code> 为真则 MCP 工具<em>全部</em> Deferred，为假则<em>全部</em> Direct（<code>core/src/mcp_tool_exposure.rs:34-44</code>）。</p>
+      <p><strong>Skill</strong>：<code>SkillInjection { name, path, contents }</code> → <code>SkillInstructions</code>，<code>role() = "user"</code>，包在 <code>&lt;skill&gt;</code> 标签里，转成 <code>ResponseItem</code> 塞进本轮（<code>session/turn.rs:622</code>）。清单则是 <code>AvailableSkillsInstructions</code>，<code>role() = "developer"</code>，进 <code>developer_sections</code>。</p>
+      <p><strong>Skill 清单预算</strong>：context window 的 <strong>2%</strong>（按 token），兜底 <strong>8,000 字符</strong>——和 ClaudeCode 撞上了同一个兜底数字。</p>
+      <p><strong>多一层</strong>：<strong>Plugin / App</strong>——可以把 Skill、MCP、连接器打包分发（<code>core/src/plugins/injection.rs:14</code>）。当前公开源码中，ClaudeCode 侧没有看到直接对应物。</p>
+    </div>
+  </div>
+
+  <h3>Codex 的净增量一：工具投影会被持久化进 SQLite</h3>
+
+  <p>Codex 把动态工具存进了数据库。建表语句本身就是本页论点的一个独立佐证：</p>
+
+  <pre><code>CREATE TABLE thread_dynamic_tools (
+    thread_id    TEXT NOT NULL,
+    position     INTEGER NOT NULL,
+    name         TEXT NOT NULL,
+    description  TEXT NOT NULL,
+    input_schema TEXT NOT NULL,
+    PRIMARY KEY(thread_id, position),
+    FOREIGN KEY(thread_id) REFERENCES threads(id) ON DELETE CASCADE
+);</code></pre>
+  <p><span class="src">codex-src/codex-rs/state/migrations/0004_thread_dynamic_tools.sql:1-9</span></p>
+
+  <p>存的字段恰好就是<strong>那三个</strong>：<code>name</code> / <code>description</code> / <code>input_schema</code>。执行代码没存（也存不了）。这张表存的<strong>就是投影，不是注册表</strong>——一个纯粹的、模型可见的能力清单快照。</p>
+
+  <p>而且它有 <code>position</code> 列，还是主键的一部分——<strong>顺序被当成需要精确复原的状态存了下来</strong>。为什么连顺序都要存？第四节那一课在这里直接兑现：<code>tools</code> 是缓存前缀的最开头，<strong>两个工具换个位置，拼出来的字节就变了，从那里往后的缓存全部失配</strong>——哪怕工具本身一个都没变、一个字段都没改。所以为了让程序重启之后还能拼出<em>字节完全相同</em>的 <code>tools[]</code>，顺序必须跟着一起存（见 <a href="q12-prompt-cache-engineering.html">Q12</a>）。</p>
+
+  <p>后续的两次迁移继续加字段：</p>
+
+  <pre><code>-- 0019
+ALTER TABLE thread_dynamic_tools ADD COLUMN defer_loading INTEGER NOT NULL DEFAULT 0;
+-- 0026
+ALTER TABLE thread_dynamic_tools ADD COLUMN namespace TEXT;</code></pre>
+  <p><span class="src">codex-src/codex-rs/state/migrations/0019_thread_dynamic_tools_defer_loading.sql</span> · <span class="src">codex-src/codex-rs/state/migrations/0026_thread_dynamic_tools_namespace.sql</span></p>
+
+  <p><strong>连"这个工具是不是延迟加载"都要持久化。</strong>因为这个布尔值会改变发出去的 JSON，也就会改变缓存前缀——它是会话状态的一部分，不是每轮临时算出来的。</p>
+
+  <h3>Codex 的净增量二：Skill 可以声明它依赖哪些 MCP server</h3>
+
+  <p><code>core/src/mcp_skill_dependencies.rs</code> 这个文件的存在本身就说明了层级关系。它的入口函数叫 <code>maybe_prompt_and_install_mcp_dependencies</code>，里面一句 <code>collect_missing_mcp_dependencies(mentioned_skills, &amp;installed)</code>——把"这些 Skill 声明需要的 MCP server"和"当前已装的 MCP server"一比，缺了就提示用户安装（<span class="src">codex-src/codex-rs/core/src/mcp_skill_dependencies.rs:34-70</span>）。</p>
+
+  <p><strong>Skill 依赖 MCP，MCP 不依赖 Skill。</strong>依赖关系是有方向的，而方向就是层级。这条边，比任何文字论证都更能说明"它们不在一个层"。</p>
+
+  <h2 id="sec10">十、三者协作：走一遍完整的例子</h2>
+
+  <p>用户说：<strong>"修复 GitHub issue #123，并提交 PR。"</strong>下面每一步都标出它在上下文里追加了什么——注意<strong>只有第 3 步</strong>是"塞进去一段指令、却没有执行任何东西"。</p>
+
+  <div class="tw">
+  <table>
+    <thead><tr><th>步骤</th><th>发生了什么</th><th>上下文里追加了什么</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td>用户提出任务</td><td><code>user</code> 消息</td></tr>
+      <tr><td>2</td><td>模型从<strong>常驻清单</strong>（developer 区里那份）认出该用哪个 Skill</td><td><code>assistant</code> / <code>tool_use</code>：<code>Skill(fix-issue)</code></td></tr>
+      <tr><td><strong>3</strong></td><td><strong>harness 展开 <code>SKILL.md</code>——没有执行任何东西</strong></td><td><code>tool_result</code>：<code>"Launching skill: …"</code>（收据）<br><strong><code>user</code> 消息：整份工作流（真正的载荷）</strong></td></tr>
+      <tr><td>4</td><td>按工作流第 1 步，调 MCP 工具取 issue</td><td><code>tool_use</code> → <code>tool_result</code>（issue 正文）</td></tr>
+      <tr><td>5</td><td>调内置工具 Read / Grep / Edit 改代码</td><td><code>tool_use</code> → <code>tool_result</code> × N</td></tr>
+      <tr><td>6</td><td>调 Bash 跑测试</td><td><code>tool_use</code> → <code>tool_result</code>（测试输出）</td></tr>
+      <tr><td>7</td><td>调 MCP 工具建 PR</td><td><code>tool_use</code> → <code>tool_result</code>（PR 链接）</td></tr>
+      <tr><td>8</td><td>自然语言总结</td><td><code>assistant</code> 文本，没有 <code>tool_use</code> → 循环结束</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>归位：</p>
+
+  <pre><code>Skill    = 工作流程的说明书          —— 它只负责让后面 5 步按正确顺序发生
+MCP      = 通往 GitHub 的外部通道     —— 它只负责让 get_issue / create_pr 能真的打到 GitHub
+Tools    = 实际动手的那些函数         —— 它们只负责读文件、改代码、跑测试
+Harness  = 流解析、权限、调度、执行、回填、发起下一次 API 调用</code></pre>
+
+  <p>第 8 步"没有 tool_use 就结束"这条判据，见 <a href="../concepts/02-agent-loop.html">02 · Agent Loop</a>。</p>
+
+  <figure>
+    <svg viewBox="0 0 760 270" role="img" aria-label="Skill 与 MCP 的渐进式披露是同构的两步走">
+      <defs>
+        <marker id="q13-ar5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <text class="lbl-cc" x="20" y="22">Skill</text>
+      <rect class="box" x="20" y="32" width="200" height="76" rx="6"/>
+      <text class="cap" x="32" y="52">常驻：只有清单（developer 区）</text>
+      <text class="lbl mono" x="32" y="72">fix-issue: 修一个 issue…</text>
+      <text class="lbl mono" x="32" y="90">review: 审查 diff…</text>
+      <text class="cap" x="32" y="124">预算：context window 的 1~2%</text>
+
+      <path class="arrow" d="M222,68 L300,68" marker-end="url(#q13-ar5)"/>
+      <text class="cap" x="261" y="60" text-anchor="middle">模型调</text>
+      <text class="cap mono" x="261" y="86" text-anchor="middle">Skill(fix-issue)</text>
+
+      <rect class="box-hi" x="304" y="32" width="200" height="76" rx="6"/>
+      <text class="cap" x="316" y="52">整份 SKILL.md 进上下文</text>
+      <text class="lbl-hi" x="316" y="74">作为一条 user 消息</text>
+      <text class="cap" x="316" y="94">并在后续会话中保留</text>
+
+      <line class="arrow dashed" x1="20" y1="140" x2="740" y2="140"/>
+
+      <text class="lbl-cx" x="20" y="172">MCP</text>
+      <rect class="box" x="20" y="182" width="200" height="70" rx="6"/>
+      <text class="cap" x="32" y="202">常驻：只有工具名</text>
+      <text class="lbl mono" x="32" y="222">mcp__github__get_issue</text>
+      <text class="lbl mono" x="32" y="240">mcp__github__create_pr</text>
+
+      <path class="arrow" d="M222,216 L300,216" marker-end="url(#q13-ar5)"/>
+      <text class="cap" x="261" y="208" text-anchor="middle">模型调</text>
+      <text class="cap mono" x="261" y="234" text-anchor="middle">ToolSearch(...)</text>
+
+      <rect class="box-hi" x="304" y="182" width="200" height="70" rx="6"/>
+      <text class="cap" x="316" y="202">相关 schema 才进上下文</text>
+      <text class="lbl-hi" x="316" y="224">作为 tool_reference</text>
+      <text class="cap" x="316" y="242">（见第六节）</text>
+
+      <rect class="box dashed" x="530" y="60" width="210" height="150" rx="8" fill="none"/>
+      <text class="lbl-hi" x="635" y="88" text-anchor="middle">同一个策略</text>
+      <text class="cap" x="545" y="112">常驻的只是「有什么」，</text>
+      <text class="cap" x="545" y="130">「具体怎么用」按需现拉。</text>
+      <text class="cap" x="545" y="156">省的是 context，</text>
+      <text class="cap" x="545" y="174">保的是缓存前缀的稳定。</text>
+      <text class="cap" x="545" y="196">两个动机，后者更重。</text>
+    </svg>
+    <figcaption>图 5 · 渐进式披露。Skill 和 MCP 延迟加载是同一招的两个实例——只是一个按需拉的是提示词，一个按需拉的是 schema。</figcaption>
+  </figure>
+
+  <h2>十一、可以内化什么</h2>
+
+  <div class="key">
+    <span class="l">1</span>
+    <strong>"注册表 vs 投影"是这类系统的通用骨架。</strong>运行时手里的对象很胖（有实现、有权限、有并发规则），发给模型的那份必须很瘦（三个字段）。两家独立做出了同一个切分，Codex 甚至用 <code>#[serde(skip)]</code> 在同一个结构体里划这条线，用 <code>ToolExposure::Hidden</code> 允许一个工具的投影为空，还让外部 MCP server 能自己声明"这个工具别给模型看"。<strong>凡是设计 agent 能力系统，先想清楚这两边分别放什么。</strong>
+  </div>
+
+  <div class="key">
+    <span class="l">2</span>
+    <strong>分类要按「最终落点」，不要按「名字」或「实现技术」。</strong>MCP Tool 和 Built-in Tool 名字差很远、技术栈差很远（一个跨进程、一个不跨），但它们在上下文里落进同一个槽位，所以它们是同一类东西。Skill 和 MCP Prompt 来源完全不同，但在 ClaudeCode 里<em>连运行时类型都是同一个</em> <code>Command { type: 'prompt' }</code>；在 Codex 里，"会变成注入消息"的东西干脆有了一整个 trait 家族（<code>ContextualUserFragment</code>，31 个实现）。<strong>落点相同的东西，迟早会在代码里长成同一个类型——这几乎是个定律。</strong>
+  </div>
+
+  <div class="key">
+    <span class="l">3</span>
+    <strong>协议的约束会逼出"空收据"这种东西。</strong>Skill 的 <code>tool_result</code> 里只有 <code>Launching skill: X</code>，这不是偷懒——API 协议硬性要求每个 <code>tool_use</code> 必须配一个 <code>tool_result</code>，而 Skill 的真正产物又不适合塞进 <code>tool_result</code>。于是就有了"用一张收据满足协议，用另一条通道运送载荷"。<strong>看到一个奇怪的空返回值，先别当成 bug，去找它的载荷从哪条道走了。</strong>
+  </div>
+
+  <div class="key">
+    <span class="l">4</span>
+    <strong>一个东西该放在请求的哪一段，取决于它变得有多勤——而这个判断可以细到把同一份文件劈成两半。</strong>Codex 的 Skill <em>清单</em>稳定，于是 <code>role = "developer"</code>，进那份线程开头就拼好的指令区，落在缓存前缀里，每一轮复用；Skill <em>正文</em>易变，于是 <code>role = "user"</code>，追加到对话尾部，不打断前面任何已缓存的内容。<strong>同一份 <code>SKILL.md</code>，两个 role，两个位置。</strong>放进前缀的代价是每轮都占篇幅，所以两家都给清单定了按 context window 比例算的硬预算（ClaudeCode 1%、Codex 2%，兜底都是 8,000 字符），每条描述砍到 250 字符——注释直说，多写的字只会<strong>浪费 <code>cache_creation</code> token 而不提升匹配率</strong>。<br><br>
+    同一条戒律的另一个出口就是延迟加载：把最易变的 MCP 工具挪出最不能变的 <code>tools</code> 层。而藏之前必须先有钥匙——ClaudeCode 写成"<em>永不延迟 ToolSearch 自己</em>"，Codex 写成"<em>没有 ToolSearch 就一个都不延迟</em>"。<strong>省 context 是收益，稳定前缀是纪律，可发现性是前提。</strong>（<a href="q12-prompt-cache-engineering.html">Q12</a>）
+  </div>
+
+  <div class="key">
+    <span class="l">5</span>
+    <strong>依赖是有方向的，方向就是层级。</strong>Codex 里 Skill 可以声明"我需要某个 MCP server"，反过来不行。纠结两个概念是不是同级时，去看谁能依赖谁——<strong>能依赖对方的那个，在上面。</strong>
+  </div>
+
+  <h2>附录 · 记号速查表</h2>
+
+  <div class="note" id="marks">
+    <strong>这张表是个<em>回查点</em>，不用通读。</strong>
+    <p>全页用到的 TS / Rust 记号都收在这里。每一个在正文里第一次实质出现时，都已经就地拆开讲过一遍了——所以<strong>正文顺着读就行，什么都不用先背</strong>。这张表的用处只有一个：读到某处，哪个符号一时想不起来，翻回这里看一眼，比回去翻正文快。（系统对照见 <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · TS/Rust 语法速览</a>。）</p>
+    <div class="tw">
+    <table>
+      <thead><tr><th>记号</th><th>出自</th><th>一句话意思</th></tr></thead>
+      <tbody>
+        <tr><td><code>name: string</code></td><td>TS</td><td>冒号后面是类型（名字在前、类型在后）；写在函数后面的冒号则是<em>返回值</em>类型</td></tr>
+        <tr><td><code>x?</code></td><td>TS</td><td>这一项<strong>可选</strong>，可以完全不给；用之前得先判断它在不在</td></tr>
+        <tr><td><code>readonly</code></td><td>TS</td><td>只读：对象造出来之后不能再改这个字段</td></tr>
+        <tr><td><code>Promise&lt;X&gt;</code></td><td>TS</td><td>"现在还没有、将来会给你一个 X"；配 <code>async</code> / <code>await</code> 用</td></tr>
+        <tr><td><code>A | B</code></td><td>TS</td><td>联合类型："要么是 A，要么是 B"（<em>不是</em>按位或）</td></tr>
+        <tr><td><code>T[]</code></td><td>TS</td><td>一个数组，每一项是 T</td></tr>
+        <tr><td><code>x as T</code></td><td>TS</td><td>类型断言：运行时什么也不做，只是告诉类型检查器"就当它是 T"</td></tr>
+        <tr><td><code>as unknown as T</code></td><td>TS</td><td>连断言两次，把检查器的拒绝绕过去（第六节）</td></tr>
+        <tr><td><code>...obj</code></td><td>JS</td><td>展开：把 <code>obj</code> 的所有字段原样铺进正在写的这个对象里</td></tr>
+        <tr><td><code>A &amp;&amp; B</code></td><td>JS</td><td>它<em>会算出一个值</em>：A 为真取 B 的值，A 为假取 A 的值——用来"有条件地添一个字段"</td></tr>
+        <tr><td><code>?.</code> / <code>??</code></td><td>JS</td><td>左边是空的就整个算空、别报错 / 左边是空的就改用右边的值</td></tr>
+        <tr><td><code>(x) =&gt; ...</code></td><td>JS</td><td>箭头函数，也就是匿名函数</td></tr>
+        <tr><td><code>${x}</code></td><td>JS</td><td>反引号字符串里的插值，和 Python 的 f-string 一个意思</td></tr>
+        <tr><td><code>A::B</code></td><td>Rust</td><td>作用域符号，读作"A 里面的 B"（和 C++ 里的 <code>::</code> 写法一样、意思也一样）</td></tr>
+        <tr><td><code>A::f(x)</code> / <code>x.f()</code></td><td>Rust</td><td><strong>同一个调用的两种等价写法</strong>：前者把接收者 <code>x</code> 当成显式的第一个参数（第五节）</td></tr>
+        <tr><td><code>&amp;T</code> / <code>&amp;[T]</code></td><td>Rust</td><td>引用：借来看一眼、不拷贝 / 一段连续元素的只读视图，约等于"数组的一段"</td></tr>
+        <tr><td><code>pub</code> / <code>pub(crate)</code></td><td>Rust</td><td>公开 / <strong>只在本 crate（本包）内公开</strong>，包外面看不见——只管谁能调，不影响逻辑</td></tr>
+        <tr><td><code>let mut x</code></td><td>Rust</td><td><code>let</code> 声明变量；<code>mut</code> = "这个变量后面还要改"（Rust 变量默认不能改）</td></tr>
+        <tr><td><code>(A, B)</code></td><td>Rust</td><td><strong>元组</strong>：把两个值打包成一个整体；写在返回值位置就是"一次返回两个东西"</td></tr>
+        <tr><td><code>Option&lt;T&gt;</code></td><td>Rust</td><td>要么装着一个值（<code>Some(x)</code>），要么什么都没有（<code>None</code>）——用它代替空指针</td></tr>
+        <tr><td><code>Vec&lt;T&gt;</code></td><td>Rust</td><td>动态数组，相当于 Python 的 list；<code>Vec::new()</code> 造一个空的</td></tr>
+        <tr><td><code>enum</code></td><td>Rust</td><td>和 C 的枚举不一样：<strong>每个分支都能自带数据</strong>，相当于带标签的联合体</td></tr>
+        <tr><td><code>trait</code> / <code>impl A for B</code></td><td>Rust</td><td><code>trait</code> 大致就是接口 / "给类型 B 实现接口 A"</td></tr>
+        <tr><td><code>fn f(&amp;self) -&gt; T</code></td><td>Rust</td><td><code>fn</code> 是函数；<code>&amp;self</code> 相当于成员函数里那个隐含的 <code>this</code>；<code>-&gt;</code> 后面是返回值类型</td></tr>
+        <tr><td><code>|x| ...</code></td><td>Rust</td><td>闭包（匿名函数）：两根竖线中间是参数名，等价于 Python 的 <code>lambda x: ...</code>——<em>不是</em>"或"</td></tr>
+        <tr><td><code>.then_some(v)</code></td><td>Rust</td><td>挂在布尔值身上：真 → 交出 <code>Some(v)</code>；假 → 交出 <code>None</code></td></tr>
+        <tr><td><code>.map(…)</code> / <code>.unwrap_or(d)</code></td><td>Rust</td><td>里面有值就取出来做一次转换、本来是空的就不动 / 走到这里还是空的，就改用默认值 <code>d</code></td></tr>
+        <tr><td><code>#[serde(skip)]</code></td><td>Rust</td><td>写在字段头上：<strong>这个字段不要写进 JSON</strong></td></tr>
+        <tr><td><code>format!(…)</code></td><td>Rust</td><td>字符串格式化宏（名字后面带 <code>!</code> 的是宏）；<code>{}</code> 是占位符，和 <code>printf</code> 一回事</td></tr>
+        <tr><td><code>8_000</code></td><td>两边都有</td><td>数字里的下划线只是位数分隔符，方便肉眼数零；就是 8000</td></tr>
+      </tbody>
+    </table>
+    </div>
+  </div>
+
+  <div class="rel">
+    <h4>相关</h4>
+    <ul>
+    <li><a href="../concepts/03-tool-registry.html">03 · Tool Registry</a></li>
+    <li><a href="../deep-dives/q2-tool-schema-wire.html">Q2 · 工具以何形式告诉 LLM</a></li>
+    <li><a href="../concepts/08-orchestration.html">08 · Orchestration</a></li>
+    </ul>
+  </div>
+
+  <div class="foot">
+    WTFisHarness · 本页所有技术论断均标注了 <code>文件:行号</code>。ClaudeCode 源码为非官方快照（npm source map 还原），常量与函数名会随版本漂移；标注了「证据边界」的段落表示该结论<strong>无法从公开源码逐行验证</strong>。
+  </div>
+
+</div>
+</body>
+</html>

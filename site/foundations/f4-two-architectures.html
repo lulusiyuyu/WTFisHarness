@@ -1,0 +1,1814 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>前置4 · 两个项目的架构地图 · WTFisHarness</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<div class="wrap">
+
+  <nav class="nav">
+    <a href="../index.html" class="home">WTFisHarness</a>
+    <a href="../index.html#foundations">前置知识</a>
+    <a href="../index.html#concepts">九大组件</a>
+    <a href="../index.html#deep">专项深挖</a>
+    <a href="../graph.html">关系图</a>
+    <span class="spacer"></span>
+    <a href="https://github.com/Rito-w/ClaudeCode">ClaudeCode</a>
+    <a href="https://github.com/openai/codex">Codex</a>
+  </nav>
+
+  <div class="crumb">前置知识 / f4 · 两个项目的架构地图</div>
+
+  <h1>两个项目的架构地图</h1>
+  <p class="lede">
+    被扔进一个五十万行的陌生代码库，第一件事该干什么？
+    总不会从 <code>a</code> 开头的文件挨个读——正常做法是先找到 <code>main()</code>，
+    顺着调用往下扒，扒出一条主干，再看主干上挂了哪些模块。
+    这一页就是把这件事先做完：给 <span class="tag tag-cc">ClaudeCode</span> 和 <span class="tag tag-cx">Codex</span> 各画一张地图，
+    标好"心脏在哪个文件、第几行"。<strong>后面九大组件的每一页，都会回到这两张图上，指着某个方框说：我们现在在这儿。</strong>
+  </p>
+
+  <div class="note">
+    <strong>这一页很长。先说清楚它分成几段、可以在哪儿停下来歇。</strong>
+    <ul>
+      <li><strong>第一段 · 词汇 ＋ 骨架</strong>（到图 1 为止）：把五个黑话钉死，画出任何 harness 都跑不掉的六层骨架。<em>这是后面两张地图共用的坐标系，别跳。</em></li>
+      <li><strong>第二段 · ClaudeCode 地图</strong>：一条直链，全页最轻松的一段。</li>
+      <li><strong>第三段 · Codex 地图</strong>：<strong>密度最高的一段</strong>——crate、channel、沙箱那堆内核黑话全挤在这儿。
+        读完它可以合上页面歇一会儿：后面那节不需要记住这些名词，只需要记住一句"Codex 有好几个前端"。</li>
+      <li><strong>第四段 · 为什么两个项目不一样 ＋ 收尾表</strong>：把前面所有零碎名词串成一条因果链。
+        <em>只想先拿结论，从这一段开始倒着读也行。</em></li>
+    </ul>
+    一次读不完非常正常。<strong>按段读、读完一段停一下</strong>，比硬啃到底记得住。
+  </div>
+
+  <h2>先说清楚：我们在地图上找什么</h2>
+
+  <p>
+    前面三页已经把词汇铺好了。快速回一下，因为下面全靠它们：
+  </p>
+
+  <ul>
+    <li><strong>agent</strong>：一个会自己"想一步、做一步、看结果、再想下一步"的程序。<strong>harness</strong> 是包在大模型外面、让它真能做事的那层壳——大脑只会想和说，harness 是它的手、脚、眼睛和门禁。（<a href="../foundations/f1-what-is-agent-harness.html">前置1 · 什么是 agent、什么是 harness</a>）</li>
+    <li><strong>主循环</strong>：harness 的心脏。一句话说完就是 <code>while(true) { 调模型 → 模型说它要用某个工具 → 程序去执行 → 把结果塞回去 → 再调模型 }</code>，直到模型说"我说完了"。（<a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 怎么被调用</a>）</li>
+    <li><strong>闸门</strong>：<em>模型只产生意图，不产生效果。</em>模型输出的 <code>tool_use</code> 只是一张"申请单"，程序看完申请单、过完<strong>权限</strong>和<strong>沙箱</strong>这两道闸，才真的去动磁盘。这是 harness 存在的全部意义。（<a href="../foundations/f1-what-is-agent-harness.html">前置1</a>）</li>
+  </ul>
+
+  <h3>开工之前，先把五个黑话钉死</h3>
+
+  <p>
+    下面的地图里会反复冒出五个词。它们在前置2里都讲过，但这一页多半是被单独打开的，
+    所以在这儿把每个词用一段话重新钉一遍——<strong>钉死了再往下走，别带着问号读地图。</strong>
+  </p>
+
+  <h4>① tool_use —— 那张"申请单"到底长什么样</h4>
+
+  <p>
+    上面那条 bullet 只给了一个比喻（"申请单"），但这个比喻是可以追问的：<em>它到底是什么形态？是模型回复里的一个字段？一条特殊消息？一次函数调用？</em>
+    答案是<strong>第一种</strong>：它就是模型返回的那坨 JSON 里的<strong>一个块</strong>。真身如下——
+  </p>
+
+  <pre><code>// 模型这一轮回复的原文（Anthropic API 的形状）
+{
+  "role": "assistant",
+  "content": [
+    { "type": "text",
+      "text": "我先看看 auth.py 里的登录逻辑。" },   // ← 说给人听的话
+
+    { "type": "tool_use",                           // ★ 这一块就是「申请单」
+      "id":    "toolu_01A9…",                       // ← 本次申请的唯一编号，回填结果时要对上
+      "name":  "read_file",                         // ← 想用哪个工具（事先给它的清单里的一个名字）
+      "input": { "path": "auth.py" } }              // ← 参数
+  ],
+  "stop_reason": "tool_use"                         // ← 它为什么停下：它要用工具，把话筒交出来了
+}</code></pre>
+
+  <p>
+    看清楚这里到底发生了什么：<strong>模型没有执行任何东西，它只是"打印"了一段 JSON。</strong>
+    这段 JSON 从 HTTP 响应里回到进程，然后是<strong>harness 的代码</strong>——不是模型——去读 <code>name</code> 字段、
+    查表找到对应的函数、检查权限、真正去读那个文件。读完，把结果<strong>作为一条新消息</strong>塞回对话里
+    （<code>{"type": "tool_result", "tool_use_id": "toolu_01A9…", "content": "…"}</code>），再发起下一次请求。
+  </p>
+
+  <p>
+    所以"模型只产生意图、不产生效果"这句话，落到字节层面就是这么朴素的一件事：
+    <strong><code>tool_use</code> 只是一段文本。它能不能变成一次 <code>unlink()</code>，完全取决于程序怎么处理它。</strong>
+    整个 harness——包括这一页要画的两张地图——本质上都是在回答"怎么处理它"。
+    （想看完整的三步来回：<a href="../foundations/f2-how-llm-is-called.html#toolcall">前置2 · 工具调用：模型其实"调用"不了任何东西</a>。）
+  </p>
+
+  <h4>② schema —— 工具的"函数原型"，只不过是用 JSON 写的</h4>
+
+  <p>
+    上面那块 <code>tool_use</code> 里，模型凭什么知道 <code>read_file</code> 这个工具要填一个叫 <code>path</code> 的参数、
+    而且它得是个字符串？因为<strong>事先告诉过它</strong>。发请求时，除了聊天记录，还要附一份<strong>工具清单</strong>，
+    每个工具带一份 <strong>schema</strong>：
+  </p>
+
+  <pre><code>{
+  "name": "read_file",
+  "description": "读取一个文件的内容",         // ← 讲给模型听的：这工具干嘛用的
+  "input_schema": {                            // ★ 这就是 schema
+    "type": "object",
+    "properties": {
+      "path": { "type": "string",
+                "description": "文件的相对路径" }
+    },
+    "required": ["path"]                       // ← 哪些参数必填
+  }
+}</code></pre>
+
+  <p>
+    <strong>schema 就是"参数长什么样"的机器可读说明</strong>——它干的事，跟一行<em>函数声明</em>完全一样。
+    <code>int read_file(char* path);</code> 这一行是写给编译器看的"怎么调我"：函数叫什么名字、要几个参数、每个参数是什么类型。
+    上面那坨 JSON 是写给模型看的"怎么调我"：<strong>一模一样的信息，只是换了个载体</strong>。区别只有两点：
+    (1) 它是<strong>数据</strong>不是代码，因为它得被<strong>序列化</strong>进 HTTP 请求发给模型看
+    （<em><strong>序列化</strong> ＝ 把内存里的一个对象，转成一串能发出去、能存下来的字节；
+    最常见的就是转成一段 JSON 文本。反过来把字节还原成对象，叫反序列化。
+    这个词后面还会撞见好几次，先钉在这儿</em>）；
+    (2) 校验是<strong>运行时</strong>做的——模型填错了参数，编译器不会拦，只有 harness 在收到 <code>tool_use</code> 之后现场校验、
+    然后把"你参数填错了"作为 <code>tool_result</code> 回灌给模型，让它重填。
+  </p>
+
+  <p>
+    记住这个词，因为它是后面那张对照表里一个很重要的差异点：
+    <span class="tag tag-cc">ClaudeCode</span> 把 schema 和工具实现放在一起（每个工具一个目录），
+    <span class="tag tag-cx">Codex</span> 却<strong>专门切了一个 crate 出来管所有工具的 schema</strong>。
+  </p>
+
+  <h4>③ 注册表（registry）—— 名字到函数的那张表</h4>
+
+  <p>
+    模型报了个字符串 <code>"name": "read_file"</code>，程序怎么从这个字符串找到该跑哪个函数？
+    查一张表。这张表就叫<strong>工具注册表</strong>——
+    <strong>说白了就是一个字典：键是工具名（一个字符串），值是对应的那个函数。</strong>
+    收到 <code>tool_use</code>，就拿里面的名字去字典里查，查到谁就调谁。写成代码大概是这样：
+  </p>
+
+  <pre><code># 一张「名字 → 实现」的字典：键是工具名（字符串），值是真正干活的那个函数
+registry = {
+    "read_file":  read_file_impl,
+    "write_file": write_file_impl,
+    "bash":       bash_impl,
+}
+
+# 收到 tool_use 之后：
+fn = registry.get(tool_use.name)
+if fn is None:
+    return "没有这个工具"          # 模型报了个不存在的名字
+result = fn(tool_use.input)        # 查到了，真正去干活</code></pre>
+
+  <p>
+    <em>（用哪种语言写都不改变这件事的本质：一张"字符串 → 函数"的哈希表，外加一次查表。）</em>
+  </p>
+
+  <p>
+    两个项目里这张表分别叫 <code>tools.ts</code> 和 <code>tools/registry.rs</code>，形态不同，干的是同一件事：
+    <strong>把"模型嘴里的名字"翻译成"进程里的一个可调用对象"，顺带把每个工具的 schema 收集起来发给模型。</strong>
+  </p>
+
+  <h4>④ token —— 模型的计量单位</h4>
+
+  <p>
+    模型不按字符读，也不完全按单词读，它按 <strong>token</strong> 读：一段文本进模型之前，先被一个叫 tokenizer 的东西
+    切成一小块一小块（中文大概一个字 1~2 个 token，英文大概 4 个字符一个），每块换成一个整数编号。
+    <em>（顺带一提：编译器最前面那一步也干同样的事——把源码切成关键字、标识符、符号这些最小单位，每个单位也叫一个 token。
+    同一个词、同一个意思，只不过这里切的是自然语言。这句只是个旁注，跳过不影响任何后文。）</em>
+  </p>
+
+  <p>
+    只需要记住 token 是<strong>计量单位</strong>：算钱按它算，上下文窗口（<em>context window</em>，
+    一次请求最多能塞进去多少 token 的那个硬上限）也按它算。
+    地图上凡是看到"token 用量""上下文压缩"，说的都是这个东西。（细节：<a href="../foundations/f2-how-llm-is-called.html">前置2 · token 到底是什么</a>）
+  </p>
+
+  <h4>⑤ MCP —— 给 agent 装插件的那个标准</h4>
+
+  <p>
+    <strong>MCP = Model Context Protocol</strong>，一个"工具外挂"标准。一句话：
+    <em>它规定了"一个外部程序怎么把自己的能力，作为工具，暴露给任意一个 agent 用"。</em>
+  </p>
+
+  <p>
+    具体是这样：某个第三方写了一个 MCP <strong>server</strong>（就是个普通进程，通常走 stdin/stdout 通信），
+    它启动后会说："我提供 <code>query_database</code> 和 <code>list_tables</code> 两个工具，schema 分别长这样。"
+    harness 启动时去<strong>连</strong>上它，把它报出来的工具<strong>并进自己的工具清单</strong>，一起发给模型。
+    模型如果申请调 <code>query_database</code>，harness 就把这次调用<strong>转发</strong>给那个 server，拿到结果再回灌。
+  </p>
+
+  <p>
+    最省事的理解是：<strong>MCP 就是个插件系统</strong>——只不过插件不是一个被加载进本进程的动态库（<code>.so</code>），
+    而是一个独立进程，接口不是一张 C 函数表，而是一套 JSON 消息。
+    好处是任何语言写的东西都能当插件，且插件崩了不会把主进程带走。
+    <strong>下面 ClaudeCode 的主链里那句"连 MCP"，指的就是这一步：启动时把外挂工具接进来。</strong>
+    Codex 更进一步——它既能当 MCP 客户端（用别人的工具），也能把自己包装成一个 MCP server（让别的 agent 把整个 Codex 当一个工具调）。
+  </p>
+
+  <div class="note">
+    <strong>还有一个记号约定，现在说清楚。</strong>
+    这一页（以及后面所有页）会大量出现 <code>函数名 @数字</code> 这种写法，比如 <code>main() @33</code>、<code>run_turn() @143</code>。
+    <strong><code>@</code> 后面就是<em>行号</em></strong>——这个函数在那个文件里的起始行。看到 <code>cli.tsx main() @33</code>，
+    可以直接 <code>sed -n '33p' src/entrypoints/cli.tsx</code>，或者在编辑器里 <code>Ctrl+G</code> 跳过去。
+    <br><br>
+    行号是基于本站分析时的那个 checkout 的，随版本会漂；<strong>函数名不会漂</strong>，所以行号对不上时，grep 函数名即可。
+  </div>
+
+  <p>
+    好了，词都钉死了。现在看骨架。<strong>只要一个程序想干"agent 那件事"，它<em>必然</em>会长出下面这六块。</strong>
+    不管用什么语言、什么风格，跑不掉：
+  </p>
+
+  <figure>
+    <svg viewBox="0 0 800 330" role="img" aria-label="任何 agent harness 都必然有的六层骨架">
+      <defs>
+        <marker id="a1" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto">
+          <path class="ahead" d="M0,0 L7,3 L0,6 Z"/>
+        </marker>
+      </defs>
+
+      <rect class="box" x="40" y="24" width="520" height="40" rx="6"/>
+      <text class="lbl" x="58" y="49">① 入口</text>
+      <text class="cap" x="152" y="49">进程从哪一行开始跑，命令行参数怎么解析</text>
+
+      <rect class="box" x="40" y="72" width="520" height="40" rx="6"/>
+      <text class="lbl" x="58" y="97">② 前端</text>
+      <text class="cap" x="152" y="97">人（或 IDE、或另一个程序）怎么跟它说话、怎么看到输出</text>
+
+      <rect class="box-hi" x="40" y="120" width="520" height="40" rx="6"/>
+      <text class="lbl-hi" x="58" y="145">③ 主循环 ★</text>
+      <text class="cap" x="152" y="145">调模型 → 跑工具 → 再调模型，直到收工</text>
+
+      <rect class="box" x="40" y="168" width="520" height="40" rx="6"/>
+      <text class="lbl" x="58" y="193">④ 工具</text>
+      <text class="cap" x="152" y="193">真正干活的手：读文件、写文件、跑命令、搜网页</text>
+
+      <rect class="box" x="40" y="216" width="520" height="40" rx="6"/>
+      <text class="lbl" x="58" y="241">⑤ 闸门</text>
+      <text class="cap" x="152" y="241">权限（准不准）＋ 沙箱（就算准了，也关起来跑）</text>
+
+      <rect class="box" x="40" y="264" width="520" height="40" rx="6"/>
+      <text class="lbl" x="58" y="289">⑥ 记忆</text>
+      <text class="cap" x="152" y="289">上下文装不下时怎么压缩，聊天记录怎么落盘</text>
+
+      <rect class="box" x="620" y="120" width="150" height="40" rx="6"/>
+      <text class="lbl" x="642" y="145">模型 API</text>
+      <path class="arrow" d="M562,133 L614,133" marker-end="url(#a1)"/>
+      <path class="arrow" d="M614,150 L562,150" marker-end="url(#a1)"/>
+    </svg>
+    <figcaption>图 1 · 六层骨架。这是下面两张图共用的坐标系——两个项目都有这六块，只是摆放方式差得很远。</figcaption>
+  </figure>
+
+  <p>
+    <strong>图 1 用一句话复述：</strong>六个格子<em>从上往下摞成一摞</em>——
+    ① 入口 → ② 前端 → ③ <strong>主循环（高亮的那一格）</strong> → ④ 工具 → ⑤ 闸门 → ⑥ 记忆；
+    <strong>只有 ③ 向右伸出一对箭头</strong>，跟右边那个孤零零的"模型 API"方框一来一回地通话。
+    这个"只有中间那格通向模型"的形状，本身就是重点：
+    上面两格负责<em>把人的话送进来</em>，下面三格负责<em>把模型的意图落成实际动作</em>，
+    <strong>心脏夹在正中间</strong>。
+  </p>
+
+  <p>
+    <strong>这六块就是我们的坐标系。</strong>下面两张地图，无非是往这六个格子里填真实的文件名和行号。
+    读地图时唯一要问的问题是：<em>"这个项目把第 ③ 块放哪儿了？"</em>
+    找到心脏，其余的顺着血管走就行。
+  </p>
+
+  <h2>ClaudeCode：一条主链，从头贯到底</h2>
+
+  <p>
+    一句话：<strong>ClaudeCode 是一个 TypeScript 写的、跑在终端里的交互程序。</strong>
+  </p>
+
+  <p>
+    "跑在终端里"这五个字比听起来重要。它的界面不是网页，也不是 GUI 窗口，就是终端里那个只有字符的黑框。
+    但它的界面代码是用 <strong>React</strong> 写的——就是做网页的那个 React——再通过一个叫 <strong>Ink</strong> 的库，
+    把 React 那套写法渲染成终端里的字符和 ANSI 转义序列
+    （<em>ANSI 转义序列</em>就是 <code>printf("\033[2J")</code> 清屏、<code>printf("\033[31m")</code> 变红字的那些魔法字符串）。
+  </p>
+
+  <p>
+    <strong>顺手把一个缩写钉了：TUI。</strong>这种"<em>整个界面都是用字符画出来的、跑在终端里</em>"的界面，
+    英文叫 <strong>Text User Interface</strong>（也常被念成 Terminal User Interface），缩写 <strong>TUI</strong>——
+    跟"开窗口、用鼠标点"的 <strong>GUI</strong>（Graphical User Interface）正好相对。
+    <strong>这三个字母后面会反复出现</strong>：ClaudeCode 的 <code>REPL.tsx</code> 就是一个 TUI，
+    Codex 那边干脆有一个 crate 直接叫 <code>tui</code>——说的是同一个东西。
+  </p>
+
+  <h4>插一句：React 的"声明式"到底是什么意思</h4>
+
+  <p>
+    "React"、"声明式"、"组件树"是三个前端行话。这里不打算讲 React 怎么写，
+    但这三个词的<strong>直觉</strong>值得花 30 秒建立起来，因为它直接解释了
+    ClaudeCode 为什么敢把 UI 和主循环写在一起。
+  </p>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th></th><th>命令式（imperative）—— 传统写终端 UI 的方式</th><th>声明式（declarative）—— React 的方式</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><strong>写的是什么</strong></td>
+          <td><em>怎么改</em>：<br>"光标移到第 3 行第 5 列，擦掉这 8 个字符，把新字符串打上去。"</td>
+          <td><em>该长什么样</em>：<br>一个函数 <code>render(状态) → 界面应该是这个样子</code>。就这一个函数，别的不写。</td>
+        </tr>
+        <tr>
+          <td><strong>谁记着屏幕现在的样子</strong></td>
+          <td><strong>程序自己</strong>。得在变量里维护"当前第几行显示的是什么"，改之前先算清楚差异，否则就画花了。</td>
+          <td><strong>框架</strong>。状态一变，把整个界面<em>重新描述一遍</em>；框架拿新旧两份描述去<strong>比对（diff）</strong>，
+            自己算出"实际上只有这 8 个字符变了"，然后只重画那 8 个。</td>
+        </tr>
+        <tr>
+          <td><strong>组件树是什么</strong></td>
+          <td colspan="2">界面被拆成一个个小部件（<strong>组件</strong>），互相嵌套，天然就是<strong>一棵树</strong>：
+            外层框 → 消息列表 → 单条消息 → 一行文本。
+            <strong>区别在于谁攥着这棵树上的节点。</strong>传统桌面 GUI 框架里，程序自己 <code>new</code> 出一个个控件对象、
+            把指针存起来，之后想改哪块就拿着那个指针去改它（<code>label-&gt;setText("新文本")</code> 这种写法）；
+            React 里<strong>没人持有那个对象</strong>，每次只是把整棵树<strong>重新描述</strong>一遍，框架负责把描述变成现实。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>
+    这种"每一帧都从头把整个界面重新说一遍、框架负责把它变成真实绘制"的写法，有个统称叫
+    <strong>immediate-mode GUI</strong>（直译"即时模式界面"）——<em>界面上没有长期存在的控件对象，
+    界面就是一个函数：喂它当前的状态，它吐出"这一帧该长什么样"。</em>
+    <em>（游戏里那种半透明的调试面板、实时拖动的参数滑块，多半就是这么写出来的；这类库里最有名的一个叫 Dear ImGui。
+    没听说过完全不影响下文，这句只是给这个写法一个出处。）</em>
+    <strong>React 走的就是这个路子</strong>，只是它还多做了一步 diff——
+    <em>不重画整个屏幕，只重画真变了的那几个字符</em>。终端里这一步很重要，不然满屏闪烁。
+  </p>
+
+  <div class="note">
+    <strong>Ink 是个什么东西？</strong>
+    裸手做终端 UI 很痛苦：得自己算光标坐标、自己 <code>printf</code> 转义码、自己管重绘。
+    所以 C 语言时代就有了 <strong>ncurses</strong>——一个专门做终端界面的老库，替你管光标、窗口、重绘这些脏活。
+    <strong>Ink 干的是同一件事，只是把写法换成了 React 的组件</strong>：状态一变，它自己 diff 出哪几个字符需要重画，然后吐转义序列去刷终端。
+    （所以一句话概括 Ink：<em>用 React 的写法操作 ncurses</em>。）
+    ClaudeCode 甚至把 Ink 的渲染器<strong>整个抄进了自己仓库</strong>（<code>src/ink/</code>，100 个文件、2 万行），这样想怎么改就怎么改。
+    <br><br>
+    还有个词会反复出现：<strong>REPL</strong> —— Read-Eval-Print Loop，读一句、算一下、打印结果、再读下一句。
+    Python 那个 <code>&gt;&gt;&gt;</code> 提示符就是 REPL。ClaudeCode 的交互界面就叫这个名字。
+  </div>
+
+  <h3>它的主链只有一条</h3>
+
+  <p>
+    从敲下 <code>claude</code> 回车，到模型开始干活，中间的调用链长这样。
+    再提醒一次那个记号：<strong><code>main() @33</code> 里的 <code>@33</code> 就是"这个函数在该文件的第 33 行"。</strong>
+  </p>
+
+  <pre><code>敲 claude ↵
+  ↓
+src/entrypoints/cli.tsx      main() @33          ← 启动入口：进程从这一行开始跑
+                                                   （这种负责"引导启动"的入口，英文常叫 bootstrap）
+                                                   （一堆快路径：--version、--dump-system-prompt…）
+  ↓
+src/main.tsx                 main() @585 / run() @890
+                                                 ← 4,690 行。解析命令行、加载配置、连 MCP
+                                                   （＝把外挂工具接进来，见上面第 ⑤ 个黑话），
+                                                   最后决定："这次是开界面，还是直接跑完就退"
+  ↓
+  ├── src/screens/REPL.tsx    ← 交互模式：Ink 终端界面（单文件 897 KB！）
+  └── src/cli/print.ts        ← 非交互模式：claude -p "..."（212 KB）
+  ↓
+src/QueryEngine.ts           class QueryEngine @184，submitMessage() @209
+                                                 ← 会话级封装：持有消息数组、abort 句柄、token 用量
+                                                   （abort 句柄在源码里的变量名叫 abortController，
+                                                    下面图 2 里写的就是它，同一个东西）
+                                                   （token = 模型的计量单位，见上面第 ④ 个黑话）
+  ↓
+src/query.ts                 queryLoop() @241 ——  while (true) @307      ★ 心脏</code></pre>
+  <span class="src">claudecode-src/src/entrypoints/cli.tsx:33 · src/main.tsx:585 · src/QueryEngine.ts:209 · src/query.ts:241,307</span>
+
+  <p>
+    <strong>"abort 句柄"是什么？</strong>就是一个"喊停"的把手：按下 Ctrl-C 时，
+    正在飞的那个 HTTP 请求、正在跑的那几个工具，得有个统一的地方去通知它们"别干了"。
+    这个把手被<strong>会话层</strong>攥着，而不是被主循环攥着——因为要停的往往不止一个东西。
+  </p>
+
+  <p>
+    注意中间那个分叉：<strong>交互式的 REPL</strong> 和<strong>非交互的 print 模式</strong>
+    （<code>claude -p "帮我改个 bug"</code>，跑完就退出——业内管这叫 <strong>headless</strong>，没有界面的意思）
+    是两条平行的路。但它们在下面<strong>汇合到同一个 <code>query.ts</code></strong>。
+    所以：<em>要理解 agent 本身，只看 <code>query.ts</code>；UI 只是壳。</em>
+  </p>
+
+  <div class="key">
+    <span class="l">最该记住的一个数字</span>
+    ClaudeCode 的 <code>src/</code> 下有 <strong>1,987 个 TS/TSX 文件、513,681 行</strong>（约 51 万行）。
+    而 agent 的心脏 <code>src/query.ts</code> 只有 <strong>1,729 行</strong>。
+    <br><br>
+    换句话说：<strong>51 万行代码里，"agent 之所以是 agent"的那部分占 0.3%。</strong>
+    剩下 99.7% 是终端 UI、87 个斜杠命令、配置迁移、50 多个工具的具体实现、权限规则、遥测……
+    <br><br>
+    这个比例本身就是本站最想让人看见的东西：<em>agent 的循环很简单，难的是循环之外的一切。</em>
+  </div>
+
+  <h3>ClaudeCode 的地图</h3>
+
+  <figure>
+    <svg viewBox="0 0 880 440" role="img" aria-label="ClaudeCode 分层架构地图">
+      <defs>
+        <marker id="a2" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto">
+          <path class="ahead" d="M0,0 L7,3 L0,6 Z"/>
+        </marker>
+      </defs>
+
+      <text class="cap" x="8" y="45">① 入口</text>
+      <rect class="box-cc" x="110" y="18" width="540" height="44" rx="6"/>
+      <text class="lbl-cc mono" x="126" y="38">entrypoints/cli.tsx　main() @33</text>
+      <text class="cap mono" x="126" y="54">→ main.tsx　main() @585 / run() @890　（命令行 · 配置 · MCP）</text>
+
+      <text class="cap" x="8" y="101">② 前端</text>
+      <rect class="box-cc" x="110" y="72" width="262" height="48" rx="6"/>
+      <text class="lbl-cc mono" x="126" y="93">screens/REPL.tsx</text>
+      <text class="cap" x="126" y="109">交互式 Ink 终端界面 · 897 KB 单文件</text>
+      <rect class="box-cc" x="380" y="72" width="270" height="48" rx="6"/>
+      <text class="lbl-cc mono" x="396" y="93">cli/print.ts</text>
+      <text class="cap" x="396" y="109">非交互 headless（claude -p）· 212 KB</text>
+
+      <text class="cap" x="8" y="157">会话层</text>
+      <rect class="box-cc" x="110" y="130" width="540" height="44" rx="6"/>
+      <text class="lbl-cc mono" x="126" y="150">QueryEngine.ts　class @184 · submitMessage() @209</text>
+      <text class="cap" x="126" y="166">持有 messages / abort 句柄（abortController）/ 权限拒绝记录 / token 用量</text>
+
+      <text class="cap" x="8" y="213">③ 主循环</text>
+      <rect class="box-hi" x="110" y="184" width="540" height="50" rx="6"/>
+      <text class="lbl-hi mono" x="126" y="207">★ query.ts :: queryLoop() @241 —— while (true) @307</text>
+      <text class="cap" x="126" y="224">1,729 行。整个 harness 的心脏，两条前端路径都汇到这里</text>
+
+      <rect class="box-cc" x="670" y="184" width="190" height="50" rx="6"/>
+      <text class="lbl-cc mono" x="684" y="207">services/api/claude.ts</text>
+      <text class="cap mono" x="684" y="224">queryModel() @1017</text>
+      <path class="arrow" d="M652,199 L666,199" marker-end="url(#a2)"/>
+      <path class="arrow" d="M666,220 L652,220" marker-end="url(#a2)"/>
+
+      <text class="cap" x="8" y="289">④ 工具</text>
+      <path class="arrow" d="M290,236 L290,256" marker-end="url(#a2)"/>
+      <path class="arrow" d="M480,256 L480,238" marker-end="url(#a2)"/>
+      <text class="cap" x="282" y="252" text-anchor="end">tool_use ↓</text>
+      <text class="cap" x="490" y="252">↑ tool_result</text>
+      <rect class="box-cc" x="110" y="260" width="262" height="48" rx="6"/>
+      <text class="lbl-cc mono" x="126" y="281">Tool.ts · tools.ts · tools/</text>
+      <text class="cap" x="126" y="297">53 个工具目录 · 199 文件 · 51k 行</text>
+      <rect class="box-cc" x="380" y="260" width="270" height="48" rx="6"/>
+      <text class="lbl-cc mono" x="396" y="281">services/tools/toolOrchestration.ts</text>
+      <text class="cap mono" x="396" y="297">runTools() @19（并发 / 串行决策）</text>
+
+      <text class="cap" x="8" y="347">⑤ 闸门</text>
+      <rect class="box-cc" x="110" y="318" width="262" height="48" rx="6"/>
+      <text class="lbl-cc mono" x="126" y="339">utils/permissions/</text>
+      <text class="cap" x="126" y="355">permissions.ts 1,486 行 · 四种权限模式</text>
+      <rect class="box-cc" x="380" y="318" width="270" height="48" rx="6"/>
+      <text class="lbl-cc mono" x="396" y="339">utils/sandbox/sandbox-adapter.ts</text>
+      <text class="cap" x="396" y="355">985 行 —— 只是一层适配</text>
+
+      <rect class="box dashed" x="670" y="318" width="190" height="48" rx="6"/>
+      <text class="cap mono" x="684" y="339">@anthropic-ai/sandbox-runtime</text>
+      <text class="cap" x="684" y="355">npm 包 —— 仓库之外</text>
+      <path class="arrow dashed" d="M652,342 L666,342" marker-end="url(#a2)"/>
+
+      <text class="cap" x="8" y="405">⑥ 记忆</text>
+      <rect class="box-cc" x="110" y="376" width="262" height="48" rx="6"/>
+      <text class="lbl-cc mono" x="126" y="397">services/compact/</text>
+      <text class="cap" x="126" y="413">3,983 行 · 微压缩 / 自动压缩 / 反应式压缩</text>
+      <rect class="box-cc" x="380" y="376" width="270" height="48" rx="6"/>
+      <text class="lbl-cc mono" x="396" y="397">utils/sessionStorage.ts</text>
+      <text class="cap mono" x="396" y="413">~/.claude/projects/&lt;slug&gt;/&lt;id&gt;.jsonl</text>
+    </svg>
+    <figcaption>图 2 · ClaudeCode。自上而下是调用方向；虚线框在仓库之外。行号基于当前 checkout。</figcaption>
+  </figure>
+
+  <p>
+    <strong>图 2 的文字版</strong>（先在脑子里把位置对齐，再看细节）：<em>一条从上贯到底的直线</em>——
+    ① 入口 <code>cli.tsx</code> → <code>main.tsx</code>；
+    ② 前端<strong>横着并排两个框</strong>：左边 <code>REPL.tsx</code>（交互）、右边 <code>print.ts</code>（headless）；
+    两条路往下<strong>汇成一个</strong> <code>QueryEngine.ts</code>（会话层）；
+    再往下就是 ③ <strong><code>query.ts</code> 的主循环——高亮的那一格，心脏</strong>，
+    它<strong>向右</strong>伸出一对箭头连着 <code>services/api/claude.ts</code>（真正发 HTTP 请求给模型的那层）。
+    心脏之下依次是：④ 工具（左 <code>tools/</code>，右 <code>toolOrchestration.ts</code>）、
+    ⑤ 闸门（左权限，右沙箱适配层——而沙箱<em>真身</em>是再往右那个<strong>虚线框，它在仓库之外</strong>）、
+    ⑥ 记忆（左压缩，右落盘）。
+    <br>
+    <strong>一句话记住这张图：从上到下一条链，心脏在正中间，唯一一条虚线指向仓库外的沙箱。</strong>
+  </p>
+
+  <p>
+    这张图上有三处值得多盯两眼：
+  </p>
+
+  <ul>
+    <li>
+      <strong>它真的是一条链。</strong>入口 → 前端 → 会话 → 循环，一路直下。
+      没有中间协议层，没有消息队列，没有进程边界。前端和循环<strong>在同一个进程、同一条调用栈上</strong>。
+      为什么可以这么省事？下面会讲——这是全篇最要紧的一个问题。
+    </li>
+    <li>
+      <strong>沙箱不在这个仓库里。</strong><code>sandbox-adapter.ts</code> 那 985 行只是适配层，
+      真正干活的是外部 npm 包 <code>@anthropic-ai/sandbox-runtime</code>。
+      Linux 上它底下是 <strong>bubblewrap ＋ seccomp BPF</strong>（前者让进程只看得见指定的那几个目录、可以直接连网卡都没有；
+      后者是内核级的系统调用过滤器——不在放行名单里的 syscall 直接毙掉），macOS 上走 <code>sandbox-exec</code>。
+      这几个词等下讲 Codex 沙箱时会<strong>一次性全部展开</strong>，那边是自家实现，看得见摸得着。
+      <span class="src">claudecode-src/src/components/sandbox/SandboxDependenciesTab.tsx:85</span>
+      想深挖沙箱实现？别在这个仓库里找，找不到。
+    </li>
+    <li>
+      <strong>工具是"一个目录一个工具"。</strong><code>src/tools/XxxTool/</code> 里固定放
+      <code>XxxTool.tsx</code>（工具本体：schema ＋ 真正执行的那个函数）、
+      <code>prompt.ts</code>（讲给模型听的说明书，也就是 schema 里那些 <code>description</code>）、
+      <code>UI.tsx</code>（结果怎么显示在终端上）。
+      <strong>注意：schema 和实现是<em>贴在一起</em>的</strong>——这正是它跟 Codex 的一个关键差异，等下对照表里会再碰到。
+      这个约定一以贯之，摸清一个就摸清了全部 53 个。
+    </li>
+  </ul>
+
+  <div class="note">
+    <strong>地图上的三个雷区（命名陷阱，一定会踩）</strong>
+    <ul>
+      <li><code>src/context/</code> 是 <strong>React Context</strong>。这是 React 里的一个机制：把一份状态挂在组件树上，树里再深的组件都能直接读到它，不用一层层往下传参数——<em>可以想成"给这棵组件树用的全局变量"</em>。
+        所以它装的是<strong>界面状态</strong>，<em>不是</em> LLM 的上下文。LLM 上下文在单文件 <code>src/context.ts</code> ＋ <code>services/compact/</code>。</li>
+      <li><code>src/hooks/</code> 是 <strong>React hooks</strong>——React 提供的一组函数（<code>useState</code>、<code>useEffect</code> 之类），组件靠它们持有自己的状态、在状态变化时顺带做点别的事。<em>纯粹是前端的东西。</em>
+        而 <code>src/utils/hooks.ts</code>（5,022 行）是<strong>用户配置的生命周期钩子</strong>：<code>PreToolUse</code> / <code>PostToolUse</code> 那一套——工具执行前、执行后，去跑一段用户自己写的脚本。
+        两个东西毫无关系，只是名字一模一样，grep 的时候极容易搞混。</li>
+      <li><code>src/history.ts</code> 是<strong>输入历史</strong>（按 ↑ 翻出来的那个），<em>不是</em>会话记录。会话记录在 <code>utils/sessionStorage.ts</code>。</li>
+    </ul>
+  </div>
+
+  <h2>Codex：一百个 crate，分四层</h2>
+
+  <p>
+    一句话：<strong>Codex 是 OpenAI 官方的、Rust 写的本地编码 agent。</strong>
+  </p>
+
+  <p>
+    仓库里有 <code>codex-cli/</code>（npm 壳，只负责下载真正的二进制，零逻辑）、<code>sdk/</code>（给别人集成用）、<code>docs/</code>……
+    这些都可以先忽略。<strong>全部真实逻辑都在 <code>codex-rs/</code> 里，那是一个约 100 个 crate 的 Cargo workspace。</strong>
+  </p>
+
+  <div class="note">
+    <strong>先打个招呼：这一节的新词密度会明显高过上面。</strong>
+    crate、workspace、channel、Result、Arc、SSE、wire protocol、seccomp、bwrap、Landlock、SBPL、JSONL……
+    一个都<strong>不需要提前知道</strong>：每个词第一次出现时，都会当场用大白话讲清楚再往下走。
+    <br><br>
+    顺序是固定的四步，读到一半晕了就回来对一下自己在哪儿：<br>
+    <strong>① crate 是什么 → ② 四层分别是谁 → ③ 中间那层胶水（protocol）→ ④ 为什么非长成这样不可。</strong>
+    <br><br>
+    真正必须带走的只有一句：<em>Codex 有好几个前端，所以它的内核必须跟前端隔着一道队列。</em>
+    剩下的名词全是这句话的注脚——记不住不要紧，知道它们各自在回答什么问题就够了。
+  </div>
+
+  <div class="note">
+    <strong>crate 是什么？先把这四个词认清</strong>
+    <div class="tw">
+      <table>
+        <thead><tr><th>Rust 里的词</th><th>它到底是什么</th></tr></thead>
+        <tbody>
+          <tr><td><strong>crate</strong></td><td><strong>一个编译单元</strong>：一堆源文件一起编成一个库，对外只露出它自己声明要露的那部分。
+            （落到构建系统上，大致就是一个静态库 target：一个 <code>.a</code> ＋ 它对外暴露的那些头文件。）
+            它同时还是<strong>分发单元</strong>：一个 crate 可以打包发布到 <strong>crates.io</strong>——Rust 的官方包仓库，
+            相当于 Python 的 PyPI（<code>pip install</code> 去的地方）、JS 的 npm。别人写一行依赖声明就能把它拉下来用。</td></tr>
+          <tr><td><code>Cargo.toml</code></td><td><strong>一个 crate 的说明书</strong>：它叫什么名字、什么版本、怎么编、依赖哪些别的 crate。
+            <strong>一个文件同时干了两件事</strong>：<em>构建配置</em>（这堆源文件怎么编成一个库）＋
+            <em>依赖清单</em>（要用别人的哪些库、各要哪个版本）。
+            后半件事最好懂的对照物是 Python 的 <code>requirements.txt</code>——只不过 Rust 把"怎么编"也写进了同一个文件。</td></tr>
+          <tr><td><strong>workspace</strong></td><td><strong>把一堆 crate 拢在一起的顶层项目</strong>：顶层再放一个 <code>Cargo.toml</code>，
+            列出底下的所有成员 crate；它们共享同一份依赖版本锁，一条命令一起编。
+            Codex 的 <code>codex-rs/</code> 就是一个 workspace，底下挂着约 100 个 crate。
+            <em>（心智模型：一个总目录，底下 100 个子项目各自编成一个库，顶层负责把它们串起来。）</em></td></tr>
+          <tr><td><code>pub</code> / <code>pub(crate)</code></td><td>两种可见性。<code>pub</code> ＝ 别的 crate 也能用；
+            <strong><code>pub(crate)</code> ＝ 只在本 crate 内部可见，外面根本够不着。</strong>
+            <em>关键：这是编译器强制的，不是靠自觉。</em></td></tr>
+        </tbody>
+      </table>
+    </div>
+    最后一行是理解 Codex 形状的钥匙。<strong>大多数语言里，"哪些东西算内部实现、不许外面碰"这件事是靠自觉的</strong>——
+    一个本来只想给自己用的头文件，只要它躺在 include 路径上，任何人都能 <code>#include</code> 进来；
+    想拦住，只能靠命名约定、目录约定和 code review 盯着，编译器不管这事。
+    Rust 里正好相反：<strong>crate 边界就是可见性边界</strong>，标了 <code>pub(crate)</code> 的东西，别的 crate 根本编不过去。
+    <br><br>
+    所以在 Rust 里，<strong>"切一个 crate 出来" ≈ "画一条架构线，并且让编译器站在线上守着"</strong>。
+    这就是为什么 Rust 项目普遍 crate 数量爆炸：<strong>不是为了拆而拆，而是把架构约束交给编译器去强制执行。</strong>
+    想立一条"这两层不许互相调"的规矩：一般语言里得靠人盯着；Rust 里把它们切成两个 crate，规矩就自动生效了。
+  </div>
+
+  <h3>四层，外加一层胶水</h3>
+
+  <p>
+    100 个 crate 听着吓人，但它们清清楚楚地分成四组，中间还夹着一个非常关键的"协议" crate 当胶水。
+  </p>
+
+  <h4>第一层：入口 crate —— 进程从这里开始</h4>
+
+  <p>
+    <strong>Codex 不止一个入口，它有好几个。</strong>这一点直接决定了它的整体形状，请记住。
+  </p>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>crate</th><th>它是什么</th><th>起点（@ 后面是行号）</th></tr></thead>
+      <tbody>
+        <tr><td><code>cli</code></td><td>主命令行：一个二进制挂一堆子命令（<code>clap</code> 是 Rust 里最常用的命令行参数解析库）</td><td><code>cli/src/main.rs:956</code> <code>fn main</code> → <code>cli_main()</code> @963<br>子命令枚举在 @124</td></tr>
+        <tr><td><code>tui</code></td><td>交互式终端界面（<strong>TUI</strong> ＝ Text User Interface，上面钉过：整个界面用字符画出来）。<br>不带子命令、直接敲 <code>codex</code> 就进这里</td><td><code>cli/src/main.rs:988</code> 的 <code>None =&gt;</code> 分支<br>→ <code>run_interactive_tui()</code></td></tr>
+        <tr><td><code>exec</code></td><td>headless：<code>codex exec "..."</code>，跑完退出</td><td><code>exec/src/main.rs:28</code></td></tr>
+        <tr><td><code>app-server</code></td><td><strong>JSON-RPC 服务</strong>，给 IDE 插件 / 桌面端用</td><td><code>app-server/src/request_processors/thread_processor.rs</code></td></tr>
+        <tr><td><code>mcp-server</code></td><td>把 Codex <strong>自己</strong>包装成一个工具，暴露给别的 agent 调</td><td><code>mcp-server/src/</code></td></tr>
+        <tr><td><code>arg0</code></td><td>同一个二进制按 <code>argv[0]</code> 变身</td><td><code>arg0/src/lib.rs</code> <code>arg0_dispatch_or_else</code></td></tr>
+      </tbody>
+    </table>
+  </div>
+  <span class="src">codex-src/codex-rs/cli/src/main.rs:124,956,963,988</span>
+
+  <p>
+    表里冒出一个新词：<strong>JSON-RPC</strong>。它就是"用 JSON 编码的远程函数调用"——
+    一端发 <code>{"method": "...", "params": {...}}</code>，另一端执行完回一个 <code>{"result": ...}</code>。
+    跟一般的 RPC 没有本质区别，只是报文用文本编码，走 stdin/stdout 或 socket。
+  </p>
+
+  <p>
+    <code>mcp-server</code> 那一行，用的就是前面钉过的第 ⑤ 个词：<strong>MCP 是"工具外挂"标准</strong>。
+    有意思的是 Codex 站在了这个协议的<em>两边</em>：它是 MCP 的<strong>客户端</strong>（把别人的 MCP server 当工具用），
+    同时它也能当 MCP 的<strong>服务端</strong>（<code>mcp-server</code> 这个 crate，把"整个 Codex"包装成一个工具，
+    让另一个 agent 可以像调 <code>read_file</code> 一样调它）。<em>agent 套 agent，就是这么套的。</em>
+  </p>
+
+  <p>
+    <code>arg0</code> 那一条要单独说一句。它干的事是：<strong>同一个可执行文件，根据别人用什么名字调它，变身成不同的程序。</strong>
+    程序启动时本来就能拿到"我这次是被用哪个名字调起来的"——就是 <code>main(int argc, char** argv)</code> 里的 <code>argv[0]</code>。
+    照着这个名字分发一下，一个二进制就能当好几个命令使。
+    <em>（这就是 busybox 的老把戏：一个 busybox 二进制，做成 <code>ls</code>、<code>cp</code>、<code>sh</code> 一大堆名字的链接，用哪个名字调它，它就干哪件事。）</em>
+    Codex 用这招把 <code>codex-linux-sandbox</code>（"沙箱里的那个自己"）塞进同一个二进制，省得分发两个文件。
+    <code>main()</code> 干的第一件事就是它。
+  </p>
+
+  <p>
+    <strong>这一层其实只需要带走一个数字：入口有 5 个。</strong>
+    别的名字（<code>clap</code>、JSON-RPC、arg0）忘掉都没关系；后面所有的架构差异，追到根上都是这个 5。
+  </p>
+
+  <h4>第二层：core 内核 —— ★ 全仓最关键，别的都可以先不看</h4>
+
+  <p>
+    <code>codex-rs/core/</code> 一个 crate 里塞了约 200 个源文件：Session、主循环、工具、压缩、审批，全在里面。
+    <strong>它是本体。</strong>
+  </p>
+
+  <p>
+    Codex 的主循环不是一层，是<strong>三层套娃</strong>。从外往里：
+  </p>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>层</th><th>在哪</th><th>它在循环什么</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><strong>① Op 提交循环</strong><br>（事件泵）</td>
+          <td><code>core/src/session/handlers.rs:714</code><br><code>submission_loop()</code><br><code>:721</code> 是 <code>while let Ok(sub) = rx_sub.recv().await</code></td>
+          <td>从一个 <strong>channel</strong>（≈ 线程安全队列，下面马上讲）里不停取出前端投递进来的
+            <strong>Op</strong>（operation，一次"操作"），<code>match</code> 分发：<br>用户发话了？中断了？改配置了？</td>
+        </tr>
+        <tr>
+          <td><strong>② Task 循环</strong></td>
+          <td><code>core/src/tasks/regular.rs:73</code> 的 <code>loop {}</code></td>
+          <td>一个用户任务 = 多个 turn。跑完一个 turn，如果用户中途又插了话（<code>input_queue</code> 非空），就再转一圈。</td>
+        </tr>
+        <tr>
+          <td><strong>③ Turn 循环 ★</strong><br>（真正的 agent loop）</td>
+          <td><code>core/src/session/turn.rs:143</code> <code>run_turn()</code><br><strong><code>:226</code> 那个 <code>loop {}</code> 就是心脏</strong></td>
+          <td>调模型 → 模型要用工具 → 跑工具 → 结果回灌 → 再调模型。<br>就是<a href="../foundations/f2-how-llm-is-called.html">前置2</a>讲的那个循环。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <span class="src">codex-src/codex-rs/core/src/session/handlers.rs:714,721 · core/src/tasks/regular.rs:73 · core/src/session/turn.rs:143,226</span>
+
+  <h4>就地拆一行 Rust：<code>while let Ok(sub) = rx_sub.recv().await</code></h4>
+
+  <p>
+    上面表格第 ① 行那句代码，是全 Codex 最该读懂的一行。它长得很陌生，但拆开之后，每一块都很朴素。
+    <strong>一个符号一个符号地过一遍。</strong>
+  </p>
+
+  <p>
+    <strong>先说 <code>rx_sub</code> 和 channel。</strong>
+    Rust 里的 <strong>channel</strong>（通道）就是一个<strong>线程安全的队列</strong>，
+    创建的时候一分为二：一个<strong>发送端</strong> <code>tx</code>（transmitter）和一个<strong>接收端</strong> <code>rx</code>（receiver）。
+    一边 <code>tx.send(x)</code> 往里塞，另一边 <code>rx.recv()</code> 从里取。
+  </p>
+
+  <p>
+    关键在于<strong>队列空的时候会发生什么</strong>：<code>recv()</code> <em>不会</em>返回一个"空"让人去轮询重试，
+    它就<strong>停在那儿等着</strong>——什么也不干，直到有人塞进来一个东西，它才被叫醒、拿到东西、继续往下跑。
+    <strong>这种"空了就等、来了就叫醒"的队列，通用叫法是<em>阻塞队列</em>。</strong>
+    <em>（自己手搓一个的话，要凑齐三样东西：一个普通队列；一把<strong>锁</strong>——保证两个线程不会同时改这个队列、把它改坏；
+    再加一个"没货就让取的人睡过去、来货了再把他叫醒"的通知机制——少了它，取的人就只能不停回来看一眼队列空不空，白烧 CPU。
+    Rust 的 channel 把这三样全封在里面了，用的人只管 <code>send</code> 和 <code>recv</code>，锁和叫醒都看不见。）</em>
+  </p>
+
+  <p>
+    <code>rx_sub</code> 里那个 <code>sub</code> 是 submission——"提交进来的东西"，也就是前端发过来的 Op。
+    所以这半行的意思就是：<em>从"前端提交队列"里等下一条。</em>
+  </p>
+
+  <p>
+    <strong>再说 <code>.recv().await</code> 的返回值。</strong>
+    <code>recv()</code> 不直接返回一个 Op，它返回一个 <code>Result&lt;Submission, RecvError&gt;</code>。
+    <strong><code>Result&lt;T, E&gt;</code> 是一个"要么装成功结果、要么装错误"的返回值</strong>：
+    这个盒子里<em>要么</em>装着一个成功的 <code>T</code>（这一支叫 <code>Ok</code>），<em>要么</em>装着一个错误 <code>E</code>（这一支叫 <code>Err</code>）。
+    <strong>拿到它必须先检查是哪一种，不能直接当结果用</strong>——这是编译器强制的。
+    这里唯一可能的错误是"channel 关了"（所有发送端都没了）——也就是前端全退出了，该收工了。
+    <em>（跟"返回值一个、错误码另一个"的老写法比一下就明白它图什么：老写法里忘了检查错误码，编译器一声不吭；
+    <code>Result</code> 把结果和错误装进同一个盒子，不拆盒子就拿不到值——"忘记检查错误"这件事根本写不出来。）</em>
+  </p>
+
+  <p>
+    <strong><code>.await</code></strong>：在这儿等结果，但<strong>等的时候不占着线程</strong>——把线程让给别的任务去跑，
+    等队列里来了东西，再从这一行接着往下走。（更细的语法对照在 <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3</a>。）
+  </p>
+
+  <p>
+    <strong>最后是 <code>while let Ok(sub) = ...</code> 这个结构。</strong>
+    这里的 <code>Ok(sub)</code> <em>不是</em>函数调用，它是一个<strong>模式（pattern）</strong>，读作：
+    "<em>如果右边那个 Result 恰好是 <code>Ok</code> 这一支，就把盒子里装的那个值拆出来、绑定到一个新变量 <code>sub</code> 上</em>"。
+    <code>while let 模式 = 表达式 { … }</code> 的意思就是：
+    <strong>只要每次求值的结果还能匹配上这个模式，就一直循环；哪一次匹配不上了（这里 = 收到了 <code>Err</code>，channel 关了），循环就结束。</strong>
+  </p>
+
+  <p>
+    整行连起来读：<em>"不停地从提交队列里等下一条 Op；每等到一条就把它拆出来叫 <code>sub</code>，进循环体处理；直到队列关闭为止。"</em>
+  </p>
+
+  <p>
+    把它摊平成一段大白话循环，就是下面这个东西。
+    <strong>说明：这是<em>伪代码</em>，不是能编译的真实代码，不用去找它是哪个头文件里的类型。</strong>
+    Rust 那个"要么装值、要么装错误"的盒子，这里就用一个最土的<strong>结构体</strong>手写出来——
+    <em>一个标志位说明这次装的是哪一种，加上两个字段分别放值和错误。</em>
+    把盒子拆开的这一步在 Rust 里是编译器逼着做的，在伪代码里就是一个 <code>if</code>：
+  </p>
+
+  <pre><code>// Rust 原文：
+//   while let Ok(sub) = rx_sub.recv().await {
+//       match sub.op { ... }
+//   }
+//
+// ↓ 摊平成伪代码（不是任何真实语言的标准库 API，只是把那一行拆开、逐块摆出来）
+
+// recv() 交出来的那个「盒子」，手写成一个结构体就是这样：
+struct RecvResult {
+    bool       is_ok;     // true  = 这次装的是一条 Submission
+                          // false = 这次装的是一个错误（这里只可能是「队列关了」）
+    Submission value;     // is_ok 为 true  时才有意义
+    RecvError  error;     // is_ok 为 false 时才有意义
+};
+
+for (;;) {
+    RecvResult r = rx_sub.recv();   // 等下一条；等的时候不占线程（＝ Rust 那个 .await）
+
+    if (!r.is_ok) break;            // ← Err：channel 关了，跳出循环
+                                    //   （这就是 while let 的"匹配不上就结束"）
+    Submission sub = r.value;       // ← Ok(sub)：把盒子里的值拆出来，起名叫 sub
+
+    switch (sub.op.kind) {          // ← match sub.op { ... }
+        case Op_UserInput:  ...;  break;
+        case Op_Interrupt:  ...;  break;
+        case Op_Configure:  ...;  break;
+        // Rust 的 match 还会强制把所有分支写全，漏一个直接编译不过；switch 顶多给个 warning
+    }
+}</code></pre>
+
+  <p>
+    <em>唯一的区别是：伪代码里"先检查 <code>is_ok</code> 再取 <code>value</code>"全靠自觉，忘了检查照样能编过；
+    Rust 里不拆盒子就拿不到里面的值，编译器不给你偷懒的机会。</em>
+  </p>
+
+  <p>
+    <strong>看出来了吗——这就是个消息循环。</strong>
+    一个后台线程，守着一个任务队列，取一条、按类型分发、处理、再取下一条。
+    <em>"线程池 + 任务队列"、"事件驱动服务器"，核心都是这个 <code>while</code>。</em>
+    Codex 只是把它写成了异步的，并且用 <code>match</code> 代替了 <code>switch</code>。
+    （Windows GUI 里那个 <code>while (GetMessage(&amp;msg)) DispatchMessage(&amp;msg)</code> 也是同一套；
+    不认识也完全不影响——<strong>队列 + 分发</strong>这个心智模型就够了。）
+  </p>
+
+  <p>
+    <strong>为什么值得花这么多字拆一行代码？</strong>因为这一行就是 Codex 和 ClaudeCode 分道扬镳的地方：
+    <span class="tag tag-cx">Codex</span> 的前端跟内核之间<strong>隔着一个队列</strong>，
+    而 <span class="tag tag-cc">ClaudeCode</span> 的前端直接站在内核的调用栈上。后面整节都在讲这件事的后果。
+  </p>
+
+  <h4>顺手看一眼 run_turn 的签名</h4>
+
+  <p>
+    第 ③ 层那个真正的 agent loop，藏在 <code>run_turn</code> 里。它的签名把"这个 turn 的一切"打包成两个 <code>Arc</code> 递进来：
+  </p>
+
+  <pre><code>// 注：下面所有的 ... 都是「此处省略若干行」的意思，不是 Rust 语法的一部分
+
+pub(crate) async fn run_turn(
+    sess: Arc&lt;Session&gt;,             // 整个会话（跨 turn 存活）
+    turn_context: Arc&lt;TurnContext&gt;, // 这一轮的配置快照：cwd / 沙箱策略 / 模型 / 可见工具集
+    ...                             // 还有几个参数，跟这里要讲的事无关，略
+) -&gt; ... {                          // 返回类型也略掉了
+    ...
+    loop {                          // ← 第 226 行。这就是 agent 主循环
+        ...
+    }
+}</code></pre>
+  <span class="src">codex-src/codex-rs/core/src/session/turn.rs:143,226</span>
+
+  <p>
+    这行 Rust 里的语法，逐个拆开：
+  </p>
+
+  <ul>
+    <li><code>fn run_turn(sess: Arc&lt;Session&gt;, …)</code> —— <strong>Rust（和 TS）把类型写在变量名<em>后面</em>，用冒号隔开</strong>，
+      跟"类型在前、名字在后"的写法正好倒过来。读的时候倒着念就行：
+      <code>sess: Arc&lt;Session&gt;</code> ＝ 一个类型为 <code>Arc&lt;Session&gt;</code> 的参数 <code>sess</code>。</li>
+    <li><code>Arc&lt;Session&gt;</code> —— <strong><code>Arc&lt;T&gt;</code> 是一个带引用计数的共享指针</strong>：
+      多个地方可以同时持有同一份数据，谁都不独占；多一个持有者，计数加一，少一个减一，减到 0 才真的释放这份数据。
+      （<code>A</code> 是 atomic 的意思——这个计数的加减是线程安全的，好几个线程同时拿着它也不会数错。）
+      这里装的是一个跨 turn 存活、被多处共享的会话对象。</li>
+    <li><code>TurnContext</code> 是"这一轮的配置快照"，进了 turn 就不再变（相当于传进来一份只读的配置）。
+      为什么要快照？因为一个 turn 中途用户可能改了设置，但这一轮必须<strong>用同一套规则跑完</strong>——
+      否则前半段和后半段用的沙箱策略不是同一套，同一轮里的行为就自相矛盾了。</li>
+    <li><code>-&gt; ...</code> —— 箭头后面是<strong>返回类型</strong>。
+      常见的写法是把返回类型摆在函数名<em>前面</em>（<code>int f()</code>）；Rust 把它挪到参数表<em>后面</em>、用一个箭头引出来（<code>fn f() -&gt; i32</code>）。
+      <strong>位置不同，说的是同一件事：这个函数最后交出来的是什么。</strong></li>
+    <li><code>pub(crate)</code> 就是刚才那张换算表里说的"只在 core 这个 crate 内部可见"。
+      <strong>外面的 crate 想直接调 <code>run_turn</code>？编译不过。</strong>
+      它们只能通过往队列里投递 <code>Op</code> 来间接触发。<em>这个约束是设计出来的，不是偶然。</em>下一节整个论证都建立在它上面。</li>
+  </ul>
+
+  <div class="note">
+    <strong>停一下，对一下四步路标——现在走到哪儿了？</strong>
+    <ul>
+      <li><strong>① crate 是什么</strong> —— <strong>已过</strong>。编译单元 ＋ 分发单元，<em>crate 边界＝编译器替你守着的架构线</em>。</li>
+      <li><strong>② 四层分别是谁</strong> —— <strong>过了一半</strong>。入口层（<strong>5 个</strong>）讲完了，core（本体、三层套娃循环）也讲完了；<em>沙箱层、持久化层还没讲，就在下面。</em></li>
+      <li><strong>③ 中间那层胶水（protocol）</strong> —— <strong>还没正式讲</strong>，但那行 <code>while let Ok(sub) = rx_sub.recv().await</code> 已经把它的形状剧透完了：<em>一条队列</em>。</li>
+      <li><strong>④ 为什么非长成这样不可</strong> —— <strong>最后一节</strong>。</li>
+    </ul>
+    <strong>紧接着的两小节（SSE、wire protocol）是两块<em>词汇补丁</em></strong>——它们跟"四层"的结构没关系，
+    只是把地图上两个框里的字先认了。<strong>纯词汇，读完就忘也不影响后面的推理。</strong>
+    <br><br>
+    <em>已经有点撑了？这里是全页第一个安全的停顿点。合上歇一会儿再回来，损失为零。</em>
+  </div>
+
+  <h4>顺手钉一个词：SSE —— 模型是怎么"一个字一个字"吐出来的</h4>
+
+  <p>
+    等下 Codex 的地图上会有一个框写着 <code>client.rs stream()</code>，注解是"模型调用 · SSE / WebSocket 两条路"。
+    <strong>SSE 是什么？</strong>这个词只在那儿出现，但它背后是一件必须知道的事——
+    <em>不然很容易以为"调模型"就是一次普通的 HTTP 请求-响应。它不是。</em>
+  </p>
+
+  <p>
+    先想想现象：用 ChatGPT 时，字是<strong>一个一个蹦出来的</strong>，不是等它想完了一整段砸下来。
+    这个体验不是前端做的动画，是<strong>网络层真的在一段一段往回送</strong>。这就叫 <strong>streaming（流式返回）</strong>。
+    实现它有两种常见路子：
+  </p>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th></th><th>SSE（Server-Sent Events）</th><th>WebSocket</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><strong>本质</strong></td>
+          <td>就是<strong>一个普通的 HTTP 请求</strong>，只不过服务器<em>不把 body 一次写完就关</em>——
+            它把连接<strong>挂着</strong>，想到一段就往里写一段文本，写完一段刷一次。
+            响应头是 <code>Content-Type: text/event-stream</code>。</td>
+          <td>一次 HTTP <em>升级握手</em>之后，这条 TCP 连接就不再是 HTTP 了，
+            变成一条<strong>全双工</strong>的双向消息管道，两边随时都能主动发。</td>
+        </tr>
+        <tr>
+          <td><strong>方向</strong></td>
+          <td><strong>单向</strong>：只有服务器 → 客户端。客户端要再说一句话，得<em>另开一个请求</em>。</td>
+          <td><strong>双向</strong>：一条连接，来回都能发。</td>
+        </tr>
+        <tr>
+          <td><strong>报文长什么样</strong></td>
+          <td>纯文本，一帧一帧，用空行分隔：<br><code>data: {"type":"...","delta":"你"}</code><br><code>data: {"type":"...","delta":"好"}</code><br>（每帧以 <code>\n\n</code> 结束）</td>
+          <td>二进制/文本帧，有自己的帧头，库会帮你切好。</td>
+        </tr>
+        <tr>
+          <td><strong>落到 socket 上是什么样</strong></td>
+          <td><code>connect()</code> 上去、发完请求，然后在一个 <code>while (recv(...) &gt; 0)</code> 里收，
+            按 <code>\n\n</code> 分帧、逐帧解析——<strong>直到对方关闭连接</strong>。就这么朴素。</td>
+          <td>一条自己定义帧格式的长连接：一条 socket，双方按帧头收发消息。少一次握手，延迟更低。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>
+    <strong>这跟前面钉的词怎么串起来？</strong>非常直接：
+    流式返回的每一帧，就是模型刚生成出来的<strong>一小片</strong>（通常是几个 <strong>token</strong>）。
+    连<strong><code>tool_use</code> 那张"申请单"也是一片一片拼出来的</strong>——
+    先来一帧告诉你"我要开一个 tool_use 块了，名字叫 <code>read_file</code>"，
+    再来若干帧把 <code>input</code> 那坨 JSON 的字符一点点吐完，最后一帧说"这个块结束了"。
+    <strong>harness 必须把这些碎片重新拼成一个完整的 <code>tool_use</code>，才敢去执行它</strong>——
+    半张申请单是不能拿去开门的。<code>stop_reason</code> 也在流的最后才到。
+    （完整的流式事件序列在 <a href="../foundations/f2-how-llm-is-called.html">前置2 · streaming</a> 里有逐帧的例子。）
+  </p>
+
+  <h4>下一行源码之前，先钉住 "wire"</h4>
+
+  <p>
+    马上要读的那行 Codex 源码里，有一个叫 <code>wire_api</code> 的字段。<strong>先把 <code>wire</code> 这半个词说清楚，免得读到时卡住</strong>——
+    它后面还会以 <code>wire protocol</code> 的形式撞见好几次。
+    <strong>这里的 "wire" 是<em>网线</em>的那根线——指"真的要在一根线／一个管道里跑的那串字节"。
+    它跟中文里"线上环境 / 线下测试"的那个"线"<em>毫无关系</em>。</strong>
+  </p>
+
+  <p>
+    所以 <strong>wire protocol = 两个进程之间约定好的报文格式</strong>：字段叫什么、怎么<strong>序列化</strong>成字节
+    （＝上面钉过的那个词：把内存里的对象转成一串字节）、对方怎么解回来。
+    Codex 源码里这个枚举的文档注释写得明明白白：<code>/// Wire protocol that the provider speaks.</code>
+    <span class="src">codex-src/codex-rs/model-provider-info/src/lib.rs:57</span>
+    <em>翻译过来：这家模型供应商在网络上说哪种话。</em>
+    于是 <code>wire_api</code> 这个字段名就一点也不神秘了：<strong>它就是"这家供应商说哪种话"——SSE 还是 WebSocket。</strong>
+    等下讲 <code>protocol</code> crate 时，说的是同一个意思，只不过那次的"两个进程"是 Codex 自己的前端和内核。
+  </p>
+
+  <p>
+    <strong>现在这行源码可以直接读了。</strong><code>core/src/client.rs:1774</code> 的 <code>pub async fn stream()</code> 是<strong>唯一的模型调用出口</strong>，
+    它进来第一件事，是去问这次要调的模型供应商（provider）说哪种"话"——读的就是它信息里的 <code>wire_api</code> 这个字段，
+    主干写出来是 <code>let wire_api = provider.info().wire_api;</code>
+    （<em>源码原文里 <code>provider</code> 前面还套了几层取值，跟这里要说的事无关，抄下来反而碍眼，略掉了</em>）。
+    拿到这个字段之后二选一分发：<code>stream_responses_websocket()</code> @1523 走 WebSocket，
+    <code>stream_responses_api()</code> @1395 走老实的 SSE。
+    SSE 那条路的解析器是现成的 crate：文件顶上 <code>use eventsource_stream::Event;</code>（<code>:91</code>）——
+    <em>它干的活就是上面那个 "按 <code>\n\n</code> 分帧" 的循环，别人替你写好了。</em>
+    <span class="src">codex-src/codex-rs/core/src/client.rs:91,1395,1523,1774</span>
+  </p>
+
+  <h4>第三层：沙箱 crate</h4>
+
+  <p>
+    Codex 把闸门<strong>切成了独立 crate</strong>，而且不止一个。先看结构，再逐个解释里面那些内核黑话：
+  </p>
+
+  <ul>
+    <li>
+      <code>sandboxing</code> —— 跨平台的沙箱管理器。<code>SandboxManager</code> 在 <code>sandboxing/src/manager.rs:273</code>，
+      关键方法 <code>transform()</code> @321 只干一件事：<strong>把原本要跑的命令，包裹进沙箱里再跑</strong>
+      （比如 <code>ls</code> 变成 <code>bwrap --unshare-net ... ls</code>）。
+      底下分平台：<code>seatbelt.rs</code>（macOS）、<code>landlock.rs</code>（Linux）、<code>bwrap.rs</code>（bubblewrap）、<code>windows.rs</code>。
+      <span class="src">codex-src/codex-rs/sandboxing/src/manager.rs:273,321</span>
+    </li>
+    <li>
+      <code>linux-sandbox</code> —— <strong>沙箱里的那个子进程本身</strong>。
+      这就是为什么它必须是独立 crate：它得能被 <code>exec</code> 成一个独立进程（靠上面说的 arg0 变身）。
+    </li>
+    <li>
+      <code>execpolicy</code> —— <strong>命令级策略</strong>：这条命令是"放行"、"要审批"还是"禁止"。一个规则引擎 ＋ 解析器。
+    </li>
+  </ul>
+
+  <div class="note">
+    <strong>提前说一句：下面这一段是全页密度的顶点。</strong>
+    五个内核黑话（<code>bubblewrap</code> / <code>seccomp</code> / <code>Landlock</code> / <code>Seatbelt</code> / <code>SBPL</code>）会连着砸下来。
+    <br><br>
+    <strong>好消息是：它们全都在回答同一个问题</strong>——<em>"怎么把一条我不信任的命令关进笼子？"</em>
+    而且五个名字最后只归成<strong>两类</strong>（管"能看见什么"／管"能干什么"），
+    这个分法就写在表格正下方。<strong>读表读晕了，直接跳到表格下面那两行，拿走分类就够了。</strong>
+    <br><br>
+    <em>还有：这一段跟后面"为什么两个项目不一样"那一节<strong>没有依赖关系</strong>。
+    这几个名字一个都记不住，也完全不影响读懂全页的结论。所以——读完这段，安心停一次。</em>
+  </div>
+
+  <h4>沙箱那几个内核黑话，一次性讲清</h4>
+
+  <p>
+    <code>seatbelt</code>、<code>landlock</code>、<code>bwrap</code>、<code>seccomp</code>、<code>SBPL</code>——
+    这几个名字看着像天书，其实它们回答的是同一个问题：
+    <strong>"我要跑一条模型让我跑的命令，可我不信任它。怎么让它跑起来，但碰不到不该碰的东西？"</strong>
+    办法只有一种：<em>在 exec 那条命令之前，先把它关进笼子。</em>
+  </p>
+
+  <p>
+    而这个"笼子"不是一样东西，是<strong>几种互相独立的机制叠出来的</strong>——
+    有的负责"让它<em>看不见</em>不该看的东西"，有的负责"让它<em>做不了</em>不该做的事"。
+    下面这张表把五个名字一次摆开，每一行说清：它管什么、底下究竟是什么。
+  </p>
+
+  <p>
+    表里会反复出现一个词，先给它一个直白的定义：
+    <strong>namespace（命名空间）是 Linux 内核提供的一种"隔离视图"</strong>——
+    内核可以给一个进程单独造一份它自己的世界，它<strong>看到的</strong>东西跟外面的进程完全不是一套。
+    造哪一份世界，按种类分：<strong>mount namespace</strong> 管它看到的文件系统挂载点，
+    <strong>pid namespace</strong> 管它看到的进程列表，<strong>network namespace</strong> 管它看到的网络设备。
+    <em>注意 namespace 只改变"看得见什么"，不改变"能调用什么系统调用"——后者是 seccomp 的活儿。</em>
+    （这个词跟 C++ 里的 <code>namespace</code> 关键字没有任何关系，只是重名。）
+  </p>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>机制</th><th>平台</th><th>它到底管什么</th><th>底下究竟是什么</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><strong>bubblewrap</strong><br>（命令行工具 <code>bwrap</code>）</td>
+          <td>Linux</td>
+          <td><strong>隔离"看得见什么"</strong>：给进程一套全新的 mount / pid / network namespace（就是上面刚定义的那三种隔离视图）。
+            于是它看到的文件系统，<em>只有显式挂给它的那几个目录</em>；<code>--unshare-net</code> 一加，它连网卡都没有。</td>
+          <td>就是 Docker 底层那套<strong>造 namespace 的系统调用</strong>
+            （<code>clone(CLONE_NEWNS|CLONE_NEWNET|…)</code>，那几个标志位就是"给我一份新的 mount / network 视图"），
+            只不过 bwrap 是个不需要 root、不需要守护进程的小工具。</td>
+        </tr>
+        <tr>
+          <td><strong>seccomp</strong><br>（seccomp-BPF）</td>
+          <td>Linux</td>
+          <td><strong>系统调用级过滤</strong>：按 <em>syscall 号</em>（甚至参数寄存器的值）决定放行还是打死。
+            "不准调 <code>connect</code>"、"不准调 <code>ptrace</code>"就是它干的。</td>
+          <td>给内核塞一段 <strong>BPF 字节码</strong>（一小段能安全地跑在内核里的过滤程序，只能做判断、不能乱来），
+            内核在<strong>每次 syscall 入口</strong>跑一遍它，让它裁决这次调用放不放行。
+            一旦装上<strong>不可撤销</strong>，<code>fork</code>/<code>exec</code> 出来的孩子也跑不掉。</td>
+        </tr>
+        <tr>
+          <td><strong>Landlock</strong></td>
+          <td>Linux 5.13+</td>
+          <td><strong>路径级过滤</strong>：进程<em>给自己</em>报一份"哪些目录我能读、哪些我能写"的清单——
+            "我以后只能读 <code>/usr</code>，只能写 <code>/tmp</code> 和这个工程目录"，报完就再也改不回来了。
+            <em>（这种"谁、能对什么、做什么"的权限清单，通用叫法是<strong>访问控制列表</strong>，
+            英文 access control list，缩写 <strong>ACL</strong>——文件权限那套 <code>rwx</code> 就是最简陋的一种 ACL。）</em>
+            <strong>跟 seccomp 的分工：seccomp 管"能不能<em>调用</em>某个 syscall"，Landlock 管"能不能<em>碰</em>某个路径"。</strong>
+            两个可以叠着用。</td>
+          <td>一个内核 <strong>LSM</strong>（Linux Security Module，内核里专门做安全检查的一类插件：
+            内核在关键操作前会挨个问它们"这个动作准不准"）。
+            关键性质：<strong>普通用户进程就能用，不需要 root</strong>，而且是"自缚手脚"式的——
+            自己申请把自己关起来，内核记住，之后连自己都解不开。</td>
+        </tr>
+        <tr>
+          <td><strong>Seatbelt</strong><br>＋ <code>sandbox-exec</code></td>
+          <td>macOS</td>
+          <td>苹果内核里的沙箱（App Store 那个 App Sandbox 的底层就是它）。
+            用法：<code>sandbox-exec -f 策略.sb 你的命令</code> —— 套上策略再执行。</td>
+          <td>相当于 macOS 版的 "Landlock + seccomp 合体"：文件能不能碰、进程能不能起、socket 能不能开，它一起管。
+            （它还管一种叫 Mach 端口的东西——macOS 内核里进程之间互相通信用的管道；知道有这么个东西就行，不影响下文。）</td>
+        </tr>
+        <tr>
+          <td><strong>SBPL</strong><br>（<code>.sb</code> / <code>.sbpl</code> 文件）</td>
+          <td>macOS</td>
+          <td><strong>Seatbelt 的策略语言</strong>（Sandbox Profile Language，因为沙箱内部代号叫 Seatbelt，
+            也常被叫成 Seatbelt Profile Language）。<strong>它是一种文件格式，不是协议</strong>：一份规则清单，
+            <strong>每条规则就是一对括号，括号里第一个词是动作、后面跟参数</strong>——
+            比如 <code>(deny default)</code> ＝ 动作 <code>deny</code> ＋ 参数 <code>default</code>，读作"默认全禁"。
+            这种"从头到尾全是括号、括号里第一个位置放动作"的写法有个统称，叫 <strong>S-表达式</strong>。
+            （下面就有真实的几行，对着看一眼就懂了。）</td>
+          <td>心智模型：<strong>一份从上往下读的规则清单</strong>——先定一条兜底规则（默认全禁），再一条条列出例外。
+            跟 Linux 上那张防火墙规则表（<code>iptables</code>）是同一个套路，只不过管的不是网络包，而是文件、进程和 socket。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>
+    <strong>五个名字，其实只有两类东西，记住这个分法就不会乱：</strong>
+  </p>
+
+  <ul>
+    <li><strong>管"能看见什么"</strong>：<strong>bubblewrap</strong>——给进程换一套文件系统视图，顺手把网卡也拔了。</li>
+    <li><strong>管"能干什么"</strong>：<strong>seccomp</strong>（按 syscall 拦）、<strong>Landlock</strong>（按路径拦）、<strong>Seatbelt</strong>（macOS 上两样一起管）。</li>
+  </ul>
+
+  <p>
+    至于 <strong>SBPL</strong>，它根本不是一种隔离机制，<strong>只是 Seatbelt 那份规则清单的文件格式</strong>。剩下的都是细节。
+  </p>
+
+  <p>
+    <strong>SBPL 不用猜，Codex 仓库里就躺着三份，可以直接读。</strong>这是 <code>seatbelt_base_policy.sbpl</code> 的开头几行，原文照抄：
+  </p>
+
+  <pre><code>(version 1)
+
+; inspired by Chrome's sandbox policy:
+; ...
+
+; start with closed-by-default
+(deny default)
+
+; child processes inherit the policy of their parent
+(allow process-exec)
+(allow process-fork)</code></pre>
+  <span class="src">codex-src/codex-rs/sandboxing/src/seatbelt_base_policy.sbpl:1-11（122 行）· seatbelt_network_policy.sbpl（31 行）· restricted_read_only_platform_defaults.sbpl（199 行）</span>
+
+  <p>
+    看懂了吧——<code>;</code> 是注释，<code>(deny default)</code> 是"默认全禁"，
+    <code>(allow process-fork)</code> 是"这一条放行"。<strong>白名单式的策略文件，仅此而已。</strong>
+    一旦知道它就是个带括号的规则表，那 199 行的 <code>restricted_read_only_platform_defaults.sbpl</code> 现在就能自己去读了。
+  </p>
+
+  <div class="key">
+    <span class="l">一个只有读源码才知道的细节：Landlock 其实<em>没在跑</em></span>
+    <code>linux-sandbox/src/landlock.rs</code> 这个文件名会骗人。它<strong>第 1 行的注释</strong>写的是：
+    <code>//! In-process Linux sandbox primitives: `no_new_privs` and seccomp.</code>
+    <br><br>
+    翻开里面：<code>install_filesystem_landlock_rules_on_current_thread()</code>（<code>:137</code>）确实用了
+    <code>AccessFs::from_all(abi)</code> / <code>from_read(abi)</code> 去建 Landlock 规则集，
+    但它头上的文档注释明说：<em>"this is currently unused because filesystem sandboxing is performed via bubblewrap.
+    It is kept for reference and potential fallback use."</em>
+    <strong>——文件系统隔离实际上交给了 bubblewrap，Landlock 那份代码目前是备胎。</strong>
+    <br><br>
+    真正跑起来的是 <code>:169</code> 起的 <code>install_network_seccomp_filter_on_current_thread()</code>，
+    而且它是<strong>黑名单</strong>（不是白名单）：无条件枪毙
+    <code>ptrace</code> / <code>process_vm_readv</code> / <code>process_vm_writev</code> / <code>io_uring_setup|enter|register</code>
+    （<code>:179</code> 起）；网络受限模式下再加毙
+    <code>connect</code> / <code>bind</code> / <code>listen</code> / <code>accept</code> / <code>sendto</code> …
+    并且 <code>socket()</code> 只放行 <code>AF_UNIX</code>（用 <code>SeccompCondition</code> 判第 0 个参数）。
+    <strong>为什么要毙 <code>io_uring</code>？先说清楚它是什么。</strong>
+    <em>io_uring 是 Linux 后来才加的一套<strong>异步 IO 接口</strong>。平常读文件是"要读一次，就调一次 <code>read()</code> 系统调用"；
+    io_uring 换了个玩法：进程和内核<strong>共享两个环形队列</strong>（ring，一个放请求、一个放结果）——
+    要读要写，就把请求<strong>直接写进内存里那个队列</strong>，内核自己做完、把结果放进另一个队列，进程回头来捞。
+    要命的地方在这儿：<strong>这些 IO 是内核代劳的，中间没有一次次去敲 <code>read</code> / <code>write</code> / <code>connect</code> 这些 syscall 的门</strong>——
+    而 seccomp 恰恰是<strong>蹲在 syscall 那道门口</strong>按号码拦人的。
+    于是一个被 seccomp 关起来的进程，只要能用上 io_uring，就等于绕到了看门人背后办事。
+    所以干脆把"开启 io_uring"的那三个 syscall（<code>io_uring_setup</code> / <code>enter</code> / <code>register</code>）从源头堵死，
+    让它压根开不出这个后门。这是个很老练的防御。</em>
+    <br><br>
+    <strong>教训：文件名会撒谎，注释和代码不会。</strong>
+    <span class="src">codex-src/codex-rs/linux-sandbox/src/landlock.rs:1,42,120,137,169,179-193</span>
+  </div>
+
+  <p>
+    对照一下就很有意思：
+    <span class="tag tag-cc">ClaudeCode</span> 的沙箱是<strong>外部 npm 包</strong>，仓库里只有 985 行适配层；
+    <span class="tag tag-cx">Codex</span> 的沙箱是<strong>自家仓库里的三个 crate</strong>，
+    连 macOS 那三份 <code>.sbpl</code> 策略文件都逐行躺在那儿，可以打开、可以改、可以 diff。
+    同一个问题，两家画的边界完全不同。
+  </p>
+
+  <div class="note">
+    <strong>最硬的一段已经过去了。</strong>后面剩下的两小节都很轻：
+    <strong>第四层（持久化）</strong>就是"把会话写到哪个文件"，几行看完；
+    <strong>胶水层（protocol）</strong>是本节的<em>正题</em>，也是四步路标里的第 ③ 步——
+    而它的核心，其实早在拆 <code>while let Ok(sub) = rx_sub.recv().await</code> 那一行时就已经见过了：<strong>一条队列。</strong>
+    <br><br>
+    <em>换句话说：新名词的高峰已经翻过去了，往下是把已经见过的东西串起来。</em>
+  </div>
+
+  <h4>第四层：持久化 crate</h4>
+
+  <ul>
+    <li>
+      <code>rollout</code> —— 会话文件。<code>RolloutRecorder</code> 在 <code>rollout/src/recorder.rs:84</code>，
+      落盘位置 <code>~/.codex/sessions/rollout-&lt;时间戳&gt;-&lt;uuid&gt;.jsonl</code>。
+      <strong>JSONL</strong> = 每行一个独立 JSON 对象的文本文件；好处是<em>追加写极便宜</em>（<code>O_APPEND</code> 直接怼上去），
+      进程崩了也毁不掉前面已经写好的行。<code>rollout/src/policy.rs:8</code> 的 <code>is_persisted_rollout_item()</code> 决定<strong>什么东西配写盘</strong>。
+      <span class="src">codex-src/codex-rs/rollout/src/recorder.rs:80-84 · rollout/src/policy.rs:8</span>
+    </li>
+    <li><code>state</code> —— SQLite 持久层（较新的路径，和 JSONL <strong>并存</strong>）。</li>
+    <li><code>message-history</code> —— shell 式的输入历史（TUI 里按 ↑ 翻出来的那个）。跟会话记录是两回事——<em>又一个命名陷阱</em>。</li>
+  </ul>
+
+  <h4>胶水层：protocol crate —— 这才是全篇的关键</h4>
+
+  <p>
+    <code>codex-rs/protocol/src/protocol.rs</code> 里定义了几个类型，它们是<strong>入口层和 core 之间唯一的通话方式</strong>：
+  </p>
+
+  <ul>
+    <li><code>Op</code> —— 前端 <strong>→</strong> core 的"操作"（用户说了这句话 / 中断 / 改配置）。就是上面那个 <code>while let</code> 从 channel 里捞出来的东西。</li>
+    <li><code>EventMsg</code> —— core <strong>→</strong> 前端的"事件"（模型吐了一段字 / 我要跑这条命令，批不批 / 完事了）</li>
+    <li><code>SandboxPolicy</code> @1001 和 <code>AskForApproval</code> @914 —— 沙箱策略、审批策略的枚举</li>
+  </ul>
+  <span class="src">codex-src/codex-rs/protocol/src/protocol.rs:914,1001</span>
+
+  <p>
+    那么前端手里攥着的到底是什么？是 <code>core/src/codex_thread.rs</code> 里的 <code>CodexThread</code>。
+    <strong>它是前端能碰到 core 的唯一一个把手</strong>，除它之外，core 里的东西前端一个也够不着。
+  </p>
+
+  <p>
+    这个把手上只有两个方法：
+  </p>
+
+  <ul>
+    <li><code>submit()</code> @202 —— <strong>往里投一个 Op</strong>（用户说了句话、用户按了 Ctrl-C……）。</li>
+    <li><code>next_event()</code> @420 —— <strong>从里取一个 Event</strong>（模型吐了几个字、要请你批一条命令、这一轮完事了……）。</li>
+  </ul>
+  <span class="src">codex-src/codex-rs/core/src/codex_thread.rs:202,420</span>
+
+  <p>
+    两个方法，底下就是<strong>两条队列，一条进、一条出</strong>：进的那条装 Op（前端 → core），出的那条装 Event（core → 前端）。
+    队列还是刚才拆 <code>while let</code> 那行时说的阻塞队列：空了就等着，有人塞了东西就把等的人叫醒。
+  </p>
+
+  <p>
+    <strong>这么一隔，两边就彻底断开了。</strong>前端只干两件事：往里塞 Op、从外面拿 Event。
+    <strong>它不知道 core 长什么样，core 也不知道前端长什么样。</strong>
+  </p>
+
+  <h3>Codex 的地图</h3>
+
+  <p>
+    <strong>一句话摘要（看图前先揣着）：</strong>最上面一排挤着<strong>五个入口</strong>，
+    它们全都<em>够不着</em>底下的 core——中间横着一道 <code>protocol</code>，五支箭头必须先扎进这道横杠。
+    横杠底下只有<strong>一个</strong>大方框，就是 core。
+  </p>
+
+  <figure>
+    <svg viewBox="0 0 760 460" role="img" aria-label="Codex 分层架构地图">
+      <defs>
+        <marker id="a3" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto">
+          <path class="ahead" d="M0,0 L7,3 L0,6 Z"/>
+        </marker>
+      </defs>
+
+      <text class="cap" x="8" y="38">① 入口</text>
+      <text class="cap" x="8" y="53">crate</text>
+      <rect class="box-cx" x="110" y="18" width="120" height="46" rx="6"/>
+      <text class="lbl-cx mono" x="124" y="40">cli</text>
+      <text class="cap mono" x="124" y="56">main.rs:956</text>
+      <rect class="box-cx" x="238" y="18" width="120" height="46" rx="6"/>
+      <text class="lbl-cx mono" x="252" y="40">tui</text>
+      <text class="cap" x="252" y="56">终端界面</text>
+      <rect class="box-cx" x="366" y="18" width="120" height="46" rx="6"/>
+      <text class="lbl-cx mono" x="380" y="40">exec</text>
+      <text class="cap" x="380" y="56">headless</text>
+      <rect class="box-cx" x="494" y="18" width="120" height="46" rx="6"/>
+      <text class="lbl-cx mono" x="508" y="40">app-server</text>
+      <text class="cap" x="508" y="56">IDE / 桌面</text>
+      <rect class="box-cx" x="622" y="18" width="120" height="46" rx="6"/>
+      <text class="lbl-cx mono" x="636" y="40">mcp-server</text>
+      <text class="cap" x="636" y="56">给别的 agent</text>
+
+      <path class="arrow" d="M170,66 L170,74" marker-end="url(#a3)"/>
+      <path class="arrow" d="M298,66 L298,74" marker-end="url(#a3)"/>
+      <path class="arrow" d="M426,66 L426,74" marker-end="url(#a3)"/>
+      <path class="arrow" d="M554,66 L554,74" marker-end="url(#a3)"/>
+      <path class="arrow" d="M682,66 L682,74" marker-end="url(#a3)"/>
+
+      <text class="cap" x="8" y="102">胶水</text>
+      <rect class="box-hi" x="110" y="76" width="632" height="42" rx="6"/>
+      <text class="lbl-hi mono" x="126" y="95">protocol crate —— Op（前端 → core） / EventMsg（core → 前端）</text>
+      <text class="cap mono" x="126" y="111">SandboxPolicy @1001 · AskForApproval @914　　句柄 codex_thread.rs：submit()@202 / next_event()@420</text>
+      <path class="arrow" d="M426,120 L426,128" marker-end="url(#a3)"/>
+
+      <text class="cap" x="8" y="216">② core</text>
+      <text class="cap" x="8" y="231">内核 ★</text>
+      <rect class="box-cx" x="110" y="130" width="632" height="186" rx="6"/>
+      <text class="lbl-cx" x="126" y="151">core crate —— 约 200 个源文件，全仓最关键的逻辑都在这里</text>
+
+      <rect class="box" x="126" y="160" width="300" height="40" rx="5"/>
+      <text class="lbl mono" x="138" y="178">session/handlers.rs:714</text>
+      <text class="cap" x="138" y="193">① submission_loop —— 事件泵</text>
+      <rect class="box" x="434" y="160" width="292" height="40" rx="5"/>
+      <text class="lbl mono" x="446" y="178">tools/registry.rs:322 · router.rs</text>
+      <text class="cap mono" x="446" y="193">orchestrator.rs:137 · spec_plan.rs:159</text>
+
+      <rect class="box" x="126" y="206" width="300" height="40" rx="5"/>
+      <text class="lbl mono" x="138" y="224">tasks/regular.rs:73</text>
+      <text class="cap" x="138" y="239">② Task 循环 —— 一任务 = 多 turn</text>
+      <rect class="box" x="434" y="206" width="292" height="40" rx="5"/>
+      <text class="lbl mono" x="446" y="224">client.rs:1774 stream()</text>
+      <text class="cap" x="446" y="239">模型调用 · 流式返回：SSE / WebSocket</text>
+
+      <rect class="box-hi" x="126" y="252" width="300" height="46" rx="5"/>
+      <text class="lbl-hi mono" x="138" y="272">★ session/turn.rs:143 run_turn</text>
+      <text class="cap" x="138" y="289">③ loop {} @226 —— 真正的 agent loop</text>
+      <rect class="box" x="434" y="252" width="292" height="46" rx="5"/>
+      <text class="lbl mono" x="446" y="272">compact.rs · context_manager/history.rs</text>
+      <text class="cap" x="446" y="289">上下文压缩 / 历史容器</text>
+
+      <path class="arrow" d="M426,318 L426,330" marker-end="url(#a3)"/>
+
+      <text class="cap" x="8" y="352">③ 沙箱</text>
+      <text class="cap" x="8" y="367">crate</text>
+      <rect class="box-cx" x="110" y="332" width="205" height="48" rx="6"/>
+      <text class="lbl-cx mono" x="124" y="353">sandboxing</text>
+      <text class="cap mono" x="124" y="369">manager.rs:273 · transform()@321</text>
+      <rect class="box-cx" x="323" y="332" width="205" height="48" rx="6"/>
+      <text class="lbl-cx mono" x="337" y="353">linux-sandbox</text>
+      <text class="cap" x="337" y="369">沙箱里的那个子进程</text>
+      <rect class="box-cx" x="536" y="332" width="206" height="48" rx="6"/>
+      <text class="lbl-cx mono" x="550" y="353">execpolicy</text>
+      <text class="cap" x="550" y="369">命令级：放行 / 审批 / 禁止</text>
+
+      <path class="arrow" d="M426,382 L426,390" marker-end="url(#a3)"/>
+
+      <text class="cap" x="8" y="412">④ 持久化</text>
+      <text class="cap" x="8" y="427">crate</text>
+      <rect class="box-cx" x="110" y="392" width="205" height="48" rx="6"/>
+      <text class="lbl-cx mono" x="124" y="413">rollout</text>
+      <text class="cap mono" x="124" y="429">recorder.rs:84 → .jsonl</text>
+      <rect class="box-cx" x="323" y="392" width="205" height="48" rx="6"/>
+      <text class="lbl-cx mono" x="337" y="413">state</text>
+      <text class="cap" x="337" y="429">SQLite（新路径，并存）</text>
+      <rect class="box-cx" x="536" y="392" width="206" height="48" rx="6"/>
+      <text class="lbl-cx mono" x="550" y="413">message-history</text>
+      <text class="cap" x="550" y="429">TUI 输入历史（≠ 会话记录）</text>
+    </svg>
+    <figcaption>图 3 · Codex。五个入口全部通过 protocol 说话，core 是唯一的本体。橙色 = 心脏。
+      （<code>stream()</code> 那个框里的 SSE = Server-Sent Events，服务器把 HTTP 连接挂着、一段段往回吐——上一节刚讲过。）</figcaption>
+  </figure>
+
+  <p>
+    <strong>图 3 的文字版</strong>（跟图 2 一样，先把位置和箭头对齐，再抠细节）：<em>它不是一条链，是一个"漏斗＋一根主干"</em>——
+  </p>
+
+  <ul>
+    <li><strong>最上面一排，横着五个小方框</strong>：<code>cli</code>、<code>tui</code>、<code>exec</code>、<code>app-server</code>、<code>mcp-server</code>。
+      <strong>五个入口，五个平级的框</strong>——注意它们<em>彼此之间没有任何箭头</em>，谁也不认识谁。</li>
+    <li><strong>五支箭头一起向下</strong>，全部扎进同一条<strong>高亮的横杠</strong>：<code>protocol</code> crate
+      （<code>Op</code> 前端 → core、<code>EventMsg</code> core → 前端，把手是 <code>codex_thread.rs</code> 的 <code>submit()</code> / <code>next_event()</code>）。
+      <strong>这就是"漏斗"的腰</strong>：<em>上面五个入口，谁想跟内核说话，都只能从这一道口子过。</em></li>
+    <li><strong>横杠底下只有一个大方框</strong>——<code>core</code> crate（约 200 个源文件），
+      它<strong>内部又切成六个小格子，左右两列</strong>：<br>
+      <em>左列自上而下是三层循环</em>：① <code>session/handlers.rs:714</code> 事件泵 → ② <code>tasks/regular.rs:73</code> Task 循环 →
+      ③ <strong><code>session/turn.rs:143</code> <code>run_turn</code>——高亮的那一格，心脏</strong>（<code>loop {}</code> 在 @226）。<br>
+      <em>右列是循环转起来要用的三样东西</em>：工具（<code>tools/registry.rs</code> 等）、模型调用（<code>client.rs:1774 stream()</code>）、上下文压缩（<code>compact.rs</code>）。<br>
+      <strong>——所以"心脏在 core 这个大框的左下角"，这是图 3 上最该记住的位置。</strong></li>
+    <li><strong>大框底下再往下两排</strong>，各一支箭头串起来：
+      <strong>沙箱三兄弟</strong>（<code>sandboxing</code> / <code>linux-sandbox</code> / <code>execpolicy</code>），
+      再底下是<strong>持久化三兄弟</strong>（<code>rollout</code> → <code>.jsonl</code> / <code>state</code> → SQLite / <code>message-history</code> → 输入历史）。</li>
+  </ul>
+
+  <p>
+    <strong>一句话记住这张图：五个入口挤在头顶，被一道 protocol 横杠全部挡住；横杠底下只有一个 core，心脏在 core 的左下角。</strong>
+    <br>
+    <em>跟图 2 对着看，差异一眼就出来了：</em>图 2 是<strong>从上贯到底的一条直线</strong>（前端直接站在心脏的调用栈上），
+    图 3 是<strong>五股水流先汇进一个漏斗口，再往下走</strong>（前端跟心脏之间隔着一道口子）。
+    <strong>这个形状上的差别，就是下一节要解释的全部内容。</strong>
+  </p>
+
+  <div class="note">
+    <strong>Codex 地图上的两个雷区</strong>
+    <ul>
+      <li>
+        <strong><code>codex-rs/core/*.md</code> 里那几个 <code>*_prompt.md</code> 是死文件。</strong>
+        它们长得<em>非常</em>像 system prompt（<code>gpt_5_codex_prompt.md</code> 之类），但全仓 grep 下来
+        <strong>没有任何 Rust 代码 <code>include_str!</code> 它们</strong>（只有一处测试引用了其中一个）。
+        <em>（<code>include_str!</code> 是 Rust 的编译期宏：<strong>编译时就把一个文本文件的内容原样嵌进二进制里</strong>，
+        运行时不再去读磁盘——效果等同于写个脚本把文件转成一个大字符串常量再编进去。C23 的 <code>#embed</code> 干的也是这件事。）</em>
+        真正生效的主 prompt 在 <code>codex-rs/models-manager/prompt.md</code>，
+        由 <code>models-manager/src/model_info.rs:17</code> 的 <code>pub const BASE_INSTRUCTIONS</code> 用 <code>include_str!</code> 载入。
+        这个坑能骗掉一整个下午。
+      </li>
+      <li>
+        <strong>新旧路径并存。</strong><code>multi_agents</code> vs <code>multi_agents_v2</code>、
+        <code>compact_remote</code> vs <code>compact_remote_v2</code>、直接 spawn 进程 vs 新的 <code>exec-server</code>、
+        JSONL rollout vs SQLite <code>state_db</code>——都是<strong>两条路同时躺在仓库里</strong>。
+        哪条是默认？由 <code>codex-rs/features/</code> 的 <code>Feature</code> 枚举 ＋ <code>models.json</code> 里的模型字段决定。
+        看到两个长得像的东西，先 grep <code>Feature::</code>。
+      </li>
+    </ul>
+  </div>
+
+  <h2>为什么两个项目长得这么不一样？</h2>
+
+  <p>
+    一边是"入口 → 界面 → 循环"一条直链，一边是"一百个 crate 分四层"。
+    同一件事——在终端里跑一个编码 agent——怎么会做出两个形状差这么远的实现？
+  </p>
+
+  <p>
+    答案不在语言，不在品味，也不在"谁工程能力更强"。
+  </p>
+
+  <p>
+    <strong>答案是：它要同时伺候几个前端。</strong>
+  </p>
+
+  <div class="note">
+    <strong>看图之前，先把图里那几个 TS 词说成人话</strong>
+    下面这张图的左半边会出现 "async generator"、"yield"、"for await" 三个词。
+    它们<strong>紧接着的下一节</strong>会被逐个符号拆开细讲，但看图时不该带着问号，
+    所以先领个一句话版本：
+    <ul>
+      <li><strong>generator（生成器）</strong> = <strong>一个能"暂停"的函数</strong>。
+        普通函数是"跑完 <code>return</code> 一次就结束"；生成器可以跑到一半，把一个中间结果<em>扔出去</em>，
+        然后<strong>原地停住</strong>；等调用方说"再来一个"，它从断点处接着往下跑。
+        （Python 里 <code>yield</code> 出来的那个生成器，就是同一个东西。）</li>
+      <li><strong><code>yield</code></strong> = "扔出去一个值，然后暂停在这行"的那个关键字。</li>
+      <li><strong><code>for await (const x of 生成器)</code></strong> = 调用方那头的消费写法：
+        <em>"你每 <code>yield</code> 一个，我这个循环体就跑一次。"</em></li>
+      <li><strong><code>async</code></strong> = 函数中途要等网络、等磁盘时，不把线程占着干等，先让给别的活儿跑。</li>
+    </ul>
+    合起来一句话：<strong>ClaudeCode 的主循环是一个"能一边跑一边往外吐东西"的函数，UI 就站在出口接着，吐一段画一段。</strong>
+  </div>
+
+  <figure>
+    <svg viewBox="0 0 820 250" role="img" aria-label="前端数量决定架构形状">
+      <defs>
+        <marker id="a4" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto">
+          <path class="ahead" d="M0,0 L7,3 L0,6 Z"/>
+        </marker>
+      </defs>
+
+      <text class="lbl-cc" x="24" y="24">ClaudeCode —— 1 个前端</text>
+      <rect class="box-cc" x="30" y="60" width="140" height="44" rx="6"/>
+      <text class="lbl-cc" x="46" y="81">终端（Ink）</text>
+      <text class="cap mono" x="46" y="97">REPL.tsx</text>
+      <rect class="box-cc" x="214" y="60" width="140" height="44" rx="6"/>
+      <text class="lbl-cc mono" x="230" y="81">query.ts</text>
+      <text class="cap" x="230" y="97">主循环</text>
+      <path class="arrow" d="M172,74 L210,74" marker-end="url(#a4)"/>
+      <path class="arrow" d="M210,94 L172,94" marker-end="url(#a4)"/>
+
+      <text class="cap" x="30" y="138">同一个进程、同一条调用栈。</text>
+      <text class="cap" x="30" y="156">主循环是个能暂停的函数（async generator）：</text>
+      <text class="cap" x="30" y="174">跑一段就 yield 一段结果，UI 接住就画。</text>
+      <text class="cap" x="30" y="192">→ UI 和逻辑贴着写，省下大量胶水。</text>
+
+      <path class="arrow dashed" d="M396,10 L396,240"/>
+
+      <text class="lbl-cx" x="420" y="24">Codex —— N 个前端</text>
+      <rect class="box-cx" x="428" y="44" width="120" height="30" rx="5"/>
+      <text class="cap mono" x="440" y="64">tui</text>
+      <rect class="box-cx" x="428" y="82" width="120" height="30" rx="5"/>
+      <text class="cap mono" x="440" y="102">app-server（IDE）</text>
+      <rect class="box-cx" x="428" y="120" width="120" height="30" rx="5"/>
+      <text class="cap mono" x="440" y="140">exec（headless）</text>
+      <rect class="box-cx" x="428" y="158" width="120" height="30" rx="5"/>
+      <text class="cap mono" x="440" y="178">mcp-server / 云</text>
+
+      <path class="arrow" d="M550,59 L582,104" marker-end="url(#a4)"/>
+      <path class="arrow" d="M550,97 L582,110" marker-end="url(#a4)"/>
+      <path class="arrow" d="M550,135 L582,118" marker-end="url(#a4)"/>
+      <path class="arrow" d="M550,173 L582,124" marker-end="url(#a4)"/>
+
+      <rect class="box-hi" x="590" y="90" width="96" height="56" rx="6"/>
+      <text class="lbl-hi mono" x="602" y="113">protocol</text>
+      <text class="cap mono" x="602" y="131">Op / Event</text>
+      <path class="arrow" d="M690,118 L704,118" marker-end="url(#a4)"/>
+      <rect class="box-cx" x="708" y="90" width="90" height="56" rx="6"/>
+      <text class="lbl-cx mono" x="722" y="113">core</text>
+      <text class="cap" x="722" y="131">循环在这</text>
+
+      <text class="cap" x="420" y="214">core 不知道对面是 TUI、IDE 还是云——它只认 Op 和 Event。</text>
+      <text class="cap" x="420" y="232">→ 逻辑必须从 UI 里彻底剥出来，别无选择。</text>
+    </svg>
+    <figcaption>图 4 · 前端的数量，逼出了架构的形状。</figcaption>
+  </figure>
+
+  <h3>ClaudeCode 只需要伺候一个前端，所以它可以"偷懒"（褒义）</h3>
+
+  <p>
+    它的用户只有一个：<strong>一个人，坐在一个终端前面。</strong>
+    在这个前提下，UI 和主循环长在一起是完全合理的，而且能省掉大量胶水代码。
+  </p>
+
+  <p>
+    具体是怎么"长在一起"的？看 <code>query.ts</code> 对外导出的那个函数——它就是刚才说的那个 <strong>async generator</strong>：
+  </p>
+
+  <pre><code>export async function* query(
+  params: QueryParams,
+): AsyncGenerator&lt;StreamEvent | ...&gt;
+
+// 注：尖括号里那个 ... 是「此处省略若干种事件类型」的意思，不是 TS 语法的一部分</code></pre>
+  <span class="src">claudecode-src/src/query.ts:219</span>
+
+  <h4>这三行 TypeScript，一个符号一个符号地读</h4>
+
+  <p>
+    图前面只给了一句话版本，现在把这行签名<strong>拆到每一个符号</strong>。
+    这里挤了好几个 TS 语法，一次讲完，以后本站再遇到就不解释了：
+  </p>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>这段字符</th><th>怎么读</th><th>换算成什么</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><code>export</code></td>
+          <td>这个符号对模块外可见。</td>
+          <td><strong>不写 <code>export</code> 的东西，只在本文件里能用</strong>；写了才对外露出去。
+            <em>（C 里的对应物：写了 <code>export</code>，相当于把这行声明放进头文件；不写，相当于在它前面加了个 <code>static</code>，锁死在本文件内。）</em></td>
+        </tr>
+        <tr>
+          <td><code>function*</code><br>（那个星号）</td>
+          <td><strong>生成器函数</strong>：能<strong>暂停</strong>、吐一个值出去、然后<strong>从暂停处接着往下跑</strong>。
+            吐值用 <code>yield</code>。</td>
+          <td>最直接的对应物是 <strong>Python 的 <code>yield</code> 生成器</strong>，一模一样。
+            再朴素一点的说法：一个内部藏了状态机的 <code>next()</code> 方法，每叫一次就返回下一个值——
+            只不过这台状态机是编译器替你生成的，不用手写。</td>
+        </tr>
+        <tr>
+          <td><code>async</code></td>
+          <td>函数内部可以 <code>await</code>（等网络、等磁盘），等的时候<strong>不阻塞线程</strong>。</td>
+          <td>等的时候把执行权让出去。JS 是单线程的，所以这里"不阻塞"= 让出事件循环，先去跑别的活儿。</td>
+        </tr>
+        <tr>
+          <td><code>params: QueryParams</code></td>
+          <td><strong>名字在前、类型在后，中间一个冒号。</strong>倒过来念就对了。</td>
+          <td>"类型在前、名字在后"的写法就是 <code>QueryParams params</code>。
+            <em>（一个小差别：JS/TS 传对象传的是引用，不会把整个对象拷一份。）</em></td>
+        </tr>
+        <tr>
+          <td><code>): AsyncGenerator&lt;…&gt;</code><br>（右括号后面那个冒号）</td>
+          <td>参数列表后面的冒号 + 类型 = <strong>返回类型</strong>。</td>
+          <td>常见的写法是把返回类型摆在函数名<em>前面</em>（<code>int f()</code>）；TS 把它挪到参数表<em>后面</em>、用一个冒号引出来。
+            倒回去写就是 <code>AsyncGenerator&lt;…&gt; query(QueryParams params)</code>。
+            <strong>位置不同，说的是同一件事。</strong></td>
+        </tr>
+        <tr>
+          <td><code>&lt;…&gt;</code><br>（尖括号）</td>
+          <td><strong>泛型实参</strong>——"这个生成器每次吐出来的东西是什么类型"。</td>
+          <td>尖括号里填的是"这个容器/生成器里装的是什么"。
+            跟 Python 的 <code>list[int]</code>（一个装 int 的列表）是同一个意思。</td>
+        </tr>
+        <tr>
+          <td><code>A | B</code><br>（那根竖线）</td>
+          <td><strong>联合类型</strong>："这个值要么是 A，要么是 B。"
+            <code>StreamEvent | ToolUseEvent | …</code> = 循环每次吐出来的，是这几种事件里的某一种。</td>
+          <td>一个变量能装好几种类型中的一种——所以用它之前，必须先弄清这次到底装的是哪一种。
+            怎么弄清？下面一段单独讲。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>
+    <strong>联合类型再多说一句，因为读事件处理代码时到处是它。</strong>
+    手里拿到一个"要么是 A、要么是 B"的值，怎么知道这次是哪一种？办法很土：<strong>判一下它的 <code>type</code> 字段</strong>。
+    写成 <code>if (e.type === "text") { … }</code>，那么在这个 <code>if</code> 的花括号<em>里面</em>，
+    编译器就认定 <code>e</code> 只可能是 <code>StreamEvent</code> 那一支，于是可以直接读 <code>e.text</code>——
+    不用手动取值，也不用强制转换。<strong>这个"判一下、类型自动变窄"的机制叫 narrowing（类型收窄）。</strong>
+    ClaudeCode 处理主循环吐出来的事件，用的就是这一套写法。
+  </p>
+
+  <p>
+    所以整行的意思是：<em>"<code>query</code> 是一个异步生成器函数，吃一个 <code>QueryParams</code>，
+    然后源源不断地吐出 <code>StreamEvent</code> 或另外那几种事件。"</em>
+    换成 Python 的写法，直觉最接近：
+  </p>
+
+  <pre><code># TS:  export async function* query(params: QueryParams): AsyncGenerator&lt;StreamEvent | …&gt;
+# Python 里差不多是这个意思：
+
+async def query(params):        # 一个异步生成器
+    ...
+    yield StreamEvent(...)      # 吐一个，暂停在这行
+    ...
+    yield ToolUseEvent(...)     # 再吐一个，再暂停
+    ...</code></pre>
+
+  <p>
+    <strong>为什么用生成器，而不是普通函数？</strong>因为主循环<strong>不是算完才返回</strong>的——
+    它一边跑一边有东西要给你看：模型又吐了几个字、某个工具开始跑了、跑完了、要请你批准了。
+    普通函数只能"跑完 <code>return</code> 一次"；生成器可以<strong>跑一半 <code>yield</code> 一下，把这一小块结果扔出来，
+    然后从断点继续跑</strong>。（<a href="../foundations/f3-reading-ts-rust-for-cpp.html#gen">前置3 · 生成器</a>有更细的拆解。）
+  </p>
+
+  <p>
+    <em>顺带一提：这跟刚才讲的 SSE 是同一个动机在两个层次上的体现——
+    网络那一层，模型一段段吐给 harness；进程内这一层，主循环一段段 <code>yield</code> 给 UI。
+    一条流水线，从模型的嘴一直通到终端。</em>
+  </p>
+
+  <p>
+    于是 UI 那边就一句：
+  </p>
+
+  <pre><code>for await (const msg of query(params)) {
+  //  ↑ 每 yield 一个 msg，这个循环体就执行一次
+  render(msg);          // 直接画到终端上
+}</code></pre>
+
+  <p>
+    <strong>循环 yield 什么，界面就画什么。零协议、零序列化、零队列。</strong>
+    （"零序列化"这三个字是重点：<strong>序列化</strong>——前面钉过，<em>把内存里的对象转成一串字节，好传出去或存起来</em>——
+    在这里<strong>根本不需要</strong>，因为压根没跨进程：<code>msg</code> 就是同一个堆上的同一个对象，
+    生成器 <code>yield</code> 出来的<strong>就是那个指针</strong>。<em>不用编码，不用解码，不用定义报文格式。</em>）
+  </p>
+
+  <h3>Codex 要同时伺候好几个前端，所以它没得选</h3>
+
+  <p>
+    数一数 Codex 的客户：终端 TUI、IDE 插件和桌面端（走 <code>app-server</code> 的 JSON-RPC）、
+    headless 的 <code>exec</code>、云端任务（<code>cloud-tasks</code>）、
+    还有<strong>别的 agent</strong>（通过 <code>mcp-server</code> 把 Codex 当一个工具调）。
+  </p>
+
+  <p>
+    其中 <strong><code>cloud-tasks</code> 值得单说一句，因为光看名字猜不出它是什么形态。</strong>
+    它是 <code>codex cloud</code> 这个子命令背后的 crate，源码里的一句话说明是
+    <em>"Browse tasks from Codex Cloud and apply changes locally"</em>——
+    <strong>活儿不在你这台机器上跑，是提交到 OpenAI 云上跑的</strong>；
+    本地这个前端只负责列出云上的任务、看它们跑成什么样、最后把它改出来的 diff 拉回来打到你的工作区。
+    <span class="src">codex-src/codex-rs/cli/src/main.rs:195-197 · cloud-tasks/src/{cli.rs,app.rs}</span>
+    <br>
+    <strong>把它放进这份客户名单，是因为它把"前端和内核可以隔着一整个网络"这件事挑明了</strong>——
+    下一段的整个论证，就是从这里开始的。
+  </p>
+
+  <p>
+    这些客户<strong>不可能都 <code>for await</code> 同一个 generator</strong>——
+    IDE 在另一个进程里，云任务在另一台机器上。<em>没法把一个内存对象的指针 yield 给另一台机器。</em>
+    一旦要跨进程、跨机器，就<strong>必须</strong>做两件事：
+  </p>
+
+  <ol>
+    <li>定义一套 <strong>wire protocol</strong>——也就是前面钉过的那个词：
+      <strong>两个进程之间约定好的报文格式</strong>（<em>"wire" 指网线/管道里跑的那串字节，跟"线上环境"没关系</em>）。
+      在 Codex 里，这套格式就是 <code>Op</code> / <code>EventMsg</code> 那些类型。
+      有了它，"用户说了什么"和"agent 干了什么"才能被<strong>序列化</strong>成能过管道、过 socket 的字节；</li>
+    <li>把逻辑从 UI 里<strong>彻底</strong>剥出来——因为 core 根本不知道对面长什么样。</li>
+  </ol>
+
+  <p>
+    这个转变本身一点也不新鲜：<strong>任何一个单机 GUI 程序被改造成 client/server 的那一天，都是这样。</strong>
+    从那天起，业务逻辑里就再也不能直接去改界面上的控件（那种 <code>widget-&gt;setText()</code> 式的写法），只能发消息。
+    区别只在于：Codex 是<em>一开始就按 client/server 的假设写的</em>，所以它天生长成这个样子，
+    而不是后来被硬掰过来的。
+  </p>
+
+  <p>
+    回头看那行 <code>while let Ok(sub) = rx_sub.recv().await</code>——现在它的存在理由完全清楚了：
+    <strong>那个队列就是"跨进程"这件事在 core 这一侧留下的疤。</strong>
+  </p>
+
+  <h3>另外两个次要原因</h3>
+
+  <ul>
+    <li>
+      <strong>Rust 的 crate 边界是编译器强制的。</strong>
+      上面那张换算表说过：切 crate ≈ 画架构线 ＋ 让编译器替你站岗。
+      TypeScript 没这个压力——一个 npm 包里目录怎么切都行，全靠约定。
+      所以 TS 项目更容易长成"一个大包里 38 个目录"，Rust 项目更容易长成"100 个 crate"。
+      <strong>这是语言的引力，不完全是设计者的偏好。</strong>
+      （还有个很实在的副作用：crate 切细了，改一个不用重编全部。Rust 编译慢，这个动机分量不轻。）
+    </li>
+    <li>
+      <strong>沙箱本身就逼出了一个独立 crate。</strong>
+      要把命令关进 Linux 沙箱，得 <code>exec</code> 出一个新进程，让它先给自己套上 seccomp（还有备用的 Landlock）、
+      或者钻进 bubblewrap 的命名空间，再执行目标命令。
+      <strong>"一个新进程"就意味着"一个新的可执行入口"</strong>，在 Rust 里那就必须是一个独立 crate（<code>linux-sandbox</code>）。
+      ClaudeCode 绕开了这个问题——它把整个沙箱扔给外部 npm 包，仓库里只留一层适配。
+    </li>
+  </ul>
+
+  <h3>一张表收尾</h3>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th></th><th><span class="tag tag-cc">ClaudeCode</span></th><th><span class="tag tag-cx">Codex</span></th></tr>
+      </thead>
+      <tbody>
+        <tr><td>语言 / 组织</td><td>TypeScript，一个 npm 包，<code>src/</code> 下 38 个目录</td><td>Rust，一个 Cargo workspace，约 100 个 crate</td></tr>
+        <tr><td>规模</td><td>1,987 个 TS/TSX，<strong>513,681 行</strong></td><td>光 <code>codex-rs/core</code> 一个 crate 就 ~200 个源文件</td></tr>
+        <tr><td><strong>前端数量</strong></td><td><strong>1</strong> 个（终端）＋ 一个 headless 模式</td><td><strong>5+</strong> 个（TUI / IDE / exec / MCP / 云）</td></tr>
+        <tr><td><strong>前端 ↔ 循环</strong></td><td>同进程同调用栈<br><code>async generator</code>（能暂停的函数）直接 <code>yield</code>，UI 直接 <code>for await</code> 接</td><td><strong>Op / Event 双队列</strong>，异步解耦<br>core 不知道对面是谁</td></tr>
+        <tr><td>主循环在哪</td><td><code>src/query.ts</code><br><code>queryLoop()</code> @241，<code>while(true)</code> @307</td><td><code>core/src/session/turn.rs</code><br><code>run_turn()</code> @143，<code>loop{}</code> @226</td></tr>
+        <tr><td>循环层数</td><td><strong>1 层</strong></td><td><strong>3 层</strong>（Op 事件泵 → Task → Turn）</td></tr>
+        <tr>
+          <td>工具怎么放</td>
+          <td><code>src/tools/</code>，一个目录一个工具，53 个。<br><strong>schema 跟实现放在一起</strong>（就在那个工具自己的目录里）。</td>
+          <td><code>core/src/tools/handlers/</code>，一个文件一个工具<br>＋ <strong>独立的 <code>tools</code> crate 专管 schema</strong>——
+            也就是说"每个工具接受什么参数"这份声明被<em>单独切成一个编译单元</em>，
+            这样别的 crate（比如给 IDE 用的 app-server）能只依赖 schema、不依赖工具实现。</td>
+        </tr>
+        <tr>
+          <td>沙箱</td>
+          <td><strong>外部 npm 包</strong>，仓库里只有 985 行适配层</td>
+          <td><strong>仓库内 3 个 crate</strong>；连 macOS 的三份 <code>.sbpl</code> 策略文件
+            （SBPL = Seatbelt 沙箱的策略语言，一份带括号的规则表）都逐行在仓库里</td>
+        </tr>
+        <tr><td>会话落盘</td><td><code>~/.claude/projects/&lt;slug&gt;/&lt;id&gt;.jsonl</code></td><td><code>~/.codex/sessions/rollout-&lt;ts&gt;-&lt;uuid&gt;.jsonl</code><br>＋ SQLite（新路径并存）</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="key">
+    <span class="l">别把"不一样"读成"谁更好"</span>
+    看完这张表，很容易得出"Codex 架构更干净"或者"ClaudeCode 更简洁直接"这种结论。<strong>两个都别急着下。</strong>
+    <br><br>
+    真正的收获在这儿：<em>agent 的核心循环只有一两千行，两边其实差不多；架构的全部差异，
+    来自循环<strong>之外</strong>的约束——要服务几个前端、语言有什么引力、沙箱要不要自己写。</em>
+    <br><br>
+    哪天要自己写一个 harness，先老老实实回答"我要服务几个前端"。答完，形状就定了一半。
+  </div>
+
+  <h2>这两张图，接下来怎么用</h2>
+
+  <p>
+    从下一章开始，我们把 harness 拆成<strong>九大组件</strong>逐个讲。
+    每一页开头，都会先回到这两张图上，指着某个方框说：<strong>"我们现在在这儿。"</strong>
+  </p>
+
+  <p>
+    先把<strong>对照表</strong>放这儿——左边是组件，右边两列是它在两个项目里分别落在哪个文件。
+    现在<em>完全不用记</em>，只要知道"每个组件在两个项目里都有一个确切的落点"就够了：
+  </p>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>组件</th><th><span class="tag tag-cc">ClaudeCode</span> 落在哪</th><th><span class="tag tag-cx">Codex</span> 落在哪</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><a href="../concepts/01-task-spec.html">01 任务规格</a><br>（怎么告诉模型该干嘛）</td>
+          <td><code>constants/prompts.ts</code><br><code>getSystemPrompt()</code> @444</td>
+          <td><code>models-manager/prompt.md</code><br>＋ <code>client_common.rs:18</code> 的 <code>Prompt</code></td>
+        </tr>
+        <tr>
+          <td><a href="../concepts/02-agent-loop.html">02 主循环</a> ★</td>
+          <td><code>query.ts</code> <code>queryLoop()</code> @241</td>
+          <td><code>session/turn.rs</code> <code>run_turn()</code> @143，<code>loop</code> @226</td>
+        </tr>
+        <tr>
+          <td><a href="../concepts/03-tool-registry.html">03 工具注册表</a><br>（名字 → 实现的那张表 ＋ schema）</td>
+          <td><code>Tool.ts</code>（契约）＋ <code>tools.ts</code>（注册表）</td>
+          <td><code>tools/registry.rs:322</code> ＋ <code>tools/spec_plan.rs:159</code></td>
+        </tr>
+        <tr>
+          <td><a href="../concepts/04-policy-sandbox.html">04 权限与沙箱</a></td>
+          <td><code>utils/permissions/</code> ＋ <code>utils/sandbox/sandbox-adapter.ts</code></td>
+          <td><code>sandboxing</code> / <code>execpolicy</code> / <code>linux-sandbox</code> 三个 crate</td>
+        </tr>
+        <tr>
+          <td><a href="../concepts/05-context-state.html">05 上下文与状态</a><br>（token 装不下了怎么办）</td>
+          <td><code>services/compact/</code>（3,983 行）</td>
+          <td><code>context_manager/history.rs</code> ＋ <code>compact.rs</code></td>
+        </tr>
+        <tr>
+          <td><a href="../concepts/06-error-recovery.html">06 错误恢复</a></td>
+          <td><code>query.ts</code> 里的重试 / 压缩救火 / fallback 模型</td>
+          <td><code>turn.rs:1144</code> 的重试 <code>loop</code> ＋ orchestrator 的沙箱升级重试</td>
+        </tr>
+        <tr>
+          <td><a href="../concepts/07-termination-human.html">07 终止与人类介入</a></td>
+          <td><code>query.ts</code> 的退出理由枚举<br>＋ <code>hooks/useCanUseTool.tsx</code></td>
+          <td><code>tools/approvals.rs</code> ＋ <code>AskForApproval</code> @914</td>
+        </tr>
+        <tr>
+          <td><a href="../concepts/08-orchestration.html">08 编排 / 子代理</a></td>
+          <td><code>tools/AgentTool/runAgent.ts</code> ＋ <code>coordinator/</code></td>
+          <td><code>tools/handlers/multi_agents*</code> ＋ <code>core/src/agent/</code></td>
+        </tr>
+        <tr>
+          <td><a href="../concepts/09-tracing-eval.html">09 可观测</a><br>（跑完了怎么复盘）</td>
+          <td><code>utils/sessionStorage.ts</code> ＋ <code>services/analytics/</code></td>
+          <td><code>rollout</code>（会话落盘）＋ <code>otel</code> / <code>analytics</code> crate<br>
+            <em>（otel = OpenTelemetry，见下方说明）</em></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="note">
+    <strong>表里最后一格那个 <code>otel</code> 是什么？</strong>
+    <strong>OpenTelemetry（简称 OTel）是一套厂商中立的"可观测性"标准。</strong>
+    它规定了三类数据长什么样、怎么发出去：
+    <ul>
+      <li><strong>trace / span</strong>：一次完整的请求 = 一条 <em>trace</em>；这条 trace 上的每一段耗时（"调了一次模型"、"跑了一次 <code>grep</code>"）= 一个 <em>span</em>，带起止时间戳和一堆属性。span 可以嵌套，拼出一棵调用时间线。</li>
+      <li><strong>metric</strong>：计数器、直方图那些（"这一小时调了多少次模型"、"token 用了多少"）。</li>
+      <li><strong>log</strong>：结构化日志。</li>
+    </ul>
+    数据用 <strong>OTLP</strong> 协议发给某个后端（Jaeger / Grafana / Datadog…）。
+    <strong>说白了就是：在代码里埋计时打点、把一个 request-id 一路透传下去，好把一次请求的各个环节串成一条完整的线。</strong>
+    OTel 只是把"埋点格式"和"传输协议"标准化了，好处是换后端不用重埋。
+    <br><br>
+    Codex 里它是一个真实的 crate：<code>codex-otel</code>（<code>otel/Cargo.toml:2</code>），
+    依赖 <code>opentelemetry</code> / <code>opentelemetry-otlp</code>（<code>Cargo.toml:23-38</code>），
+    源码里有 <code>otlp.rs</code>、<code>provider.rs</code>、<code>events/session_telemetry.rs</code> 这些文件。
+    <strong>为什么 agent 特别需要它？</strong>因为一个 turn 里模型可能连着调了 10 个工具、重试了 2 次、压缩了 1 次上下文——
+    出问题时需要的<em>不是</em>一行日志，而是<strong>一条完整的时间线</strong>：谁先谁后，各花了多久，哪一步开始跑偏的。
+    <span class="src">codex-src/codex-rs/otel/Cargo.toml:2,23-38 · otel/src/{otlp.rs,provider.rs,events/session_telemetry.rs}</span>
+  </div>
+
+  <p>
+    看这张表，有件事应该跳出来：<strong>九个组件里，只有第 02 个是"循环"本身。</strong>
+    其余八个全是"循环周围的东西"——怎么告诉模型该干嘛、给它哪些工具、准不准它动手、
+    上下文记不下了怎么办、错了怎么救、什么时候停、要不要叫帮手、跑完了怎么复盘。
+  </p>
+
+  <p>
+    这正是<a href="../foundations/f1-what-is-agent-harness.html">前置1</a>那句话的另一种说法：
+    <strong>大脑只会想和说，harness 是让它真能做事的那一切。</strong>
+    而"那一切"，在 ClaudeCode 里是 51 万行，在 Codex 里是 100 个 crate。
+  </p>
+
+  <div class="note">
+    <strong>四页前置到这儿就结束了。</strong>现在手上有：
+    一套心智模型（<a href="../foundations/f1-what-is-agent-harness.html">前置1 · agent 与 harness</a>）、
+    一份词汇表（<a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 怎么被调用</a>）、
+    一张语法对照表（<a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · TS/Rust 语法速览</a>），
+    还有两张地图（这页）。够用了。
+    <br><br>
+    往下走 → <a href="../concepts/02-agent-loop.html">02 · Agent 主循环</a>（想直接看心脏，从这儿开始），
+    或者 <a href="../deep-dives/q6-minimal-loop.html">q6 · 最小可用循环</a>（想自己动手写一个几十行的 harness）。
+  </div>
+
+    <div class="rel">
+      <h4>相关</h4>
+      <ul>
+      <li><a href="../foundations/f1-what-is-agent-harness.html">f1 · 什么是 agent / harness</a></li>
+      <li><a href="../foundations/f2-how-llm-is-called.html">f2 · LLM 怎么被调用</a></li>
+      <li><a href="../foundations/f3-reading-ts-rust-for-cpp.html">f3 · 读 TS / Rust 的语法速览</a></li>
+      <li><a href="../concepts/02-agent-loop.html">02 · Agent Loop</a></li>
+      <li><a href="../deep-dives/q6-minimal-loop.html">Q6 · 最小 agent-loop</a></li>
+      </ul>
+    </div>
+
+  <div class="foot">
+    源码分析基于 <a href="https://github.com/Rito-w/ClaudeCode">Rito-w/ClaudeCode</a>（从 npm 包 source map 还原的 TS 源码树，非官方）与 <a href="https://github.com/openai/codex">openai/codex</a>。行号基于当前 checkout。
+  </div>
+
+</div>
+</body>
+</html>

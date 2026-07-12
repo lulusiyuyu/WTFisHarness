@@ -1,0 +1,1266 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>上下文是怎么塞进 LLM 的？ · WTFisHarness</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<div class="wrap">
+
+  <nav class="nav">
+    <a href="../index.html" class="home">WTFisHarness</a>
+    <a href="../index.html#foundations">前置知识</a>
+    <a href="../index.html#concepts">九大组件</a>
+    <a href="../index.html#deep">专项深挖</a>
+    <a href="../graph.html">关系图</a>
+    <span class="spacer"></span>
+    <a href="https://github.com/Rito-w/ClaudeCode">ClaudeCode</a>
+    <a href="https://github.com/openai/codex">Codex</a>
+  </nav>
+
+  <div class="crumb"><a href="../index.html#deep">专项深挖</a> / q1 · context-assembly</div>
+
+  <h1>上下文是怎么塞进 LLM 的？</h1>
+  <p class="lede">一次真实请求发出去的时候：system prompt 在哪、项目指令在哪、历史消息怎么排、工具结果以什么 role 回填、图片怎么编码？这一页把 ClaudeCode 和 Codex 的请求体逐字段拆开，给确切的常量值和源码行号。</p>
+
+  <div class="note">
+    <strong>这一页不要求任何 agent 开发经验，也不要求先会 TypeScript 或 Rust。</strong>凡是陌生的记号，出现时就地翻译。<br><br>
+    下面两节是<strong>热身</strong>：先认识本页的两个主角，再用一个具体的请求例子，把 <code>messages</code> / <code>role</code> / <code>tool_use</code> / <code>tool_result</code> / <code>token</code> 这几个词<strong>一次性摆出来</strong>——不是列一堆定义去背，而是在一个看得懂的例子里跟它们照个面。热身完再进源码。<br><br>
+    <strong>这一页很长，不必一口气读完。</strong>它天然分成两半：<strong>热身 + ClaudeCode（TypeScript）</strong>是第一半，<strong>Codex（Rust）</strong>是第二半，后一半信息密度明显更高。分两次读完全不影响理解——Codex 那半虽然会回头对照 ClaudeCode，但对照的点都会当场说清楚。<br><br>
+    想要更系统的地基，随时可以拐去<a href="../index.html#foundations">前置知识</a>那四页；但<strong>不看也能读下去</strong>，该解释的正文里都会当场解释。
+  </div>
+
+  <h2>先认识两个主角</h2>
+
+  <p>本页从头到尾在对照两个东西。它们不是什么抽象概念，就是两个你能装到自己机器上、在终端里用的<strong>真实工具</strong>：</p>
+
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode</span></h4>
+      <p>Anthropic 官方的<strong>命令行编程助手</strong>。你在终端里敲一句"把这个函数改成异步的"，它自己去读你的文件、改代码、跑测试、跑 git。它的自我介绍就写在源码常量里：<code>"You are Claude Code, Anthropic's official CLI for Claude."</code><span class="src">src/constants/system.ts:10</span></p>
+      <p>用 <strong>TypeScript</strong> 写，跑在 <strong>Node.js</strong> 上。（这两个词各花一句话：<strong>Node.js</strong> 是一个"把 JavaScript 从浏览器里请出来、当普通程序跑在你机器上"的运行时——它给 JS 补上了读写文件、开子进程、连网络这些系统能力。一个 C/C++ 程序编译完就是一个能直接跑的可执行文件；JS 本来只能寄生在网页里，Node 就是给它套上的那层壳。<strong>TypeScript</strong> 则是"加了静态类型标注的 JavaScript"，编译后又变回普通 JS 交给 Node 执行——类型只在编译期存在，运行时一点不剩。）我们读的这份源码是公开在 GitHub 上的 <a href="https://github.com/Rito-w/ClaudeCode">Rito-w/ClaudeCode</a>。它跟 Anthropic 的 <strong>Messages API</strong> 说话。</p>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex</span></h4>
+      <p>OpenAI 的<strong>开源命令行编程助手</strong>，干的是同一类活。它的自我介绍同样写在 prompt 第一行：<code>"You are a coding agent running in the Codex CLI, a terminal-based coding assistant. Codex CLI is an open source project led by OpenAI."</code><span class="src">codex-rs/models-manager/prompt.md:1</span></p>
+      <p>用 <strong>Rust</strong> 写，仓库是 <a href="https://github.com/openai/codex">openai/codex</a>。它跟 OpenAI 的 <strong>Responses API</strong> 说话。</p>
+    </div>
+  </div>
+
+  <p>划重点：<strong>它们是同一类产品的两种实现</strong>——都是"住在终端里、能读写你代码的 AI 助手"。正因为要解决的问题几乎一模一样，它们的差异才有意思：凡是两家做法不同的地方，要么是<strong>协议逼的</strong>，要么是<strong>取舍不同</strong>。这一页干的事，就是把这些不同一条条摊开、指到源码行号上。</p>
+
+  <p>（想先看它们各自的整体架构长什么样——ClaudeCode 一条主链 vs Codex 上百个模块——去 <a href="../foundations/f4-two-architectures.html">前置4 · 两个项目的架构地图</a>。本页只聚焦一件事：<strong>一次请求是怎么拼出来的</strong>。）</p>
+
+  <h2>热身：一次请求到底长什么样</h2>
+
+  <p>在拆源码之前，我们先把"发给模型的东西"完整看一遍。这一节没有源码，只有一个我编的、但格式完全真实的例子。你把它看懂了，本页后面所有术语就都有地方挂了。</p>
+
+  <p>场景：你对 ClaudeCode 说<strong>「帮我看看 main.cpp 里的 foo 函数」</strong>。它发给 Anthropic 服务器的，是这样一坨 JSON：</p>
+
+  <pre><code>POST /v1/messages
+{
+  "model": "claude-...",
+
+  "system": [                                  // ← 第一块：给模型的"岗位说明书"
+    { "type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude." },
+    { "type": "text", "text": "# Tone and style\n简洁作答，别废话……（下略几千字）" }
+  ],
+
+  "tools": [                                   // ← 第二块：它手上有哪些工具
+    { "name": "Read",
+      "description": "读取一个文件的内容",
+      "input_schema": { "type": "object",
+                        "properties": { "file_path": { "type": "string" } },
+                        "required": ["file_path"] } },
+    { "name": "Bash", "description": "执行一条 shell 命令", "input_schema": { ... } }
+  ],
+
+  "messages": [                                // ← 第三块：到目前为止聊过的所有话
+    { "role": "user",
+      "content": "帮我看看 main.cpp 里的 foo 函数" },
+
+    { "role": "assistant",                     // 模型上一轮的回复
+      "content": [ { "type": "tool_use",       //   它说：我想调 Read 这个工具
+                     "id": "toolu_01A",
+                     "name": "Read",
+                     "input": { "file_path": "main.cpp" } } ] },
+
+    { "role": "user",                          // ← 注意！这条不是人打的
+      "content": [ { "type": "tool_result",    //   是程序把工具跑出来的结果塞回去
+                     "tool_use_id": "toolu_01A",
+                     "content": "int foo() { return 42; }" } ] }
+  ]
+}</code></pre>
+
+  <p>就这么三块：<strong>system（它是谁、该怎么干活）+ tools（它能用什么）+ messages（聊天记录）</strong>。整页后面所有内容，都是在讲"哪份信息该进这三块里的哪一块"。</p>
+
+  <p>现在把关键的几个词，就着这个例子说清楚：</p>
+
+  <ul>
+    <li><strong><code>messages</code> 数组和 <code>role</code></strong>——聊天记录是一个数组，每条消息头上戴一个 <code>role</code> 标签，说明"这话是谁说的"。Anthropic 只认两种：<code>user</code>（你）和 <code>assistant</code>（模型）。至于"岗位说明书"，它不在 messages 里，而是单独占一个 <code>system</code> 字段。</li>
+
+    <li><strong><code>tool_use</code> / <code>tool_result</code>——这是全篇最重要的一组词，务必看懂。</strong>上面第 2 条消息里，模型<strong>并没有真的读到文件</strong>。它做不到，它连你的硬盘在哪都不知道。它只是<strong>吐出一段 JSON，说「我想调用 Read，参数是 main.cpp」</strong>——这就是 <code>tool_use</code>，是一个<strong>请求</strong>，一个<strong>意图</strong>。<br>
+    真正跑去 <code>open("main.cpp")</code> 的，是 harness——也就是运行在你机器上的那个程序。它读完文件，把内容包成一条 <code>tool_result</code>，<strong>假扮成一条 user 消息</strong>塞回数组里，然后<strong>把整个数组重新发一遍</strong>。<br>
+    这就是所谓「<strong>模型只产生意图，不产生效果</strong>」——它想干什么都行，手是别人的。（这个"闸门"思想是整个 harness 的地基，<a href="../foundations/f1-what-is-agent-harness.html">前置1</a> 专门讲它。）</li>
+
+    <li><strong>模型没有记忆</strong>——注意上面那句"<strong>把整个数组重新发一遍</strong>"。这不是笔误。每次调用 API 都是一次<strong>纯函数</strong>调用：文本进，文本出，然后模型<strong>彻底忘掉这次交互</strong>。它不是一个常驻进程，也不是一个 <code>new</code> 出来之后状态就一直挂在那儿的对象。所以第三轮请求要带上第一、二轮的全部内容——历史是<strong>客户端</strong>攒着、每次重发的。</li>
+
+    <li><strong><code>token</code> 和 <code>context window</code></strong>——模型不按"字"算账，按 token 算（大致是一个词或半个词，中文约一字一到二 token）。你每次重发的整个数组，都要按 token <strong>重新收一遍钱</strong>。而且模型一次能吞下的 token 有上限，这个上限叫 <strong>context window</strong>（上下文窗口）。<br>
+    把这两条放一起，你立刻能推出本页的两条暗线：<strong>（1）历史越长越贵</strong>，所以后面会看到各种"删图片、砍工具结果"的脏活；<strong>（2）每次重发的开头那一大段几乎一模一样</strong>，所以两家 API 都提供了<strong>缓存</strong>——让服务端把不变的前缀存下来，下次别重算。这笔账后面会反复出现。</li>
+
+    <li><strong><code>schema</code></strong>（读作"斯KEE-ma"）——上面 <code>tools</code> 里那个 <code>input_schema</code>。它就是"这个工具怎么用"的结构化描述：叫什么名、干什么、要哪些参数、什么类型、哪些必填。<strong>一份 tool schema 约等于一个函数的声明</strong>——函数名 + 参数类型表 + 一句 doc 注释——只不过写成 JSON，连同请求一起发给模型看。模型靠读它，才知道自己手上有哪些"函数"可以请求调用。</li>
+  </ul>
+
+  <div class="note">
+    <strong>热身完毕。</strong>上面这些词，本页后面会当成常识直接用。真忘了就翻回来看这个例子，或者去 <a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 怎么被调用</a>——那一页把这套东西讲得更细（还包括 streaming、stop_reason 等本页用不到的）。<br><br>
+    还有一句：下面会出现 <strong>TypeScript 和 Rust</strong> 代码。不必先去学这两门语言——每段代码都会先用大白话说清「这段在干什么」，再把陌生的记号一个个拆开、翻成人话。想系统对照，可以扫一眼 <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · TS / Rust 语法速览</a>。
+  </div>
+
+  <h2>为什么会有「组装」这回事</h2>
+
+  <p>热身里那个例子是我手写的。真实世界里，这坨 JSON 是<strong>每敲一句话就要现造一次</strong>的。</p>
+
+  <p>因为模型没记忆（上面刚说过），所以你每问一句"帮我把这个函数改成异步的"，harness 都得在几十毫秒内重新回答一遍这些问题：这个 agent 是谁、该怎么干活（<strong>system prompt</strong>，就是热身例子里 <code>system</code> 字段那份岗位说明书）？它手上有哪些工具、每个怎么用（tools）？用户在哪个目录、这是不是 git 仓库、当前分支是什么（环境上下文）？这个项目有没有特殊规矩，比如"不许用 npm，只能用 pnpm"（<strong>项目指令</strong>——就是仓库根目录那份写给 agent 看的须知文件，类似你给新同事留的 README；ClaudeCode 管它叫 <code>CLAUDE.md</code>，Codex 叫 <code>AGENTS.md</code>）？之前聊了什么、工具跑出了什么（历史消息）？</p>
+
+  <p>这些东西<strong>不是拼成一个大字符串灌进去的</strong>。请求体是有结构的，每类信息该落在哪个字段、能不能被缓存、以什么 role 出现，都有讲究——讲究到能直接影响你的账单。这一整套"谁进哪个字段"的决策，就是所谓的<strong>上下文工程</strong>。这一页就拆它。</p>
+
+  <div class="key">
+    <span class="l">核心结论</span>
+    上下文被拆成三类——<strong>system prompt、会话消息、工具结果</strong>——按两家各自的 API 契约塞进不同字段。决定「谁进 system、谁进 user、能否缓存」的往往不是设计品味，而是协议本身：<span class="tag tag-cc">ClaudeCode</span> 走 Anthropic Messages API（<code>system[] + messages[] + tools[]</code>），<span class="tag tag-cx">Codex</span> 走 OpenAI Responses API（<code>instructions(String) + input[] + tools[]</code>）。但两家在一件事上达成了同一个共识：<strong>项目指令 CLAUDE.md / AGENTS.md 都不进 system，而是当作 user 消息注入</strong>——原因和"缓存"有关。两家 API 都支持 <em>prompt caching</em>（提示词缓存）：请求开头那段每回都一模一样的前缀，可以让服务端缓存下来，下次同样的前缀直接命中、不必重算，既省钱又省时间。而项目指令随仓库随时在改，一旦塞进本该稳定的 system 前缀里，前缀天天变、缓存也就天天白建——等于把这份红利亲手扔掉。所以两家都把它挪出 system、放进后面会变的部分。
+  </div>
+
+  <h2>一次请求 = 三块</h2>
+
+  <p>先看顶层骨架。两个项目发出的请求体都可以归约成热身里那同样的三块——系统指令、会话历史、工具清单——但装它们的字段名和数据形态完全不同，这个差异会一路传导到后面每一个细节。</p>
+
+  <figure>
+    <svg viewBox="0 0 760 215" role="img" aria-label="两种 API 协议的请求体骨架对照">
+      <g>
+        <text class="lbl-cc mono" x="180" y="22" text-anchor="middle">ClaudeCode · Anthropic Messages API</text>
+        <rect class="box-cc" x="30" y="38" width="300" height="40" rx="6"/>
+        <text class="lbl-cc" x="180" y="63" text-anchor="middle">system: TextBlockParam[]</text>
+        <rect class="box" x="30" y="90" width="300" height="40" rx="6"/>
+        <text class="lbl" x="180" y="115" text-anchor="middle">messages: MessageParam[]</text>
+        <rect class="box" x="30" y="142" width="300" height="40" rx="6"/>
+        <text class="lbl" x="180" y="167" text-anchor="middle">tools: [ … ]</text>
+        <text class="cap" x="180" y="203" text-anchor="middle">system = 数组，每块可挂 cache_control</text>
+      </g>
+      <g>
+        <text class="lbl-cx mono" x="580" y="22" text-anchor="middle">Codex · OpenAI Responses API</text>
+        <rect class="box-cx" x="430" y="38" width="300" height="40" rx="6"/>
+        <text class="lbl-cx" x="580" y="63" text-anchor="middle">instructions: String</text>
+        <rect class="box" x="430" y="90" width="300" height="40" rx="6"/>
+        <text class="lbl" x="580" y="115" text-anchor="middle">input: Vec&lt;ResponseItem&gt;</text>
+        <rect class="box" x="430" y="142" width="300" height="40" rx="6"/>
+        <text class="lbl" x="580" y="167" text-anchor="middle">tools: [ … ]</text>
+        <text class="cap" x="580" y="203" text-anchor="middle">system = 一整个 instructions 字符串</text>
+      </g>
+    </svg>
+    <figcaption>同样三块，两种装法。彩色块就是 system prompt 的落点——一个是可分块的数组，一个是顶层字符串。图里 ClaudeCode 那侧写的 <code>cache_control</code>，是可以挂在每一小块文本上的一个"这段请缓存"标记（就是热身里说的那笔缓存账，几屏之后会正式展开）；Codex 那侧没有这种客户端标记，缓存整个交给服务端。这里看不懂 <code>cache_control</code> 没关系，先跳过。</figcaption>
+  </figure>
+
+  <h2><span class="tag tag-cc">ClaudeCode</span> 怎么塞</h2>
+
+  <p>请求体在一个叫 <code>paramsFromContext</code> 的内部函数里拼出来——名字直译就是「从上下文造出请求参数」。它返回一个普通的 JS 对象（可以当成一个临时拼出来的 struct），三个主字段正好对应上面那张图，也正好对应热身例子里那三块：</p>
+
+  <pre><code>return {
+  model: normalizeModelStringForAPI(options.model),
+  messages: addCacheBreakpoints(          // ← 历史消息（含工具结果、图片）
+    messagesForAPI, enablePromptCaching, options.querySource, ...,
+  ),
+  system,                                 // ← system prompt（TextBlockParam[]）
+  tools: allTools,                        // ← toolSchemas + extraToolSchemas
+  tool_choice: options.toolChoice,
+  metadata: getAPIMetadata(),
+  max_tokens: maxOutputTokens,
+  thinking,
+  ...
+}</code></pre>
+  <span class="src">src/services/api/claude.ts:1699-1728</span>
+
+  <p><strong>这段在干什么</strong>：把一次请求需要的所有字段填进一个对象，返回出去，交给 HTTP 层发走。<strong>记号拆解</strong>：这就是在原地写出一个对象再返回，等价于把一个结构体的字段逐个填好、然后 return。<code>messages: addCacheBreakpoints(...)</code> 是给 <code>messages</code> 字段赋一个函数返回值；<code>system</code> 单独写一个名字是 TS 的简写，等于 <code>system: system</code>（用同名局部变量去填同名字段）。上面用 <code>...</code> 省掉的部分里有若干 <code>...(条件 &amp;&amp; { 字段 })</code> 写法，意思是「条件成立才塞进这个字段」——相当于 <code>if (cond) req.field = ...;</code>。</p>
+
+  <p><strong>顺手把 <code>querySource</code> 这个参数认掉</strong>（就是上面 <code>addCacheBreakpoints(…, options.querySource, …)</code> 里那个），它后面还会反复冒出来。它是一张「<strong>这次请求是从哪个入口发起的</strong>」的来源标签：是用户在终端里正常问的一句话？是后台偷偷派生出去、顺手给会话起个标题的那种支线请求？还是某个子 agent 发的？——不同入口发出的请求，前缀本来就长得不一样，那么"这段该不该写进缓存、能写到多大范围"就得看它。所以 <code>querySource</code> <strong>不发给模型</strong>，它纯粹是客户端内部拿来做缓存决策的一个标记。几屏之后 <code>getCacheControl({ scope, querySource })</code> 里的那个参数，还是它。</p>
+
+  <p>注释里的 <code>toolSchemas</code>，就是热身里说的那批"工具声明清单"（schema = 工具的函数声明）。<code>extraToolSchemas</code> 是额外挂上来的工具声明。这份声明具体怎么生成、怎么发到线上，是另一页的题目：<a href="../deep-dives/q2-tool-schema-wire.html">q2 · tool-schema-wire</a>。本页只管"它占了请求体的一个字段"。</p>
+
+  <p>关键一点：<code>system</code> <strong>是一个 <code>TextBlockParam[]</code> 数组，不是一整个字符串</strong>。<code>TextBlockParam</code> 就是「一块文本」的类型——每个元素形如 <code>{ type:'text', text:'…', cache_control?:… }</code>。（注意 <code>cache_control?:</code> 里字段名后面那个问号——在 TS 里，字段名后加一个 <code>?</code> 表示"这个字段可有可无、可以不填"，它跟三目运算符 <code>a ? b : c</code> 没有半点关系，就是个"可选字段"标记：这个 struct 里可以带上这个成员，也可以压根没有它——拿到一个块，你不能假定 <code>cache_control</code> 一定在。）为什么要拆成一块块？为了给不同段落挂不同的 <code>cache_control</code>（缓存标记，告诉 Anthropic「这一段前缀你可以缓存复用，别每次重算」）。这个「数组化」是理解 ClaudeCode 后面所有复杂度的钥匙。</p>
+
+  <h3>System prompt：分段数组 + 缓存边界</h3>
+
+  <p><code>getSystemPrompt()</code> 返回 <code>Promise&lt;string[]&gt;</code>。<code>Promise&lt;T&gt;</code> 是<strong>一张欠条</strong>：函数不当场把结果给你，而是先返回一个"将来会有一个 T"的凭证，等真算完了才兑现。这里的 <code>T</code> 是 <code>string[]</code>——一个字符串列表（≈ <code>std::vector&lt;std::string&gt;</code>）。数组的每个元素是一「段」system 文本，顺序是固定的：</p>
+
+  <pre><code>return [
+  // --- 静态内容（可跨 org 缓存）---
+  getSimpleIntroSection(outputStyleConfig),   // "You are an interactive agent..."
+  getSimpleSystemSection(),                    // # System
+  ...getSimpleDoingTasksSection(),             // # Doing tasks（唯一带 ... 的一项：它返回多段）
+  getActionsSection(),                         // # Executing actions with care
+  getUsingYourToolsSection(enabledTools),      // # Using your tools
+  getSimpleToneAndStyleSection(),              // # Tone and style
+  getOutputEfficiencySection(),                // # Output efficiency
+  // === 缓存边界标记 ===
+  ...(shouldUseGlobalCacheScope() ? [SYSTEM_PROMPT_DYNAMIC_BOUNDARY] : []),
+  // --- 动态内容（每会话/每轮可变）---
+  ...resolvedDynamicSections,   // session_guidance / memory / env_info_simple /
+                                // output_style / mcp_instructions / scratchpad / ...
+].filter(s =&gt; s !== null)</code></pre>
+  <span class="src">src/constants/prompts.ts:560-576</span>
+
+  <p><strong>这段在干什么</strong>：按固定顺序把一串文本段攒进一个数组，中间插一个哨兵，末尾清掉空段。<strong>记号拆解</strong>：<code>...(cond ? [X] : [])</code> 是「条件成立就摊进一个 X，否则摊进空数组」——<code>...</code>（展开运算符）把一个数组的元素铺进外层数组，整句约等于 <code>if (cond) v.push_back(X);</code>；结尾的 <code>.filter(s =&gt; s !== null)</code> 把值为 <code>null</code> 的段全删掉。其中 <code>s =&gt; …</code> 是<strong>就地写出来的一个匿名小函数</strong>：箭头左边是参数，右边是返回值——<code>.filter</code> 拿它挨个问每个元素"你留不留"。整句就是"把数组里的空元素全部滤掉"。</p>
+
+  <p><strong>第一行那个参数别被绊住</strong>：<code>getSimpleIntroSection(outputStyleConfig)</code> 里的 <code>outputStyleConfig</code>，是<strong>「用户给 agent 挑的回答风格」那份配置</strong>——简洁、讲解式、等等，用户可以选一种。传给开场白，是为了让这段自我介绍按选中的风格来措辞。（它对应的动态段就叫 <code>output_style</code>，下面那份动态段列表里还会正式露一面；这里知道"它是一份风格配置"就够往下读了。）</p>
+
+  <p>顺手解决一个容易看花眼的地方：<code>...getSimpleDoingTasksSection()</code> 前面这三个点，也是<strong>展开运算符</strong>，不是"此处省略了代码"的意思。数组里绝大多数项返回的是"一段"文本（直接占一格），唯独 <code>getSimpleDoingTasksSection()</code> 和末尾的 <code>resolvedDynamicSections</code> 返回的是"好几段"，所以要用 <code>...</code> 把它们拆开、平摊进外层数组。这个数组里<strong>没有任何"代码被省略"的省略号</strong>——每一项都实打实写着。（本页正文里我自己用来表示"省略了代码"的省略号，都会写在中文句子里、不出现在代码块内，别跟它混了。）</p>
+
+  <p>最后那行注释一口气甩出六个动态段的名字，看着唬人。<strong>它们一个都不用背</strong>——真正要记的只有一句话：<strong>这六段的共同点是「会变」</strong>（跟当前这个会话、这台机器、这个用户绑在一起），所以才被统统排在边界桩<strong>之后</strong>。不过既然点了名，就一句话一个交代清楚，免得往后一直悬着：</p>
+
+  <ul>
+    <li><code>session_guidance</code>——针对<strong>当前这一次会话</strong>的临时指导语。比如从某个特定模式/入口启动时，额外追一段"这次你该怎么干活"的说明；换个会话就未必还有这段。</li>
+    <li><code>memory</code>——agent 的<strong>跨会话笔记</strong>：把该长期记住的事写进文件，下次开新会话再带回来，类似给自己留的备忘录。</li>
+    <li><code>env_info_simple</code>——<strong>环境信息</strong>：当前工作目录、是不是 git 仓库、操作系统、shell……（下面有一整节专讲它。）</li>
+    <li><code>output_style</code>——<strong>输出风格</strong>：用户可以给 agent 挑一种回答风格（简洁 / 讲解式 / 等等），选中的那一种会渲染成一段说明拼进 system。</li>
+    <li><code>mcp_instructions</code>——<strong>外接工具的用法说明</strong>。<strong>MCP</strong> 是 <em>Model Context Protocol</em>（模型上下文协议）的缩写：一套开放协议，让 agent 能挂接"外部工具和数据源"——比如让模型能读你的数据库、调你公司内部的某个 API。可以把它类比成给 agent 装的一种"标准化插件口"。这一段就是把这些外接能力的用法说明拼进 system。（<strong>记住 MCP 这个词，两屏之后讲 Chrome 工具时马上要用。</strong>）</li>
+    <li><code>scratchpad</code>——<strong>草稿区</strong>：长任务里 agent 给自己记的临时待办和中间结论，下一轮再拼成一段文本回灌给它自己看（它没记忆，忘了？回热身）。</li>
+  </ul>
+
+  <p>看出规律没有：<strong>凡是"这次会话才有、下次可能就变"的东西，一律往后排。</strong>为什么必须往后排，下一段的哨兵就是答案。</p>
+
+  <p>那个哨兵是全场最重要的常量：</p>
+
+  <pre><code>SYSTEM_PROMPT_DYNAMIC_BOUNDARY = '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__'</code></pre>
+  <span class="src">src/constants/prompts.ts:114</span>
+
+  <p>它就是一个特殊字符串，起「分界桩」的作用：把「跨用户可缓存的静态前缀」和「跟当前会话相关、会变的动态尾部」切开。后面真正生成请求时，程序会找到这根桩，桩之前的内容标成可缓存、桩之后的标成不可缓存。源码注释明确警告：改这个 marker 必须同步改 <code>utils/api.ts</code> 的 <code>splitSysPromptPrefix</code> 和 <code>claude.ts</code> 的 <code>buildSystemPromptBlocks</code>——因为这仨是靠这根字符串桩对暗号的。<span class="src">prompts.ts:105-113</span></p>
+
+  <p>intro 段的原文（system 数组的第一段主体，直接发给模型的英文）：</p>
+
+  <pre><code>You are an interactive agent that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.
+
+&lt;CYBER_RISK_INSTRUCTION&gt;
+IMPORTANT: You must NEVER generate or guess URLs for the user unless you are confident that the URLs are for helping the user with programming. You may use URLs provided by the user in their messages or local files.</code></pre>
+  <span class="src">src/constants/prompts.ts:179-183</span>
+
+  <h3>身份前缀：独立的可缓存块</h3>
+
+  <p>数组交给 API 前，还会在<strong>最前面</strong>插两块——attribution header（计费/归因头，一段自我标识文本）和身份前缀。</p>
+
+  <p>但在贴这段代码之前，先把里面会冒出来的<strong>两个陌生词各花 30 秒定义清楚</strong>——<code>advisor</code> 和 <code>Chrome</code>。不然你读到那两行会一脸问号，还得往后翻好几屏才找得到答案。</p>
+
+  <div class="note">
+    <strong>advisor（顾问模型）是什么？</strong><br>
+    一个<strong>从旁出主意的、更强的模型</strong>。ClaudeCode 可以配一个 <code>advisorModel</code>，配了之后，主模型的工具清单里就多出一个叫 <code>advisor</code> 的工具。它的用法说明（<code>ADVISOR_TOOL_INSTRUCTIONS</code>）原文第一句就说得很清楚：
+    <pre><code># Advisor Tool
+
+You have access to an `advisor` tool backed by a stronger reviewer model. It takes NO parameters -- when you call it, your entire conversation history is automatically forwarded. The advisor sees the task, every tool call you've made, every result you've seen.
+
+Call advisor BEFORE substantive work -- before writing code, before committing to an interpretation, before building on an assumption.</code></pre>
+    <span class="src">src/utils/advisor.ts:130-134</span>
+    翻成大白话：<strong>「你手上有个『师父』可以问。这个工具不用传参数——你一调它，你的整段对话记录会自动转发过去。动手写代码之前、拿不准之前、卡住之前，先问问它。」</strong><br><br>
+    两个补充：<strong>（一）</strong>advisor 是 <strong>Anthropic 服务端托管</strong>的工具——不在你机器上跑，是对面执行完把结论给你。但它照样得以 schema 形式列进 <code>tools</code> 数组，模型才知道有这个能力（<code>{ type: 'advisor_20260301', name: 'advisor', model: advisorModel }</code><span class="src">claude.ts:1385-1394</span>）。<strong>（二）</strong>只有配了 <code>advisorModel</code> 才有这回事，所以那段说明是<strong>条件注入</strong>的——这正是下面代码里 <code>advisorModel ? [...] : []</code> 的由来。它产生的内容块之后还要被清理掉，几屏后的「四道清洗」会再见到它。
+  </div>
+
+  <div class="note">
+    <strong>Chrome 是什么？</strong><br>
+    就是<strong>浏览器 Chrome</strong>——ClaudeCode 有一套「Claude in Chrome」的能力：让 agent 去<strong>驱动你的浏览器</strong>（开标签页、点页面、读页面内容）。这些浏览器工具是以 <strong>MCP 工具</strong>的形式挂进来的（还记得刚才说的 MCP「标准化插件口」吗），名字长这样：<code>mcp__claude-in-chrome__tabs_context_mcp</code>。<br><br>
+    那 <code>CHROME_TOOL_SEARCH_INSTRUCTIONS</code> 又是什么？是一段<strong>写给模型看的使用须知</strong>，原文：
+    <pre><code>**IMPORTANT: Before using any chrome browser tools, you MUST first load them using ToolSearch.**
+
+Chrome browser tools are MCP tools that require loading before use. Before calling any mcp__claude-in-chrome__* tool:
+1. Use ToolSearch with `select:mcp__claude-in-chrome__&lt;tool_name&gt;` to load the specific tool
+2. Then call the tool</code></pre>
+    <span class="src">src/utils/claudeInChrome/prompt.ts:53-61</span>
+    大白话：<strong>「这些浏览器工具没有一开始就摆在你的 tools 数组里。你得先用 ToolSearch 这个工具把它们『加载』出来，再调。」</strong>为什么要这么绕？因为工具的 schema 也是要占 token 的——工具一多，光工具声明就能吃掉一大块 context window。所以罕用的工具<strong>按需加载</strong>，别一上来就全塞进去。<br><br>
+    什么时候注入这段说明？看条件（<code>useToolSearch</code> 开着 + 当前确实挂了 chrome 工具 + 没启用 MCP 指令增量模式）：
+    <pre><code>const hasChromeTools = filteredTools.some(t =&gt;
+  isToolFromMcpServer(t.name, CLAUDE_IN_CHROME_MCP_SERVER_NAME),
+)
+const injectChromeHere =
+  useToolSearch &amp;&amp; hasChromeTools &amp;&amp; !isMcpInstructionsDeltaEnabled()</code></pre>
+    <span class="src">src/services/api/claude.ts:1350-1356</span>
+    <strong>记号拆解</strong>：<code>.some(判定)</code> 是个数组方法——<strong>只要数组里<em>存在任意一个</em>元素让判定成立，它就返回 <code>true</code>；一个都没有，才返回 <code>false</code></strong>。摊开写就是一个循环：挨个看，碰到第一个满足条件的就 <code>return true</code>，一路走到头都没碰到，才 <code>return false</code>。这里的判定是「这个工具是不是来自 claude-in-chrome 那个 MCP 服务器」，所以整句读作：<strong>当前工具清单里<em>存不存在</em>浏览器工具</strong>——存在就为真，这也正是变量名 <code>hasChromeTools</code> 的由来。<code>t =&gt; …</code> 还是前面见过的那种匿名小函数。<br><br>
+    <strong>而这行代码上面那句注释，一针见血地点出了本页的暗线</strong>——<code>// busts the prompt cache when chrome connects late.</code>（「浏览器要是中途才连上，这段就会击穿 prompt 缓存。」）想想为什么：这段说明是插进 <strong>system 前缀</strong>的。你聊到一半才把 Chrome 连上，前缀凭空多出一段 → 前缀变了 → 之前建的缓存<strong>当场作废</strong>，整个前缀得重算重付钱。<strong>连"要不要加一段说明书"这种小事，都得先算一遍缓存的账。</strong>这就是下面所有复杂度的来源。
+  </div>
+
+  <p>好，现在这两个词都认识了，再看代码就没有拦路虎了：</p>
+
+  <pre><code>systemPrompt = asSystemPrompt([
+  getAttributionHeader(fingerprint),   // "x-anthropic-billing-header: cc_version=...; cc_entrypoint=..."
+  getCLISyspromptPrefix({ isNonInteractive, hasAppendSystemPrompt }),  // "You are Claude Code, ..."
+  ...systemPrompt,
+  ...(advisorModel ? [ADVISOR_TOOL_INSTRUCTIONS] : []),        // 配了顾问模型 → 加一段顾问用法
+  ...(injectChromeHere ? [CHROME_TOOL_SEARCH_INSTRUCTIONS] : []),  // 挂了浏览器工具 → 加一段浏览器用法
+].filter(Boolean))</code></pre>
+  <span class="src">src/services/api/claude.ts:1358-1369</span>
+
+  <p><strong>这段在干什么</strong>：造一个新数组，把两块前缀放最前，再把原来那一大串段落原地摊进中间，最后按开关追加那两段可选指令（顾问 / 浏览器）。<strong>记号拆解</strong>：<code>...systemPrompt</code> 还是展开运算符；<code>...(cond ? [X] : [])</code> 是上面见过的「条件成立才摊一段进去」；<code>.filter(Boolean)</code> 里把内置的 <code>Boolean</code> 函数直接当判定用，效果是「删掉所有假值（<code>null</code> / 空串 / <code>false</code>）」——约等于过滤掉空元素。重点是：身份前缀被<strong>拼在最前、独立成块</strong>，这样它能单独享受缓存。</p>
+
+  <p><strong>顺手把第一行里的 <code>fingerprint</code>（指纹）认掉</strong>，这个词后面还会再出现一次。所谓"指纹"，就是<strong>一串要等程序真的跑起来才拼得出的客户端标识</strong>；<code>getAttributionHeader(fingerprint)</code> 把它渲染成 system 数组最前面那一小块自我标识文本。装的是什么内容，代码注释里那行已经给出样子了——<code>cc_version</code>（这次跑的是哪个版本的 CLI）、<code>cc_entrypoint</code>（从哪个入口启动的）这一类字段，拼成一行 <code>x-anthropic-billing-header: …</code>。它的用途是<strong>计费归因</strong>：让服务端知道这笔账该记在哪个客户端、哪个入口头上，跟"教模型怎么干活"没有半点关系。</p>
+
+  <p>记住它的一个性质就行：<strong>它的值是运行时才填的，换个版本、换个入口就变。</strong>这条性质直接决定了它的命运——它必须<strong>单独切成一块、并且永不缓存</strong>（下一段就会看到它的 <code>cacheScope</code> 是 <code>null</code>）。道理还是那笔缓存账：这几十个字节要是混进后面那块稳定前缀里，前缀就跟着一起变，那块本该跨用户复用的缓存也就白建了。<strong>把会变的字节隔离出去，是这一整节所有切块动作的唯一动机。</strong></p>
+
+  <p>身份前缀（<code>getCLISyspromptPrefix</code> 的产物）有三种确切取值：</p>
+
+  <pre><code>DEFAULT_PREFIX = "You are Claude Code, Anthropic's official CLI for Claude."
+AGENT_SDK_PREFIX = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+// 第三种：AGENT_SDK_CLAUDE_CODE_PRESET_PREFIX（非交互 + append prompt 时用）</code></pre>
+  <span class="src">src/constants/system.ts:10-12 · 选择逻辑 system.ts:30-46</span>
+
+  <p><strong>那"非交互 + append prompt"到底是个什么场景？</strong>——这两个词就是上面调用时传进去的那两个布尔量（<code>getCLISyspromptPrefix({ isNonInteractive, hasAppendSystemPrompt })</code>），名字直译即含义，但值得摊开说，因为它们决定了 agent 对外的"自我介绍"是哪一句：</p>
+
+  <ul>
+    <li><strong><code>isNonInteractive</code>（非交互）</strong>——不是人坐在终端里一问一答，而是<strong>一把梭跑完就退出</strong>的用法：把任务当命令行参数直接丢进去，或者在 CI 脚本、别的程序里把它当子进程拉起来。没有交互界面，中途也没人补话。</li>
+    <li><strong><code>hasAppendSystemPrompt</code>（追加了 system prompt）</strong>——调用方<strong>自己额外追加了一段 system prompt</strong>，也就是在官方那份说明书后面又贴了一段自己的规矩。</li>
+  </ul>
+
+  <p>两个条件同时成立，说明这多半不是"用户在用 Claude Code 这个 CLI"，而是"<strong>某个程序拿 Claude Code 当引擎、套了自己一层壳在批量跑任务</strong>"。这时候再自称"我是 Anthropic 官方的 CLI"就不合适了，于是换上第三种前缀。三句自我介绍谁上场，就靠这两个布尔量决定。</p>
+
+  <p>最后一步 <code>buildSystemPromptBlocks()</code> 把 <code>string[]</code> 翻译成 API 要的 <code>TextBlockParam[]</code>——也就是"从一串裸字符串，变成一串带缓存标记的文本块"：</p>
+
+  <pre><code>return splitSysPromptPrefix(systemPrompt, { skipGlobalCacheForSystemPrompt }).map(block =&gt; ({
+  type: 'text' as const,
+  text: block.text,
+  ...(enablePromptCaching &amp;&amp; block.cacheScope !== null &amp;&amp; {
+    cache_control: getCacheControl({ scope: block.cacheScope, querySource }),
+  }),
+}))</code></pre>
+  <span class="src">src/services/api/claude.ts:3213-3237 · 切段逻辑 src/utils/api.ts:411-434</span>
+
+  <p><strong>这段在干什么</strong>：先让 <code>splitSysPromptPrefix</code> 顺着前面那根边界桩把数组切成几段，每段带一个 <code>cacheScope</code>（"这段能缓存到多大范围"）；再把每段包成 <code>{type:'text', text, cache_control?}</code>。<strong>记号拆解</strong>：<code>.map(block =&gt; ({...}))</code> 是"对每个元素做一次变换、收集成一个新数组"——摊开写就是一个 for 循环：把每个元素算一遍，结果依次塞进一个新数组；箭头函数体外面那对括号 <code>({...})</code> 是必须的，否则 TS 会把花括号当成函数体而不是对象字面量。<code>type: 'text' as const</code> 里的 <code>as const</code> 是告诉类型系统"这个字面量就是 <code>'text'</code> 这个具体值，别放宽成任意 string"——有点像把它当成一个编译期常量，而不是一个普通的可变字符串。最后那句 <code>...(A &amp;&amp; B &amp;&amp; { cache_control: … })</code> 又是"条件成立才塞这个字段"。</p>
+
+  <p>切出来的三块是：attribution header 单独成块且<strong>不缓存</strong>（<code>cacheScope: null</code>——因为它含刚才说的那个运行时才填的 fingerprint，值随时会变，缓存它没意义）、CLI 身份前缀成块（<code>cacheScope: 'org'</code>，可跨整个组织复用）、其余段 join 成一块（同样 <code>'org'</code>）。<strong>cacheScope</strong> 这个词第一次出现，说白了就是"这段缓存能给谁复用"：<code>'org'</code> = 同一个组织下所有用户共享，<code>null</code> = 别缓存。</p>
+
+  <h3>env 进 system，git status 追加到 system 尾部</h3>
+
+  <p><code>computeSimpleEnvInfo()</code> 生成 <code># Environment</code> 段（当前工作目录 cwd / 是否 git 仓库 / Platform / Shell / OS Version / 模型说明 + 知识截止日期），作为一个叫 <code>env_info_simple</code> 的动态段进入 system 数组。<span class="src">src/constants/prompts.ts:651-710</span></p>
+
+  <p>git status 走的是另一条路：它被<strong>追加到 system prompt 的最末尾</strong>，而不是放进 user 消息：</p>
+
+  <pre><code>export function appendSystemContext(systemPrompt, context) {
+  return [
+    ...systemPrompt,
+    Object.entries(context).map(([key, value]) =&gt; `${key}: ${value}`).join('\n'),
+  ].filter(Boolean)
+}</code></pre>
+  <span class="src">src/utils/api.ts:437-447 · 调用点 query.ts:449-451</span>
+
+  <p><strong>这段在干什么</strong>：把 <code>context</code> 这个对象里的键值格式化成一行行 <code>key: value</code>，贴到 <code>systemPrompt</code> 数组的最后一格。<strong>记号拆解</strong>：<code>Object.entries(context)</code> 把一个对象（≈ 一个字典）拆成一串 <code>[键, 值]</code> 二元组，就像遍历一个 map 拿 pair；<code>.map(([key, value]) =&gt; …)</code> 里的 <code>[key, value]</code> 是<strong>解构</strong>：二元组一进来就被当场拆成 <code>key</code> 和 <code>value</code> 两个变量，省得后面一直写"第一个元素""第二个元素"；反引号里的 <code>${key}</code> 是把变量的值直接插进字符串（≈ 格式化拼串）；<code>.join('\n')</code> 用换行把它们串成一大段文本。</p>
+
+  <p>git status 文本形如「This is the git status at the start of the conversation…」，含 branch / main branch / git user / status / recent commits，其中 <code>git status --short</code> 有截断上限 <code>MAX_STATUS_CHARS = 2000</code>（字符）。<span class="src">src/context.ts:20 / 96-103</span></p>
+
+  <h3>CLAUDE.md：注入成「第一条 user 消息」</h3>
+
+  <p>这是最容易猜错的一点——<strong>CLAUDE.md 不在 system prompt 里</strong>。它由 <code>getUserContext()</code> 组装，再通过 <code>prependUserContext()</code> 塞成整个会话的第一条 user 消息，用 <code>&lt;system-reminder&gt;</code> 标签包裹、标记 <code>isMeta: true</code>（<strong>isMeta</strong> 是 ClaudeCode 内部给消息打的一个布尔标记，意思是「这条是系统注入的元信息，不是真人打的字」，UI 上不显示、统计时也不当成用户发言）：</p>
+
+  <pre><code>return [
+  createUserMessage({
+    content: `&lt;system-reminder&gt;
+As you answer the user's questions, you can use the following context:
+${Object.entries(context).map(([key, value]) =&gt; `# ${key}\n${value}`).join('\n')}
+
+      IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.
+&lt;/system-reminder&gt;`,
+    isMeta: true,
+  }),
+  ...messages,
+]</code></pre>
+  <span class="src">src/utils/api.ts:449-474 · 调用点 query.ts:660</span>
+
+  <p><strong>这段在干什么</strong>：造一条 user 消息，正文是把 <code>context</code> 各项渲染成 <code># 键\n值</code> 的 markdown 段，外面套一层 <code>&lt;system-reminder&gt;</code>；然后把真正的会话消息接在它后面。<strong>记号拆解</strong>：那对反引号 <code>`…`</code> 是模板字符串，可以直接换行、可以内嵌 <code>${表达式}</code>（换成 C++ 就得手动一段段拼字符串）；注意它是<strong>嵌套</strong>的——外层模板串里插了一个表达式，那个表达式内部又用了一层模板串。<code>...messages</code> 是展开。结果就是：<code>messages</code> 数组的第 0 条永远是这条注入的上下文，真人的第一句话排在它之后。</p>
+
+  <div class="note">
+    <strong>把它渲染出来，实际长这样。</strong>上面那段代码跑完，会话 <code>messages[0]</code> 这条 user 消息的正文就是一整段纯文本：
+    <pre><code>&lt;system-reminder&gt;
+As you answer the user's questions, you can use the following context:
+
+# claudeMd
+（这里是 CLAUDE.md 全文：项目规矩、构建命令、代码风格、"不许用 npm 只能用 pnpm"……）
+
+# userEmail
+The user's email address is ...
+
+# currentDate
+Today's date is 2026-07-11.
+
+      IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.
+&lt;/system-reminder&gt;</code></pre>
+    每个 <code># 标题</code> 对应 <code>context</code> 对象里的一个键，<strong>CLAUDE.md 就以 <code># claudeMd</code> 这一段的身份</strong>，和用户邮箱、当前日期这些环境杂项排在同一块里。<br><br>
+    <strong>那为什么要这么绕？</strong>——放着好好的 system 字段不用，非要伪装成一条 user 消息、外面套个 <code>&lt;system-reminder&gt;</code> 标签、内部再打个 <code>isMeta</code> 标记？<strong>答案还是缓存。</strong>system 前缀是要跨会话、跨用户复用的，而 CLAUDE.md 属于"这个仓库自己的规矩"，你 commit 一次它就可能变一次。把它按进 system，那条昂贵的缓存前缀就<strong>天天白建</strong>。（跟前面 Chrome 那段"中途连上就击穿缓存"是同一笔账——你会发现这笔账在本页出现了不下五次。）
+  </div>
+
+  <p>下图把 ClaudeCode 的六类上下文各自的落点画出来——注意四类静态/半静态内容全都汇入可缓存的 <code>system[]</code>，而项目指令和工具结果被刻意隔离到 user 消息里：</p>
+
+  <figure>
+    <svg viewBox="0 0 760 300" role="img" aria-label="ClaudeCode 上下文落点">
+      <defs>
+        <marker id="ar2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+      <g class="arrow">
+        <path d="M220 57 L486 57" marker-end="url(#ar2)"/>
+        <path d="M220 95 L486 95" marker-end="url(#ar2)"/>
+        <path d="M220 133 L486 133" marker-end="url(#ar2)"/>
+        <path d="M220 171 L486 171" marker-end="url(#ar2)"/>
+        <path d="M220 225 L486 222" marker-end="url(#ar2)"/>
+        <path d="M220 267 L486 266" marker-end="url(#ar2)"/>
+      </g>
+      <g>
+        <rect class="box-cc" x="24" y="42" width="196" height="30" rx="5"/>
+        <text class="lbl-cc" x="122" y="61" text-anchor="middle">身份前缀 (system.ts)</text>
+        <rect class="box-cc" x="24" y="80" width="196" height="30" rx="5"/>
+        <text class="lbl-cc" x="122" y="99" text-anchor="middle"># System / # Tools 等静态段</text>
+        <rect class="box-cc" x="24" y="118" width="196" height="30" rx="5"/>
+        <text class="lbl-cc" x="122" y="137" text-anchor="middle"># Environment (cwd)</text>
+        <rect class="box-cc" x="24" y="156" width="196" height="30" rx="5"/>
+        <text class="lbl-cc" x="122" y="175" text-anchor="middle">git status（尾部追加）</text>
+        <rect class="box-hi" x="24" y="210" width="196" height="30" rx="5"/>
+        <text class="lbl-hi" x="122" y="229" text-anchor="middle">CLAUDE.md / memory</text>
+        <rect class="box" x="24" y="252" width="196" height="30" rx="5"/>
+        <text class="lbl" x="122" y="271" text-anchor="middle">工具结果 + 图片</text>
+      </g>
+      <g>
+        <rect class="box-cc" x="486" y="42" width="250" height="142" rx="6"/>
+        <text class="lbl-cc" x="611" y="108" text-anchor="middle">system: TextBlockParam[]</text>
+        <text class="cap" x="611" y="128" text-anchor="middle">静态前缀可跨 org 缓存</text>
+        <rect class="box-hi" x="486" y="204" width="250" height="36" rx="6"/>
+        <text class="lbl-hi" x="611" y="226" text-anchor="middle">第一条 user 消息 · isMeta</text>
+        <rect class="box" x="486" y="250" width="250" height="36" rx="6"/>
+        <text class="lbl" x="611" y="272" text-anchor="middle">user 消息 · tool_result block</text>
+      </g>
+    </svg>
+    <figcaption>ClaudeCode 的六类上下文落点：四类汇入可缓存 system[]，项目指令与工具结果隔离进 user 消息。</figcaption>
+  </figure>
+
+  <h3>历史消息在出门前的四道清洗</h3>
+
+  <p>会话历史不是原样发出去的。ClaudeCode 内部维护的消息对象（<code>UserMessage</code> / <code>AssistantMessage</code>，带一堆本地字段：uuid、时间戳、UI 状态……）跟 API 认的 <code>MessageParam</code> 不是一回事，中间要过一条流水线：</p>
+
+  <pre><code>const messagesForAPI = normalizeMessagesForAPI(messages, filteredTools)   // :1266
+ensureToolResultPairing(...)                                              // :1301
+stripAdvisorBlocks(...)                                                   // :1305
+stripExcessMediaItems(...)                                                // :1312</code></pre>
+  <span class="src">src/services/api/claude.ts:1266-1319</span>
+
+  <p>四个名字，四件事，每一件都值得说清楚——它们全是被真实事故逼出来的：</p>
+
+  <ul>
+    <li><code>normalizeMessagesForAPI</code>——归一化：把内部消息对象削成 API 认识的形状，顺手丢掉本地才用的字段。</li>
+    <li><code>ensureToolResultPairing</code>——<strong>保证每个 <code>tool_use</code> 都有配对的 <code>tool_result</code></strong>。为什么需要？Anthropic API 有一条硬性规定：assistant 消息里出现过一个 <code>tool_use</code>，紧接着的 user 消息里就<strong>必须</strong>有相同 <code>tool_use_id</code> 的 <code>tool_result</code>，少一个就直接 400 报错。（回想热身例子里那对 <code>toolu_01A</code>——它俩必须成双成对。）而现实中用户随时可能 Ctrl-C 打断——工具还没跑完，历史里就留下一个"孤儿 tool_use"。这个函数专门补齐这种残局。</li>
+    <li><code>stripAdvisorBlocks</code>——删掉 <strong>advisor</strong>（就是前面定义过的那个"从旁出主意的更强的模型"）产生的内容块。实现就是把 assistant 消息的 content 数组里那些 advisor 块过滤掉<span class="src">src/utils/messages.ts:5466-5474</span>：那些是给 harness 内部用的，不该回灌给主模型。</li>
+    <li><code>stripExcessMediaItems</code>——限制历史里的图片数量。图片吃 token 极凶（回想热身：<strong>每一轮都要把整个历史重发一遍</strong>，所以一张图会被反复收费），聊久了不删就会把 context window 撑爆。</li>
+  </ul>
+
+  <p>清洗完再做类型转换，由 <code>userMessageToMessageParam</code> 和 <code>assistantMessageToMessageParam</code> 两个转换器负责，它们同时还要把 <code>cache_control</code> 挂到消息里<strong>最后一个 content block</strong> 上。这里有个细节：转 assistant 消息时会<strong>跳过 thinking / redacted_thinking 块</strong>——缓存标记不能挂在这两种块上，所以要从后往前找到最后一个"能挂"的块再挂。<span class="src">src/services/api/claude.ts:588-674</span></p>
+
+  <div class="note">
+    <strong>「扩展思考」和 thinking block 是什么？</strong>（上一段一带而过了，这里补上——后面 Codex 那边的 <code>reasoning</code> 是同一样东西，先在这儿认掉。）<br><br>
+
+    <strong>先说现象。</strong>你平时问模型一道难题，它可能张口就答，答错了。<strong>扩展思考（extended thinking）</strong>是这么一种模式：模型在正式回答之前，<strong>先写一大段只给它自己看的草稿</strong>——列条件、试思路、自我否定、重来——理清楚了才动笔写正式答复。你可以粗暴地理解成"让它在纸上先算一遍再交卷"。<br><br>
+
+    <strong>它怎么开？</strong>不是默认行为，得在<strong>请求里显式要</strong>。Anthropic 这边是在请求体里加一个 <code>thinking</code> 字段，同时给一个<strong>思考预算</strong>（最多允许它想多少 token）——就是本页前面 <code>paramsFromContext</code> 那段代码里孤零零站着的那个 <code>thinking,</code> 字段，它是这么来的。<span class="src">src/services/api/claude.ts:1599-1628</span><br><br>
+
+    <strong>它跟普通回答有什么区别？</strong>关键在于：这段草稿<strong>不是回答，但它也从 API 里回来了</strong>——作为 <code>content</code> 数组里一个单独的块，<code>{"type": "thinking", …}</code>，跟正常的 <code>text</code> 块、<code>tool_use</code> 块并排躺着。所以对 harness 来说，它是<strong>第三种内容块</strong>，必须专门处理。三个非常现实的后果：<br>
+    · <strong>它烧 token</strong>——草稿是真金白银按输出计费的，所以才有"预算"这一说；<br>
+    · <strong>它占 context window</strong>——下一轮如果想让模型接着上一轮的思路走，就得把这块<strong>原样发回去</strong>；<br>
+    · <strong>它不能改</strong>——供应商会给这块内容附一个签名或干脆加密（那就是 <code>redacted_thinking</code>：内容被打码，你看不见明文，但照样要原样带回）。改一个字节都可能被服务端拒收。<br><br>
+
+    正因为"不能改"，<code>cache_control</code> 这种客户端往块上贴的标记也就不能往它身上贴——这就是上面那句"跳过 thinking / redacted_thinking 块"的由来。<br><br>
+
+    （更完整的讲法见 <a href="../foundations/f2-how-llm-is-called.html#thinking">前置2 · 第三种内容块</a>。另外记住一句：<strong>OpenAI 管同一样东西叫 <code>reasoning</code>（推理内容）</strong>——两家两个名字，一个东西，本页 Codex 那半边全用 reasoning 这个叫法。）
+  </div>
+
+  <h3>工具结果：以 role='user' 回填</h3>
+
+  <p>热身里已经见过这个动作，现在看源码里它长什么样。工具执行完，结果<strong>作为一条 role:'user' 消息</strong>返回，里面是 <code>type:'tool_result'</code> 的 content block，靠 <code>tool_use_id</code> 和 assistant 早前发出的 <code>tool_use</code> 配对：</p>
+
+  <pre><code>message: createUserMessage({
+  content: [{
+    type: 'tool_result',
+    content: `&lt;tool_use_error&gt;...&lt;/tool_use_error&gt;`,   // 或正常结果
+    is_error: true,                                    // 出错时
+    tool_use_id: toolUse.id,                            // 配对 assistant 的 tool_use
+  }],
+  sourceToolAssistantUUID: assistantMessage.uuid,
+})</code></pre>
+  <span class="src">src/services/tools/toolExecution.ts:397-408 / 479-484 · src/utils/messages.ts:626-629</span>
+
+  <p><strong>这段在干什么</strong>：造一条 user 消息，正文是一个数组，里面装一个 <code>tool_result</code> 块。<strong>记号拆解</strong>：<code>content: [{...}]</code> 是"一个只含一个对象的数组"（相当于一个 vector 里放了一个 struct）；<code>is_error: true</code> 只在出错路径上填，正常结果压根不带这个字段——TS 的对象字段可以缺席，不像 C++ 结构体的成员总是都在。<code>sourceToolAssistantUUID</code> 是本地追溯字段（这条结果是回应哪条 assistant 消息的），不发给模型。</p>
+
+  <p>看着像「用户在说话」，其实是程序假扮 user 把工具输出递回去——这是 Anthropic Messages API 的硬性规定：工具结果只能挂在 user 角色的消息里。<code>tool_use_id</code> 就是那把配对的钥匙（模型发 tool_use 时带一个 id，回填时用同一个 id 认领）。</p>
+
+  <h3>缓存断点：恰好一个 marker</h3>
+
+  <p>缓存断点也在这条链路上：<code>addCacheBreakpoints()</code>（前面请求体里那个包住 <code>messages</code> 的函数）会插入<strong>恰好一个</strong> message 级 <code>cache_control</code> marker：</p>
+
+  <pre><code>// Exactly one message-level cache_control marker per request.
+const markerIndex = skipCacheWrite ? messages.length - 2 : messages.length - 1</code></pre>
+  <span class="src">src/services/api/claude.ts:3078-3089</span>
+
+  <p><strong>这段在干什么</strong>：算"缓存标记该打在第几条消息上"。普通请求打在<strong>最后一条</strong>（把整段历史都圈进缓存前缀）；<code>skipCacheWrite</code> 为真时往前挪一格，打在<strong>倒数第二条</strong>。<strong>记号拆解</strong>：<code>cond ? a : b</code> 就是三目运算符，跟 C++ 里一模一样；<code>messages.length - 1</code> 就是最后一个下标。</p>
+
+  <p>那 <code>skipCacheWrite</code>（"这次别往缓存里<strong>写</strong>"）是给谁准备的？源码里这类请求叫 <em>fire-and-forget fork</em>。这个短语得拆成两半才好懂：</p>
+
+  <ul>
+    <li><strong>fork（分叉）</strong>——主对话进行到一半，程序<strong>另外复制一份当前的历史</strong>，背着主线偷偷再发一次请求，去办一件跟主线无关的杂事。最典型的例子：顺手让一个便宜的小模型扫一眼这段对话，<strong>给会话起个标题</strong>显示在侧边栏。</li>
+    <li><strong>fire-and-forget（发出去就不管了）</strong>——这条请求发出去之后<strong>没人等它</strong>：回来了就用，不回来主线也照常跑。就像把一件事甩给一个后台线程，起完就走，不等它结束（起了线程但不 join）。</li>
+  </ul>
+
+  <p>合起来就是：<strong>一次"复制一份历史、甩到后台去干杂活、结果不影响主线"的请求。</strong>那它为什么不该写缓存？两个理由：一是<strong>写缓存本身是个要花钱的动作</strong>（各家 API 对"把这段前缀存进缓存"都单独计费）；二是这条支线请求的历史尾巴跟主线<strong>本来就长得不一样</strong>，花钱存进去，主线下一轮也命中不了——纯亏。所以把 marker 往前挪一格：让这次请求<strong>只读缓存、不续写缓存</strong>。</p>
+
+  <p><code>cache_control</code> 的语义要记牢，下一节全靠它：<strong>它标记的是「从请求开头到这里为止的这一整段，请缓存」</strong>——是划一条<strong>范围线</strong>，不是标记单个块。所以它总是往后放（尽量把更多内容圈进缓存），而且前缀里<strong>任何一个字节变了，缓存就当场作废</strong>。</p>
+
+  <h3>cache_reference：给 tool_result 起个名字，好让它以后能被点名删掉</h3>
+
+  <p>这一节是本页最绕、也最能体现"上下文工程"含金量的地方。先讲它要解决的<strong>困境</strong>，代码自然就懂了。</p>
+
+  <p><strong>困境是这样的。</strong>你跟 agent 聊了两小时，历史里堆着几十条巨大的 <code>tool_result</code>——某次 grep 吐了 5000 行，某次读了个大文件。它们早就没用了，但每一轮请求都要<strong>原样重发一遍</strong>（模型没记忆，忘了？回热身看），一遍遍地烧 token、逼近 context window 上限。</p>
+
+  <p>那把它们从历史数组里删掉不就完了？——<strong>不行。</strong>删了历史，前缀的字节就变了；前缀一变，你辛苦养起来的那条缓存<strong>整条作废</strong>，下一次请求要把几万 token 的前缀<strong>全额重算重付</strong>。为了省几千 token，赔进去几万 token。这买卖不划算。</p>
+
+  <p><strong>于是有了第三条路，聪明得像个魔术：本地历史一个字节都不改，前缀原封不动照样命中缓存——但在请求的<em>最尾巴</em>上追加一条「删除指令」，让服务端把自己缓存里的那条工具结果丢掉。</strong>（往末尾追加东西<strong>从来不会</strong>破坏前缀，这是缓存的基本性质。）</p>
+
+  <pre><code>你真正发出去的请求（第 N 轮）：
+
+  [system][…历史…][msg#7 里有 tool_result A][…历史…][最后一条 user 消息][删除指令]
+   └──────────── 前缀：一个字节没动，照旧命中缓存 ────────────┘   └─ 尾巴上追加：
+                                                                    "把 A 从缓存里删了"</code></pre>
+
+  <p>打个比方：这不是<strong>「把书的第 3 页撕下来重新装订」</strong>（那样后面页码全乱、整本得重排），而是<strong>「在最后一页贴张便条：第 3 页作废，别读了」</strong>。前面的页码、装订、油墨，一切照旧。</p>
+
+  <p><strong>但要点名删除，那条 tool_result 得先有个「名字」能被指认。</strong>——这就是 <code>cache_reference</code> 的全部用途。它是加在 tool_result 块上的一个字段，值直接取该块的 <code>tool_use_id</code>：</p>
+
+  <pre><code>// Add cache_reference to tool_result blocks that are within the cached prefix.
+if (lastCCMsg &gt;= 0) {
+  for (let i = 0; i &lt; lastCCMsg; i++) {          // 只扫「最后一个 cache_control 之前」的消息
+    const msg = result[i]!
+    if (msg.role !== 'user' || !Array.isArray(msg.content)) continue
+    for (let j = 0; j &lt; msg.content.length; j++) {
+      const block = msg.content[j]
+      if (block &amp;&amp; isToolResultBlock(block)) {
+        msg.content[j] = Object.assign({}, block, {
+          cache_reference: block.tool_use_id,     // ← 就是这一行：给它起个名字
+        })
+      }
+    }
+  }
+}</code></pre>
+  <span class="src">src/services/api/claude.ts:3164-3208</span>
+
+  <p><strong>这段在干什么</strong>：找出所有"落在缓存前缀之内"的 tool_result 块（也就是排在最后一个 <code>cache_control</code> 标记<strong>之前</strong>的），逐个复制一份、加上 <code>cache_reference</code> 字段，值就用它自己的 <code>tool_use_id</code>。</p>
+
+  <p><strong>先拆一个容易被当成笔误的记号：<code>const msg = result[i]!</code> 行尾那个感叹号。</strong>它<strong>不是</strong>逻辑非（逻辑非写在前面：<code>!x</code>），也不是手滑多敲的。它是 TypeScript 的<strong>非空断言操作符</strong>（non-null assertion），念出来就是一句话：<strong>「我担保这玩意儿不是空的，别拦我」</strong>。<br>
+  为什么会需要它？因为 TS 的类型系统在这里比人悲观：它认为"拿下标去数组里取元素"随时可能取到越界的空位，于是把 <code>result[i]</code> 的类型判成 <code>MessageParam | undefined</code>（可能是消息，也可能是"啥也没有"），直接拿去写 <code>msg.role</code> 就编译报错。行尾补一个 <code>!</code>，等于跟编译器说：<strong>这个下标是作者自己算出来的（<code>i</code> 从 0 走到 <code>lastCCMsg</code>，而 <code>lastCCMsg</code> 本来就来自这个数组），不可能越界。</strong><br>
+  它<strong>纯粹是编译期的一句表态，一行运行时代码都不生成</strong>——最接近的感觉是：手里有一个可能为空的指针，你不写那句判空检查、直接就解引用了，因为你确信它不会是空的。当然：<strong>断言错了没人兜底</strong>，运行时该炸还是炸。以后在 TS 代码里再看见行尾的 <code>!</code>，一律读作"作者在担保它非空"。（顺带对照：前面见过的 <code>cache_control?:</code> 里的问号是"这个字段<strong>可以没有</strong>"，而这里的 <code>!</code> 是"它<strong>肯定有</strong>"——一个降级、一个升级，别看混。）</p>
+
+  <p><strong>其余记号</strong>：<code>Object.assign({}, block, { ... })</code> 是"拷一份 <code>block</code>，再往副本上加个字段"——注意它<strong>不原地改</strong>原对象（相当于先复制构造一个新对象，再给它设成员）。源码注释专门解释了为什么非拷贝不可：这些块可能被<strong>别的请求</strong>复用，而那些请求用的模型不支持 cache editing，原地改就会<strong>污染</strong>它们。</p>
+
+  <p>为什么只加在"最后一个 <code>cache_control</code> <strong>之前</strong>"？源码注释说得很实在：API 要求 <code>cache_reference</code> 出现在最后一个 <code>cache_control</code> 的 <em>"before or on"</em>（之前或同一位置），而实现<strong>保守地取严格 before</strong>，为的是躲开一个边角情况——插入删除指令块时会改动 content 数组，可能让块的下标发生偏移。</p>
+
+  <p>那条"删除指令"本身长这样，它是追加在请求尾巴上的一个块：</p>
+
+  <pre><code>type CachedMCEditsBlock = {
+  type: 'cache_edits'
+  edits: { type: 'delete'; cache_reference: string }[]   // ← 一串「名字」，不是内容
+}</code></pre>
+  <span class="src">src/services/api/claude.ts:3052-3055</span>
+
+  <p><strong>盯住 <code>cache_reference</code> 这个字段名——它删的不是「内容」，是一个「引用」</strong>（也就是那条 tool_result 的名字/id）。服务端认得这个名字，就去自己的缓存里把对应的那些 KV 丢掉。于是窗口真的变小了，而客户端<strong>一个字节都没重写</strong>。</p>
+
+  <p>现在把两个长得像的标记分清楚，这是本节的收获：</p>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>标记</th><th>加在哪</th><th>意思</th><th>一句话</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>cache_control</code></td><td>system 块、以及<strong>恰好一条</strong>消息的最后一个 block</td><td>「从开头到<strong>这里为止</strong>，请缓存」</td><td><strong>划范围</strong></td></tr>
+        <tr><td><code>cache_reference</code></td><td>缓存前缀<strong>之内</strong>的每个 tool_result block</td><td>「这一块<strong>叫这个名</strong>（= 它的 tool_use_id）」</td><td><strong>起名字</strong>，为了以后能点名删除</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>一个划界，一个命名，配合起来才凑出"既省窗口、又不炸缓存"的效果。这整套机制叫 <strong>cached microcompact</strong>，源码注释写得明明白白——<em>"uses cache editing API to remove tool results without invalidating the cached prefix"</em>（用缓存编辑 API 删掉工具结果，同时不让缓存前缀失效），并强调它 <em>"does NOT modify local message content"</em>（<strong>不改本地消息内容</strong>）。<span class="src">src/services/compact/microCompact.ts:296-301</span>删成功后 API 会回一个 <code>cache_deleted_input_tokens</code> 告诉你省了多少。</p>
+
+  <p>（"历史太长了怎么办"是一整个大题目，压缩、微压缩、摘要各有各的活儿——这一页只负责讲清 <code>cache_reference</code> 这个<strong>标记</strong>本身。完整机制去 <a href="../concepts/05-context-state.html">05 · 上下文与状态</a> 和 <a href="../deep-dives/q4-compaction-prompt.html">q4 · compaction 提示词</a>。）</p>
+
+  <h3>图片 / 文件：base64 source block</h3>
+
+  <p>读到图片时，返回 Anthropic 标准图片块，数据是内联的 base64（把二进制编码成一串可打印字符，直接嵌进 JSON）：</p>
+
+  <pre><code>{
+  type: 'image',
+  source: {
+    type: 'base64',
+    media_type: `image/${mediaType}`,   // e.g. image/png
+    data: buffer.toString('base64'),
+  },
+}</code></pre>
+  <span class="src">src/tools/FileReadTool/FileReadTool.ts:660-664 / 928-933</span>
+
+  <p><strong>这段在干什么</strong>：把一张图打包成模型认识的 content block。<strong>记号拆解</strong>：就是一个嵌套的 struct 字面量；<code>buffer.toString('base64')</code> 相当于把一个字节数组编码成一个 base64 字符串，于是整张图就以文本形式躺在 JSON 里。PDF 走 <code>document</code> 块（<code>media_type:'application/pdf'</code>）。这些块可以内嵌在 tool_result（user 消息）里，也可以直接进 user 消息。<span class="src">FileReadTool.ts:1006-1008</span></p>
+
+  <h2><span class="tag tag-cx">Codex</span> 怎么塞</h2>
+
+  <p>换到 Codex，一切从「它是 Rust 写的、走的是另一套 API」开始。</p>
+
+  <div class="note">
+    <strong>进这半页之前，说句实话：从这里开始，信息密度会明显上一个台阶。</strong>接下来几屏会连着冒出几样全新的东西——<strong>trait（接口约定）、带数据的枚举、模式匹配、所有权与移动、原始标识符 <code>r#</code></strong>。每一样出现时都会当场翻译，但它们是<strong>挨着来的</strong>，连续啃下来确实比前半页费劲。<br><br>
+    两个建议，挑一个：<strong>（一）如果你是一口气从热身读到这儿的，就在这里断一次</strong>——Codex 这半留到下一次再看，前面那半的结论不会忘（真忘了，末尾还有一张直接对照表兜底）。<strong>（二）继续读的话，把速度放慢一档</strong>：读到某段觉得"好像懂了又没完全懂"，别硬扛着往下冲，回头把那段的「记号拆解」再扫一眼——真正的新概念统共就上面那五个，认全了后面一路都是复用。
+  </div>
+
+  <div class="note">
+    <strong>三个 Rust/Codex 的词，先垫一下，后面会一直用。</strong>
+    <ul>
+      <li><strong>crate</strong>——Rust 的编译单元，一个库或一个可执行文件就是一个 crate，最接近的类比是"一个 CMake target / 一个静态库"。Codex 是上百个 crate 拼起来的（<code>codex-rs/core</code>、<code>codex-rs/protocol</code>… 路径里的第一段就是 crate 名）；ClaudeCode 则是一条 <code>query.ts</code> 主链打天下。这两种架构长什么样，见 <a href="../foundations/f4-two-architectures.html">前置4 · 两个项目的架构地图</a>。</li>
+      <li><strong>turn（一轮）</strong>——一次「模型说话 → 程序执行工具 → 结果回填」的完整来回。Codex 的很多东西是<strong>每 turn 重算</strong>的，这个词后面高频出现。</li>
+      <li><strong>reasoning（推理内容）</strong>——OpenAI 的推理模型会先"想"一段再答，这段思考被单独当作一类内容返回，跟 Anthropic 那边的 thinking block 是同一个东西的两种叫法。</li>
+    </ul>
+  </div>
+
+  <p>请求体是一个叫 <code>ResponsesApiRequest</code> 的结构体，在 <code>build_responses_request</code> 函数里组装：</p>
+
+  <pre><code>let request = ResponsesApiRequest {
+    model: model_info.slug.clone(),
+    instructions,                    // ← system prompt（一整个 String！）
+    input,                           // ← Vec&lt;ResponseItem&gt;（会话历史 + 上下文注入）
+    tools,
+    tool_choice: "auto".to_string(),
+    parallel_tool_calls: prompt.parallel_tool_calls &amp;&amp; !model_info.use_responses_lite,
+    reasoning: Some(reasoning),
+    store: provider.is_azure_responses_endpoint(),
+    stream: true,
+    include: vec!["reasoning.encrypted_content".to_string()],
+    prompt_cache_key: Some(self.prompt_cache_key()),   // ← 缓存交给服务端
+    ...
+};</code></pre>
+  <span class="src">codex-rs/core/src/client.rs:826-908</span>
+
+  <p><strong>这段在干什么</strong>：一次性把请求需要的所有字段填进一个结构体。功能上跟 ClaudeCode 那段 <code>paramsFromContext</code> 完全对位，只是字段名和形态换了一套。</p>
+
+  <p><strong>记号逐个拆</strong>：<code>let request = ResponsesApiRequest { … };</code> 就是"造一个结构体，按字段名逐个填值"（换成 C++ 就是 <code>ResponsesApiRequest request{ .model = …, .instructions = … };</code>）。</p>
+  <ul>
+    <li><code>instructions,</code> / <code>input,</code> / <code>tools,</code>（只写字段名、后面不跟值）——这跟前面 ClaudeCode 那段里 <code>system</code> 单写一个名字是<strong>同一回事</strong>，Rust 管它叫<strong>字段初始化简写</strong>：外面正好有个同名局部变量时，<code>instructions,</code> 就是 <code>instructions: instructions,</code> 的偷懒写法。约等于 C++ 的 <code>ResponsesApiRequest{ .instructions = instructions, .input = input }</code>，只是 Rust 允许把 <code>= instructions</code> 这半截省掉。</li>
+    <li><code>.clone()</code>——显式深拷贝。Rust 默认是<strong>移动</strong>语义，想留一份副本就得手写 clone，所以满屏 clone 别慌，就是「我要复制一份」。</li>
+    <li><code>Some(reasoning)</code>——<code>Option&lt;T&gt;</code> 是一个「<strong>要么装着一个 T，要么什么都没装</strong>」的包装盒：<code>Some(x)</code> = 有值，<code>None</code> = 没值。Rust 里没有空指针这种表达方式，凡是"可能没有"，一律用它明说；而且<strong>拿到盒子必须先打开看是哪一种</strong>，不能直接当值用。这些字段的类型正是 <code>Option&lt;…&gt;</code>，所以填的时候要包一层 <code>Some</code>。</li>
+    <li><code>vec!["…".to_string()]</code>——<code>vec![…]</code> 是造一个列表（<code>Vec</code> ≈ <code>std::vector</code>）的宏；<code>.to_string()</code> 把一个字符串字面量变成"自己拥有一份数据"的 <code>String</code>。Rust 把字符串分成两种：<code>&amp;str</code> 是<strong>借来看一眼的视图</strong>（不拥有内容），<code>String</code> 是<strong>自己持有内容的那份</strong>——所以到处能看到这种转换。</li>
+    <li><code>&amp;&amp;</code> / <code>!</code>——逻辑与、逻辑非，和 C++ 一样。</li>
+  </ul>
+
+  <p>结构体里还剩几个陌生字段，一个一个说清楚，免得你盯着它们发愣：</p>
+
+  <ul>
+    <li><strong><code>parallel_tool_calls</code></strong>——<strong>允不允许模型一口气吐出多个工具调用</strong>。开着的话，模型可以在一轮里同时说"我要读 a.cpp、读 b.cpp、再跑一次 grep"，harness 就能并发执行这三件事、再把三份结果一起回填；关掉就只能一次一个、串行来回。（注意后半截 <code>&amp;&amp; !model_info.use_responses_lite</code>：走精简版协议的模型不支持并行，这里直接摁死——那个 <code>use_responses_lite</code> 两屏后细说。）</li>
+
+    <li><strong><code>stream: true</code></strong>——<strong>流式返回</strong>。服务端不等模型把话说完，而是生成一段就推一段过来，所以你能看见字一个个往外蹦。（详见 <a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 怎么被调用</a>。）</li>
+
+    <li><strong><code>include: vec!["reasoning.encrypted_content"]</code></strong>——<strong>请服务端把模型的"思考草稿"加密后一并回传</strong>。前面讲过，reasoning 就是 Anthropic 那边的 thinking：模型正式作答前写给自己看的推理。OpenAI 不给你明文，只给一坨<strong>加密字符串</strong>；我们<strong>原样存着、下一轮原样发回去</strong>——客户端解不开、也不该去解，但模型那头能凭它接上上一轮的思路。（少了这行，模型每轮都得从头再想一遍。）</li>
+
+    <li><strong><code>store</code></strong>——<strong>要不要让服务端把这次对话存下来</strong>。这里的取值是 <code>provider.is_azure_responses_endpoint()</code>，意思是<strong>只有走 Azure 端点时才开</strong>，其它情况一律不存。</li>
+
+    <li><strong><code>prompt_cache_key</code></strong>——<strong>缓存键</strong>，一把"钥匙"。Codex 不像 ClaudeCode 那样在请求体里亲手划缓存边界，它只把这把钥匙递上去：同一个会话每轮都用同一个 key，服务端就知道"这几次请求的前缀是一路的，可以复用上回缓存的那份"。客户端这边<strong>一行断点逻辑都没有</strong>——这是两家最大的分野之一，下一段就展开。</li>
+  </ul>
+
+  <p><strong>核心区别</strong>：system prompt 是一个<strong>顶层 <code>instructions: String</code> 字段</strong>，就是一整根字符串，不在 <code>input</code> 里；<code>input</code> 才是 <code>Vec&lt;ResponseItem&gt;</code>——会话历史和所有注入的上下文块都排在这里。缓存也不一样：Codex 只发一个 <code>prompt_cache_key</code> 交给服务端，客户端<strong>自己不打任何缓存断点</strong>，跟 ClaudeCode 那套 <code>cache_control</code> + <code>cache_reference</code> 的手工切块形成鲜明对比。</p>
+
+  <h3>Prompt：每一轮现造一次的"待发货清单"</h3>
+
+  <p>上面那个 <code>ResponsesApiRequest</code> 是最终发出去的 HTTP body，但它不是凭空拼的——它的原料是一个叫 <code>Prompt</code> 的中间结构体，代表"这一轮要发给模型的东西"：</p>
+
+  <pre><code>pub struct Prompt {
+    pub input: Vec&lt;ResponseItem&gt;,              // 会话上下文
+    pub(crate) tools: Vec&lt;ToolSpec&gt;,           // 本轮可见的工具
+    pub(crate) parallel_tool_calls: bool,
+    pub base_instructions: BaseInstructions,   // system prompt
+    pub output_schema: Option&lt;Value&gt;,          // 要求模型按某个 JSON 结构作答（可选）
+    pub output_schema_strict: bool,
+}</code></pre>
+  <span class="src">codex-rs/core/src/client_common.rs:18-36</span>
+
+  <p><strong>记号拆解</strong>：<code>pub</code> ≈ <code>public</code>；<code>pub(crate)</code> 是"只在本 crate 里可见"——出了这个库就看不到这个字段，外部代码碰不着。<code>Option&lt;Value&gt;</code> 里的 <code>Value</code> 是"任意一个 JSON 值"（一个动态类型的 JSON 节点），整体意思是「可能有一份 JSON，也可能没有」。</p>
+
+  <p>最后两个字段值得单独说一下，因为下一段代码要用到。但在那之前，得先把 <strong>JSON Schema</strong> 这个东西本身讲清楚——它在本页出现过两次，我一直没正面解释，现在补上。</p>
+
+  <div class="note">
+    <strong>补一课：JSON Schema 到底是个什么规范？</strong>（这一节和几屏后的 guardian 都要用它，花两分钟垫结实。）<br><br>
+
+    JSON 本身是<strong>没有类型的</strong>：一坨 <code>{...}</code> 里该有哪些字段、各是什么类型、哪些必填，全凭双方口头约定，写错了也没人拦着。<strong>JSON Schema 就是把这份口头约定<em>写下来</em>的规范</strong>——而且它本身也是一份 JSON。可以直接把它当成 <strong>JSON 世界里的类型声明</strong>：写一个 <code>struct Decision { std::string decision; };</code>，编译器就知道该有哪些成员、各是什么类型；JSON 没有编译器，那就另外写一份 schema 把规矩讲明白：
+    <pre><code>{
+  "type": "object",                    // 这是个对象（≈ 一个 struct）
+  "properties": {                      // 它有哪些字段（≈ 成员列表）
+    "decision": {
+      "type": "string",                //   decision 是字符串
+      "enum": ["allow", "deny"]        //   而且只准取这两个值之一（≈ enum class）
+    },
+    "reason": { "type": "string" }
+  },
+  "required": ["decision"],            // 哪些字段必须出现（没列进来的就是可选字段）
+  "additionalProperties": false        // 允不允许冒出上面没列过的字段（false = 不许）
+}</code></pre>
+    <strong>盯住最后两行的字段名——<code>required</code> 和 <code>additionalProperties</code>——几屏之后讲 guardian 时要回来找它们算账。</strong><br><br>
+
+    <strong>本页两处都在用 JSON Schema，方向正好相反：</strong><br>
+    · <strong>输入方向</strong>：热身例子里工具声明的 <code>input_schema</code>——描述"<strong>这个工具的参数</strong>该长什么样"，模型照着它构造 <code>tool_use</code>。（这就是前面说的"tool schema ≈ 函数声明"，详见 <a href="../foundations/f2-how-llm-is-called.html#toolcall">前置2 · 工具调用</a>，工具 schema 怎么上线则是 <a href="../deep-dives/q2-tool-schema-wire.html">q2</a> 的正题。）<br>
+    · <strong>输出方向</strong>：马上要讲的 <code>output_schema</code>——描述"<strong>我要求模型的回答</strong>长什么样"。同一套规范，一个管进去的参数，一个管回来的答案。
+  </div>
+
+  <p>有了这个底子，那两个字段就好说了。<strong><code>output_schema</code>（结构化输出）</strong>：有时你根本不想要模型那些自然语言废话，只想要一个<strong>严格符合某个 JSON 形状</strong>的答案（比如就一句 <code>{"decision": "allow"}</code>，程序拿去当 if 条件用）。把 schema 给它，模型就得照着那个形状吐。<strong><code>output_schema_strict</code></strong> 是配套的严格模式开关（下面马上细说它意味着什么）；它最终落到线上请求的 <code>text.format.strict</code> 字段，格式名固定叫 <code>"codex_output_schema"</code>：</p>
+
+  <pre><code>Some(TextControls {
+    verbosity: verbosity.map(std::convert::Into::into),
+    format: output_schema.as_ref().map(|schema| TextFormat {
+        r#type: TextFormatType::JsonSchema,
+        strict: output_schema_strict,          // ← 就是这个开关
+        schema: schema.clone(),
+        name: "codex_output_schema".to_string(),
+    }),
+})</code></pre>
+  <span class="src">codex-rs/codex-api/src/common.rs:325-343</span>
+
+  <p><strong>这段在干什么</strong>：把 <code>output_schema</code> 翻译成线上请求里的 <code>text.format</code> 字段——也就是跟服务端说"这次回答请按这份 JSON Schema 来"。<strong>记号逐个拆</strong>（这里有个前面没见过的怪符号）：</p>
+
+  <ul>
+    <li><strong><code>r#type</code> 前面那个 <code>r#</code> 是什么鬼？</strong>——它一点都不高深，纯粹是个<strong>逃生舱</strong>。<code>type</code> 在 Rust 里是<strong>关键字</strong>（用来起类型别名：<code>type Foo = Bar;</code>），按规矩不能拿来当字段名用。可偏偏 OpenAI 那份 JSON 协议里这个字段就叫 <code>"type"</code>，你不认也得认。Rust 给的解法叫<strong>原始标识符</strong>（raw identifier）：在关键字前面贴一个 <code>r#</code>，它就<strong>退化成一个普普通通的名字</strong>。所以 <code>r#type</code> 读作"<strong>字段名就叫 type</strong>"，那两个字符不算名字的一部分，序列化成 JSON 时也不会露面——发到线上的就是老老实实的 <code>"type": "json_schema"</code>。<br>
+    多数语言<strong>没有</strong>这个机制——比如 C++ 里，一个成员就是不能起名叫 <code>class</code> 或 <code>new</code>，只能改个名将就（常见做法是加个下划线后缀，写成 <code>class_</code>、<code>type_</code>）。Rust 干脆给了一把钥匙硬开这把锁。以后再见到 <code>r#match</code> / <code>r#fn</code> / <code>r#async</code>，都是同一回事：<strong>"这是个普通名字，别当关键字读"</strong>。</li>
+
+    <li><code>output_schema.as_ref().map(|schema| TextFormat { … })</code>——<code>output_schema</code> 的类型是 <code>Option&lt;Value&gt;</code>（可能有一份 schema，也可能没有）。<code>.as_ref()</code> 是"别把盒子里的值搬走，借来看一眼就行"（借一个只读引用出来，原来那份还留在原地）；<code>Option::map(…)</code> 是"<strong>有值就拿它算出一个新值，没值就还是没值</strong>"——展开写就是 <code>if (有值) return f(值); else return 空;</code>。<code>|schema| …</code> 又是那种<strong>就地写出来的匿名小函数</strong>：两根竖线中间是参数名，后面是函数体。<br>
+    所以整句话的意思是：<strong>没给 output_schema，请求里就压根不出现 format 字段；给了，才拼一个出来。</strong></li>
+
+    <li><code>TextFormatType::JsonSchema</code>——枚举的一个取值（≈ <code>enum class TextFormatType { JsonSchema, … }</code>），序列化成 JSON 时变成字符串 <code>"json_schema"</code>。<code>schema.clone()</code> 是拷一份（Rust 默认是"把值搬走"，想留一份副本就得显式 clone）。</li>
+  </ul>
+
+  <p><code>Prompt</code> 在每个 turn 由 <code>build_prompt()</code> 现造一次——注意 <code>tools</code> 是<strong>每轮重算</strong>的，因为"模型此刻能看见哪些工具"会随状态变（比如某些工具在某些模式下藏起来）：</p>
+
+  <pre><code>Prompt {
+    input,                                       // = context_manager.for_prompt(...)
+    tools: router.model_visible_specs(),         // 每 turn 重算「模型此刻看得见哪些工具」
+    parallel_tool_calls: turn_context.model_info.supports_parallel_tool_calls,
+    base_instructions,                           // = sess.get_base_instructions()
+    output_schema: turn_context.final_output_json_schema.clone(),
+    output_schema_strict: !is_guardian_reviewer_source(...),   // ← 这行需要解释
+}</code></pre>
+  <span class="src">codex-rs/core/src/session/turn.rs:1085-1101 · 调用点 :1145-1157</span>
+
+  <div class="note">
+    <strong>那个 guardian reviewer 是什么？</strong>（最后一行那个词，不解释的话确实莫名其妙。）<br><br>
+    <strong>guardian = 「守门模型」，一个专门用来审批危险动作的 LLM。</strong>场景是这样：agent 想干一件有风险的事（跑一条 shell 命令、删个文件、往外网发东西）。常规做法只有两条——要么查策略表自动判，要么<strong>弹窗问真人</strong>。但老是弹窗，用户会烦。于是 Codex 加了第三条路：<strong>另开一个模型会话，把「它想干这件事，你看行不行」丢给一个专职审查的模型，让它输出严格 JSON 的 allow / deny 结论。</strong>审得过就自动放行；<strong>超时、执行失败、或者吐出来的 JSON 是坏的，一律按拒绝处理（fail closed）</strong>。源码文件头的注释就是这套流程的说明书：
+    <pre><code>//! Guardian review decides whether an `on-request` approval should be granted
+//! automatically instead of shown to the user.
+//! 1. Reconstruct a compact transcript ...
+//! 2. Ask a dedicated guardian review session to assess the exact planned
+//!    action and return strict JSON.
+//! 3. Fail closed on timeout, execution failure, or malformed output.
+//! 4. Apply the guardian's explicit allow/deny outcome.</code></pre>
+    <span class="src">codex-rs/core/src/guardian/mod.rs:1-12</span>
+    换句话说：<strong>审批这一关，本身也可以是一次 agent 调用</strong>——用一个模型看着另一个模型。（这正是 <a href="../foundations/f1-what-is-agent-harness.html">前置1</a> 那个"闸门"思想的延伸：模型只提意图，放不放行是外面说了算——只不过这次连守门的也是个模型。审批机制全貌见 <a href="../concepts/04-policy-sandbox.html">04 · 策略与沙箱</a>。）<br><br>
+    <strong>那 <code>is_guardian_reviewer_source(...)</code> 在问什么？</strong>它在问一个很绕但很关键的问题：<strong>「当前这一轮，是不是<em>守门模型自己</em>在审查？」</strong>——因为守门审查也是开一个子会话去跑的，那个子会话同样要走这套 <code>build_prompt</code> 代码。判定方式是看会话来源的标签是不是 <code>"guardian"</code>：
+    <pre><code>pub(crate) fn is_guardian_reviewer_source(
+    session_source: &amp;codex_protocol::protocol::SessionSource,
+) -&gt; bool {
+    matches!(
+        session_source,
+        SessionSource::SubAgent(SubAgentSource::Other(label))
+            if label == GUARDIAN_REVIEWER_NAME      // GUARDIAN_REVIEWER_NAME = "guardian"
+    )
+}</code></pre>
+    <span class="src">判定 codex-rs/core/src/guardian/review.rs:183-191 · 常量 guardian/mod.rs:48</span>
+    <strong>记号拆解</strong>：<code>matches!(x, 模式 if 条件)</code> 是个宏，问一句"<code>x</code> 是不是长这个样子"，返回 true / false——展开成大白话就是：先判断这个值当前是哪一种形态，再把它里面装的字符串掏出来比一下。<br><br>
+
+    <strong>那 <code>SessionSource::SubAgent(SubAgentSource::Other(label))</code> 这一坨嵌套，到底在表达什么？</strong>这是全页最费脑的一行，所以<strong>先别看代码，看形状</strong>——它其实是<strong>一个盒子里套着另一个盒子，最里面躺着一根字符串</strong>：<br>
+    <pre><code>SessionSource                       ← 外盒：这个会话是「谁开的」？
+├─ 用户在终端里开的主会话
+├─ …（其它来源）
+└─ SubAgent( 里面还要再装一个盒子 )   ← 是某个 agent 派生出来的子会话
+       │
+       └─ SubAgentSource             ← 内盒：那是「哪一种」子 agent？
+          ├─ …（其它种类）
+          └─ Other( "guardian" )     ← 带一根自定义名字标签的那种
+                     ↑
+                     └─ 这根字符串，就是代码里的 label</code></pre>
+    对着这张图，那一坨嵌套就一目了然了：<strong>外盒选中 <code>SubAgent</code> 这一支 → 打开它，里面装着内盒 → 内盒选中 <code>Other</code> 这一支 → 再打开，里面装着 <code>label</code> 这根字符串。</strong>守门审查开子会话时，把这根标签填成 <code>"guardian"</code>（常量 <code>GUARDIAN_REVIEWER_NAME</code>）。<br><br>
+
+    <strong>为什么盒子里还能套盒子？</strong>因为这是 Rust 的<strong>「带数据的 enum」</strong>：一个枚举取值除了自己的名字，<strong>还能随身携带一个值</strong>——而携带的那个值本身又可以是另一个枚举。（这正是它跟 <code>enum class</code> 的分水岭：<code>enum class</code> 的取值光秃秃只有一个名字，装不下东西；这里的 <code>SubAgent</code> 却必须"抱着"一个 <code>SubAgentSource</code> 才算完整。这个类型下一节还要正面讲。）<br><br>
+
+    于是 <code>matches!</code> 那一句，就是<strong>顺着这条链一路核对三件事</strong>，全中才算数：<br>
+    · 外盒是不是 <code>SubAgent</code>？（会话是子 agent 开的吗）<br>
+    · 里盒是不是 <code>Other</code>？（是"带名字标签"的那一种子 agent 吗）<br>
+    · 里面那根 <code>label</code> 是不是字符串 <code>"guardian"</code>？（<code>if label == …</code> 那半句就在问这个）<br>
+    三个全中 → <code>true</code>；任意一个对不上 → <code>false</code>。所以整行判定读作：<strong>「当前会话，是不是一个标签叫 guardian 的子 agent 会话？」</strong><br><br>
+
+    <strong>为什么要问得这么细？</strong>因为守门审查<strong>自己也是一次正常的模型调用</strong>，也要走同一份 <code>build_prompt</code> 代码。不把它认出来，它就会跟主线请求被一视同仁地对待。（<code>SubAgentSource</code> 除了 <code>Other</code> 还有哪些取值，不影响这里的结论：只要不是"标签为 guardian 的那一种"，就走严格模式。）<br><br>
+
+    <strong>所以 <code>output_schema_strict: !is_guardian_reviewer_source(...)</code> 读作</strong>：「除非这一轮本身就是守门模型在审查，否则一律开严格模式」——<strong>唯独守门会话自己那条请求，把严格模式关掉。</strong><br><br>
+
+    <strong>为什么偏偏是它要关？</strong>这个问题得分三步答，一步一句，不用往回翻：<br>
+    <strong>第一步，<code>strict: true</code> 到底什么意思。</strong>它<em>不是</em>"请你尽量照着 schema 答"这么客气的商量，而是<strong>服务端强制</strong>：模型吐出来的 JSON 必须严丝合缝符合那份 schema，不多一个字段、不少一个字段、类型不许错。<br>
+    <strong>第二步，强制是有代价的。</strong>服务端既然要担保输出合规，就反过来对<strong>你交上去的那份 schema 本身怎么写</strong>也提了硬性要求，最出名的是两条（正是上一课让你盯住的那两个字段）：<code>properties</code> 里列出的<strong>每一个字段都必须写进 <code>required</code></strong>——换句话说<strong>一个可选字段都不许有</strong>；并且每一层对象都得老老实实写上 <code>additionalProperties: false</code>。schema 写法不合规，请求<strong>当场被拒</strong>，模型都见不着。<br>
+    <strong>第三步，把这两条对到 guardian 身上。</strong>守门模型要回的答案，形状就跟上一课那个例子一样：<code>decision</code> 必填，<code>reason</code> 可有可无——而"可有可无"恰恰是严格模式明令禁止的那种写法。<br><br>
+
+    <em>（讲清楚：<strong>第三步是推测，不是源码论断。</strong>源码没留下任何解释，只能从代码形状反推——guardian 那份 schema 大概率带了可选字段之类不合规的写法，开了 strict 会被服务端拒收，只好走宽松模式。但有一条确凿的旁证：远程压缩请求就把这个开关<strong>写死成 true</strong><span class="src">compact_remote_request.rs:74 · compact_remote_v2_attempt.rs:82</span>——可见 guardian 是被<strong>特意</strong>挑出来豁免的那一个，而不是大家都关。）</em>
+  </div>
+
+  <p>那 <code>input</code> 从哪儿来？来自 <code>ContextManager</code>（Codex 里专门管"会话历史这个大数组"的组件——存历史、规整历史、必要时压缩历史）的 <code>for_prompt()</code>：</p>
+
+  <pre><code>pub(crate) fn for_prompt(mut self, input_modalities: &amp;[InputModality]) -&gt; Vec&lt;ResponseItem&gt; {
+    self.normalize_history(input_modalities);
+    self.items
+}</code></pre>
+  <span class="src">codex-rs/core/src/context_manager/history.rs:141-144</span>
+
+  <p><strong>这段在干什么</strong>：把历史规整一遍（顺手在模型不支持图片时把图片剥掉），然后把内部那个 <code>items</code> 数组整个交出去当 <code>input</code>。</p>
+
+  <p><strong>这里有个 Rust 特有的味道值得慢一点讲：第一个参数写的是 <code>mut self</code>，而不是常见的 <code>&amp;mut self</code>。</strong>这两个记号差一个 <code>&amp;</code>，含义天差地别。Rust 里一个方法接收"自己"有三种写法，正好落在同一个坐标系上——<strong>传引用 vs 传值</strong>：</p>
+
+  <ul>
+    <li><code>&amp;self</code>——<strong>把对象借出去看一眼，只读</strong>。≈ C++ 里传 <code>const</code> 引用。调用方那份对象照样还在。</li>
+    <li><code>&amp;mut self</code>——<strong>借出去，还允许改</strong>。≈ C++ 里传非 const 引用。改完对象仍然属于调用方，接着还能用。</li>
+    <li><code>mut self</code>（本例）——<strong>不是借，是把整个对象<em>交进函数里</em></strong>。≈ C++ 里的<strong>传值</strong>。</li>
+  </ul>
+
+  <p>但"传值"这里有一处关键的不一样，必须点破：<strong>C++ 传值是「拷一份」，原件还好好地留在调用方手里；Rust 传值是「搬走」，不拷贝，而且原件当场作废</strong>——调用方那个变量从此被编译器封印，你再去碰它，编译不过。（这就是所谓的<strong>所有权转移 / 移动</strong>：这份数据的归属权，从调用方转到了函数里，一份东西同一时刻只有一个主人。）</p>
+
+  <p>把这条对到本例上，代码就通透了：正因为 <code>self</code> 已经<strong>整个归这个函数所有</strong>了，它才敢在最后一行直接写 <code>self.items</code>——<strong>把内部那个历史数组整个掏出来当返回值</strong>，不拷贝、不留副本。掏空了也无所谓：这个对象反正马上就不存在了，编译器保证没有第二个人还惦记着它。<strong>省下的正是"把整段会话历史完整拷一份"的开销</strong>——而会话历史恰恰是这个程序里最大的一坨数据。（前面那个 <code>mut</code> 只是说"函数体内允许改它"，因为 <code>normalize_history</code> 要动它。）</p>
+
+  <p>剩下的记号：<code>&amp;[InputModality]</code> 是「一段连续元素的只读视图」，借来看、不拥有（跟传一个"指针 + 长度"给函数是一个意思）。<strong>input_modality（输入模态）</strong>就是"这个模型能吃哪几类输入"的清单——纯文本？还是文本 + 图片？</p>
+
+  <h3>System prompt：prompt.md 一整块</h3>
+
+  <p>Codex 的 system prompt 是一个文件的全文，而且是<strong>编译期</strong>就内联进二进制的：</p>
+
+  <pre><code>BASE_INSTRUCTIONS = include_str!("../prompt.md")   // codex-rs/models-manager/prompt.md，277 行</code></pre>
+  <span class="src">codex-rs/models-manager/src/model_info.rs:17</span>
+
+  <p><strong>记号拆解</strong>：<code>include_str!(…)</code> 是 Rust 的宏（名字后带 <code>!</code> 的都是宏），作用是<strong>在编译时把这个文件整段读进来、当成一个静态字符串常量塞进可执行文件</strong>——相当于写个构建脚本把文件内容转成一个 <code>const char*</code> 常量编进程序。运行时不碰磁盘，这份 277 行的 prompt 就住在二进制里。</p>
+
+  <p>开头原文（就是本页开头介绍 Codex 时引的那句）：</p>
+
+  <pre><code>You are a coding agent running in the Codex CLI, a terminal-based coding assistant. Codex CLI is an open source project led by OpenAI. You are expected to be precise, safe, and helpful.</code></pre>
+  <span class="src">codex-rs/models-manager/prompt.md:1</span>
+
+  <p>值得注意：prompt.md 里有专门的 <code># AGENTS.md spec</code> 段，告诉模型怎么处理 AGENTS.md（作用域、优先级），并明确写着「从当前目录到根目录的 AGENTS.md 已经随 developer message 提供、无需重读」，以及「system / developer / user 的直接指令优先于 AGENTS.md」。<span class="src">codex-rs/models-manager/prompt.md:17-27</span></p>
+
+  <p>这一整块 system prompt 还有两处可替换：一是 <strong>personality（人格设定）</strong>——用户选了某种语气/风格时，<code>get_model_instructions(personality)</code> 会把 prompt 包成 <code>{DEFAULT_PERSONALITY_HEADER}\n\n{PERSONALITY_PLACEHOLDER}\n\n{BASE_INSTRUCTIONS}</code>，即在正文前面接一段人格描述；二是 <code>models.json</code> 可以按模型覆盖 <code>base_instructions</code>，服务端也能下发覆盖。所以"system prompt = prompt.md 全文"是默认情况，不是铁律。<span class="src">codex-rs/models-manager/src/model_info.rs:171</span></p>
+
+  <div class="note">
+    <strong>踩坑提醒。</strong><code>codex-rs/core/</code> 目录下另外那几个 <code>*_prompt.md</code> 是<strong>死文件</strong>——全仓没有任何 Rust <code>include_str!</code> 引用它们。真正生效的只有 <code>models-manager/prompt.md</code> 这一份。想改 Codex 的 system prompt 别改错文件。
+  </div>
+
+  <h3>例外：responses-lite 模型把 system prompt 塞进 input</h3>
+
+  <p>有一类新模型走的是精简版协议（<code>use_responses_lite</code> 是模型信息表里的一个布尔开关，标记「这款模型走精简版 Responses 协议」）。此时<strong>顶层的 <code>instructions</code> 和 <code>tools</code> 两个字段都不用了</strong>，它们的内容被改造成 item，<strong>塞进 <code>input</code> 数组的最前面</strong>。</p>
+
+  <p>这段是全页语法密度最高的代码，所以我们<strong>分三步走</strong>：先看它要达成的效果，再看骨架，最后才看完整原文。</p>
+
+  <p><strong>第一步：它要达成的效果。</strong>一句话——把顶层的两个字段"降级"成数组里的两条 developer 消息：</p>
+
+  <pre><code>常规模型：                              responses-lite 模型：
+
+  instructions: "You are a coding..."     instructions: ""          ← 留空
+  tools:        [Read, Bash, ...]         tools:        null        ← 留空
+  input: [                                input: [
+    &lt;user&gt; 帮我改个函数                      &lt;developer&gt; [Read, Bash, ...]   ← 工具清单挪进来
+    &lt;assistant&gt; ...                         &lt;developer&gt; "You are a coding..." ← system 正文挪进来
+  ]                                         &lt;user&gt; 帮我改个函数
+                                            &lt;assistant&gt; ...
+                                          ]</code></pre>
+
+  <p><strong>第二步：骨架。</strong>把函数体掏空，只剩结构，你会发现它其实简单得可笑——就是个 if/else，每条路算出<strong>两个值</strong>：</p>
+
+  <pre><code>let (instructions, tools) = if model_info.use_responses_lite {
+    // …（把 tools 和 system 正文改造成 item，插到 input 最前）…
+    (String::new(), None)                                  // ← lite 路算出的两个值：空、空
+} else {
+    (prompt.base_instructions.text.clone(), Some(tools))   // ← 常规路算出的两个值：正文、工具
+};</code></pre>
+
+  <p>这里只有一个 Rust 特性需要点破：<strong>Rust 的 <code>if</code> 是<em>表达式</em>，它本身<em>有值</em></strong>。整个 if/else 会"求值"出一对值 <code>(instructions, tools)</code>——<strong>二元组</strong>就是把两个值绑成一个整体一起传（C++ 里的 <code>std::pair</code> 是同样的东西）——再一次性拆开、分别赋给左边那两个变量。C++ 里没有"if 本身有值"这种写法，只能拆成先声明变量、再在两个分支里各自赋值。逐字转写就是：</p>
+
+  <pre><code>// 上面那段 Rust 骨架，等价的 C++ 写法。
+// tools 那个字段的类型是 Option&lt;…&gt;（可以有、也可以没有），
+// C++ 这边就用一个额外的 bool 来表示"到底有没有"：
+std::string            instructions;
+std::vector&lt;ToolSpec&gt;  tools_field;
+bool                   has_tools;
+
+if (model_info.use_responses_lite) {
+    /* …把 tools 和 system 正文改造成 item，插到 input 最前… */
+    instructions = "";
+    has_tools    = false;                           // None = 没有
+} else {
+    instructions = prompt.base_instructions.text;   // .clone() = 拷一份
+    tools_field  = tools;
+    has_tools    = true;                            // Some(x) = 有值
+}</code></pre>
+
+  <p><strong>第三步：完整原文。</strong>骨架心里有数了，现在把肉填回去看源码。别急着通读，看完下面那张逐行对照表再回来扫一遍：</p>
+
+  <pre><code>let (instructions, tools) = if model_info.use_responses_lite {
+    let mut prefix = vec![ResponseItem::AdditionalTools { id: None, role: "developer".into(), tools }];
+    if !prompt.base_instructions.text.is_empty() {
+        prefix.push(ResponseItem::Message {
+            id: None, role: "developer".to_string(),
+            content: vec![ContentItem::InputText { text: prompt.base_instructions.text.clone() }], ..
+        });
+    }
+    input.splice(0..0, prefix);
+    (String::new(), None)
+} else {
+    (prompt.base_instructions.text.clone(), Some(tools))   // 常规路径：顶层 instructions 字符串
+};</code></pre>
+  <span class="src">codex-rs/core/src/client.rs:842-863</span>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>这一行</th><th>在干什么</th><th>记号拆解</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>let (instructions, tools) = if … { … } else { … };</code></td>
+          <td>按模型类型二选一，一次算出<strong>两个</strong>值</td>
+          <td><code>if</code> 是<strong>表达式</strong>、自带返回值；<code>(a, b)</code> 是把两个值绑成一个二元组（<code>std::pair</code> 那种），左边是解构赋值。见上面的 C++ 转写</td>
+        </tr>
+        <tr>
+          <td><code>let mut prefix = vec![…]</code></td>
+          <td>造一个"要插到最前面的 item 列表"，先放一个元素进去</td>
+          <td><code>mut</code> = 这个变量可变。<strong>Rust 变量默认不可变</strong>，要改必须显式标 <code>mut</code>——跟 C++ 默认可变、要拦才加 <code>const</code> 正好相反。<code>vec![…]</code> ≈ <code>std::vector</code> 初始化</td>
+        </tr>
+        <tr>
+          <td><code>ResponseItem::AdditionalTools { id: None, role: …, tools }</code></td>
+          <td>把<strong>整份工具清单</strong>打包成一个 item</td>
+          <td><code>ResponseItem</code> 是<strong>带数据的 enum</strong>：一个值可以是好几种形态之一，每种形态还能自带一组不同的字段（下一节详述）。<code>::AdditionalTools</code> 就是在造其中一种形态。<code>tools</code> 单写字段名 = 字段初始化简写（<code>tools: tools</code>）。这个形态是 lite 协议专用的</td>
+        </tr>
+        <tr>
+          <td><code>"developer".into()</code></td>
+          <td>把字面量转成 <code>String</code></td>
+          <td><code>&amp;str</code> → <code>String</code>，≈ 从 <code>const char*</code> 构造 <code>std::string</code></td>
+        </tr>
+        <tr>
+          <td><code>if !prompt.base_instructions.text.is_empty() { prefix.push(…) }</code></td>
+          <td>system 正文<strong>非空</strong>时，再追加一个 Message item 装它</td>
+          <td><code>.push(…)</code> ≈ <code>vector::push_back</code>。空的话就不插——不制造空消息</td>
+        </tr>
+        <tr>
+          <td><code>content: vec![ContentItem::InputText { text: … }]</code></td>
+          <td>消息正文 = 一个只装一段文本的数组</td>
+          <td>又是一个"带数据的 enum"的取值；<code>vec![单个元素]</code> = 造一个只有一个元素的列表</td>
+        </tr>
+        <tr>
+          <td>结尾的 <code>..</code></td>
+          <td>「其余字段用默认值」</td>
+          <td>Rust 的结构体更新语法。<strong>这里是我为了好读省掉了两个无关内部字段</strong>——注意它<em>不是</em>"代码省略号"，是真语法</td>
+        </tr>
+        <tr>
+          <td><code>input.splice(0..0, prefix)</code></td>
+          <td>把 <code>prefix</code> 的所有元素<strong>插到 input 最前面</strong></td>
+          <td><code>0..0</code> 是「从下标 0 到 0」的<strong>空区间</strong>；往空区间 splice = 纯插入、不删任何东西 ≈ <code>input.insert(input.begin(), prefix.begin(), prefix.end())</code></td>
+        </tr>
+        <tr>
+          <td><code>(String::new(), None)</code></td>
+          <td>lite 路的返回值：顶层两个字段都留空</td>
+          <td><code>String::new()</code> = 一个空字符串；<code>None</code> = "没有值"。因为内容已经改走 input 了</td>
+        </tr>
+        <tr>
+          <td><code>(prompt.base_instructions.text.clone(), Some(tools))</code></td>
+          <td>常规路的返回值：顶层 instructions 放 system 全文，tools 照常</td>
+          <td><code>.clone()</code> = 拷一份（Rust 默认是把值搬走，要留副本得显式拷）；<code>Some(x)</code> = 「有值」</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>现在再回头扫一眼那段原文，应该就能一眼看到结构了：<strong>造列表 → 有正文就追加一条 → 插到最前 → 顶层留空</strong>。</p>
+
+  <h3>AGENTS.md + 环境上下文：注入 input 前部的 developer / user 消息</h3>
+
+  <p>会话开场时的那一坨上下文，由一个名字很长的函数 <code>build_initial_context_with_world_state_and_mcp()</code> 组装。它开头先支三个"桶"：</p>
+
+  <pre><code>let mut developer_sections = Vec::&lt;String&gt;::with_capacity(8);       // → 最后合成一条 developer 消息
+let mut contextual_user_sections = Vec::&lt;String&gt;::with_capacity(2); // → 最后合成一条 user 消息
+let mut separate_developer_sections = Vec::&lt;String&gt;::new();         // → 每段各自独立成一条 developer 消息</code></pre>
+  <span class="src">codex-rs/core/src/session/mod.rs:3187-3213</span>
+
+  <p><strong>这段在干什么</strong>：准备三个字符串数组，接下来各路上下文往里丢，最后按桶打包成消息。<strong>记号拆解</strong>：<code>Vec::&lt;String&gt;::with_capacity(8)</code> ≈ <code>std::vector&lt;std::string&gt; v; v.reserve(8);</code>。那个 <code>::&lt;String&gt;</code> 的写法叫 turbofish，就是显式写出泛型参数——C++ 写 <code>vector&lt;string&gt;</code>，Rust 在这个位置得写成 <code>::&lt;String&gt;</code>，功能一样，只是多两个冒号。</p>
+
+  <p>往 <code>developer_sections</code> 这个桶里丢的都是些什么？源码里一长串，每一个都是一个具名的指令块，名字自解释但值得点破：</p>
+
+  <ul>
+    <li><code>PermissionsInstructions</code>——当前的<strong>沙箱与审批策略</strong>：模型能不能写文件、能不能联网、跑命令要不要人点头。为什么要告诉模型？因为它得知道自己手脚被绑到什么程度，才不会一直去撞墙。（沙箱本身是另一个大题目，见 <a href="../concepts/04-policy-sandbox.html">04 · 策略与沙箱</a>。）</li>
+    <li><code>developer_instructions</code>——上层（SDK 调用方 / 配置）额外塞的自定义开发者指令。<strong>刚才那个 guardian 守门策略也在这一坨里</strong>。</li>
+    <li><code>CollaborationModeInstructions</code>——协作模式，比如"只读评审"还是"放手改"。</li>
+    <li><code>PersonalitySpecInstructions</code>——人格/语气设定（就是前面 personality 那套）。</li>
+    <li><code>AvailableSkillsInstructions</code>——可用<strong>技能</strong>清单。skill 在 Codex 里是一包预置的操作说明/流程（"要做 X 就照这个套路走"），这一段告诉模型"你手上有哪几包"。</li>
+    <li><code>TokenBudgetContext</code>——还剩多少 token 预算，让模型自己心里有数、别写太长。</li>
+    <li>以及模型切换提示等杂项。</li>
+  </ul>
+  <span class="src">codex-rs/core/src/session/mod.rs:3214-3430</span>
+
+  <p>那 AGENTS.md 和环境上下文呢？它们走另一条路——<code>world_state.render_full()</code>。这里要引入 Codex 的一个核心概念：<strong>world_state（世界状态）与 fragment（上下文片段）</strong>。Codex 把"此刻工作区是什么样"拆成一堆 fragment，每个 fragment 自己知道两件事：<code>role()</code>（我该以什么角色出现在请求里）和 <code>render()</code>（把我渲染成文本）。这两个是 <strong>trait 方法</strong>——<strong>trait</strong> 就是一份「接口约定」：规定了一组方法名，谁实现了这组方法，谁就能被当成同一类东西来用（相当于一个只有纯虚函数的抽象基类；见 <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · TS / Rust 语法速览</a>）。所以不同 fragment 可以各自给出不同的 role。组装时就照着 <code>role()</code> 分流：</p>
+
+  <pre><code>for fragment in world_state.render_full() {
+    match fragment.role() {
+        "developer" =&gt; developer_sections.push(fragment.render()),
+        "user"      =&gt; contextual_user_sections.push(fragment.render()),
+        _ =&gt; {}
+    }
+}</code></pre>
+  <span class="src">codex-rs/core/src/session/mod.rs:3431-3437</span>
+
+  <p><strong>这段在干什么</strong>：遍历所有 fragment，挨个问"你是 developer 还是 user"，然后丢进对应的桶。<strong>记号拆解</strong>：<code>for … in …</code> 就是 range-for。<code>match</code> 是 Rust 的模式匹配，可以先当成<strong>加强版 <code>switch</code></strong>——按 <code>role()</code> 返回的字符串分支，<code>_ =&gt; {}</code> 是「其它情况啥也不干」的兜底（≈ <code>default: break;</code>），而且 match <strong>必须穷尽所有情况</strong>，漏了编译不过（这就是为什么那个空的 <code>_</code> 分支不能省）。<code>.push(…)</code> ≈ <code>vector::push_back</code>。</p>
+
+  <p>被分流的三类 fragment：</p>
+
+  <ul>
+    <li><strong>AGENTS.md = <code>UserInstructions</code> fragment</strong>。<code>role()</code> 返回 <code>"user"</code>，渲染时用 <code>("# AGENTS.md instructions", "&lt;/INSTRUCTIONS&gt;")</code> 这对标记包住，正文形如 <code>{directory}\n\n&lt;INSTRUCTIONS&gt;\n{text}\n</code>（先写清楚这份指令属于哪个目录，再放内容——因为一个工作区里可能有多份 AGENTS.md）。→ 进 <strong>contextual-user（<code>role:"user"</code>）消息</strong>。<span class="src">codex-rs/core/src/context/user_instructions.rs:10-28 · world_state/agents_md.rs:67</span></li>
+    <li><strong>环境上下文 = <code>EnvironmentsState</code> fragment</strong>，<code>role()</code> <strong>也</strong>返回 <code>"user"</code>。它渲染成一个 XML 块 <code>&lt;environment_context&gt;</code>，里面有 <code>&lt;cwd&gt;</code>（工作目录）、<code>&lt;shell&gt;</code>、<code>current_date</code>、<code>timezone</code>、<code>&lt;network&gt;</code>（能不能上网）、<code>&lt;filesystem&gt;</code>（工作区根目录 + 权限画像，形如 <code>&lt;permission_profile type="managed"&gt;&lt;file_system type="restricted"&gt;…</code>）。→ 因为 role 相同，它和 AGENTS.md <strong>合进同一条 user 消息</strong>。<span class="src">codex-rs/core/src/context/world_state/environment.rs:149-151 / 248-361 · context/environment_context.rs:60-72 / 227-233</span></li>
+    <li>上面列的那些权限/技能/协作模式指令，<code>role()</code> 是 developer，进 <strong><code>role:"developer"</code> 消息</strong>。</li>
+  </ul>
+
+  <p>三个桶最后都落到同一个构造器 <code>build_text_message</code>，区别只在传进去的 <code>role</code> 字符串——这正是 Responses API 的自由之处：role 是一根普通字符串，想填什么填什么。</p>
+
+  <pre><code>fn build_text_message(role: &amp;str, text_sections: Vec&lt;String&gt;) -&gt; Option&lt;ResponseItem&gt; {
+    if text_sections.is_empty() { return None; }
+    let content = text_sections.into_iter().map(|text| ContentItem::InputText { text }).collect();
+    Some(ResponseItem::Message { id: None, role: role.to_string(), content, phase: None, .. })
+}</code></pre>
+  <span class="src">codex-rs/core/src/context_manager/updates.rs:193-238</span>
+
+  <p><strong>这段在干什么</strong>：把一桶字符串包成一条消息 item；桶是空的就返回"什么都没有"。<code>build_developer_update_item()</code> 和 <code>build_contextual_user_message()</code> 都只是它的薄包装，差别就是 <code>role</code> 传 <code>"developer"</code> 还是 <code>"user"</code>。<strong>记号逐个拆</strong>：</p>
+  <ul>
+    <li>签名里 <code>role: &amp;str</code> 是「借来看一眼的字符串」，函数不持有它；返回 <code>Option&lt;ResponseItem&gt;</code>，意思是「可能返回一条消息，也可能一条都不返回」。</li>
+    <li><code>if text_sections.is_empty() { return None; }</code>——桶是空的就返回"没有"，上层据此跳过这条消息（这就是为什么"没有 AGENTS.md 的项目"，请求里压根不会出现那条 user 消息，而不是出现一条空的）。</li>
+    <li><code>text_sections.into_iter().map(|text| ContentItem::InputText { text }).collect()</code>——一条迭代器链：挨个取出元素、各做一次变换、再收集成一个新列表——摊开写就是一个循环，每个元素算一遍、结果 push 进一个新数组。<code>|text| …</code> 是<strong>就地写出来的匿名小函数</strong>（竖线之间是参数），把每段文本包成一个 <code>ContentItem::InputText</code>；<code>.collect()</code> 把结果攒成 <code>Vec</code>。用 <code>into_iter()</code>（而不是 <code>iter()</code>）意味着<strong>把元素直接搬走</strong>而不是借用——又是省一次拷贝。</li>
+    <li><code>Some(ResponseItem::Message { … })</code>——把造好的 Message 包成"有值"再返回。结尾的 <code>..</code> 又是「其余字段用默认值」（跟上一节表格里那个 <code>..</code> 同一个语法）。<code>phase: None</code> 里的 <strong>phase</strong> 是 Codex 内部标记"这条消息属于本轮哪个阶段"的字段，跟本页主题无关，扫过即可。</li>
+  </ul>
+
+  <figure>
+    <svg viewBox="0 0 760 320" role="img" aria-label="Codex 上下文落点">
+      <defs>
+        <marker id="ar3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+      <g class="arrow">
+        <path d="M224 61 L470 63" marker-end="url(#ar3)"/>
+        <path d="M224 127 L470 149" marker-end="url(#ar3)"/>
+        <path d="M224 169 L470 190" marker-end="url(#ar3)"/>
+        <path d="M224 211 L470 204" marker-end="url(#ar3)"/>
+        <path d="M224 271 L470 273" marker-end="url(#ar3)"/>
+      </g>
+      <g>
+        <rect class="box-cx" x="24" y="46" width="200" height="30" rx="5"/>
+        <text class="lbl-cx" x="124" y="65" text-anchor="middle">prompt.md（system 全文）</text>
+        <rect class="box" x="24" y="112" width="200" height="30" rx="5"/>
+        <text class="lbl" x="124" y="131" text-anchor="middle">权限/沙箱/技能/协作</text>
+        <rect class="box-hi" x="24" y="154" width="200" height="30" rx="5"/>
+        <text class="lbl-hi" x="124" y="173" text-anchor="middle">AGENTS.md</text>
+        <rect class="box-hi" x="24" y="196" width="200" height="30" rx="5"/>
+        <text class="lbl-hi" x="124" y="215" text-anchor="middle">environment_context</text>
+        <rect class="box" x="24" y="256" width="200" height="30" rx="5"/>
+        <text class="lbl" x="124" y="275" text-anchor="middle">工具结果 + 图片</text>
+      </g>
+      <g>
+        <rect class="box-cx" x="470" y="46" width="270" height="34" rx="6"/>
+        <text class="lbl-cx" x="605" y="67" text-anchor="middle">instructions: String（顶层）</text>
+        <rect class="box" x="452" y="100" width="288" height="200" rx="6"/>
+        <text class="lbl mono" x="468" y="118" text-anchor="start">input: Vec&lt;ResponseItem&gt;</text>
+        <rect class="box" x="470" y="134" width="252" height="30" rx="5"/>
+        <text class="lbl" x="596" y="153" text-anchor="middle">developer 消息 · 权限/技能</text>
+        <rect class="box-hi" x="470" y="176" width="252" height="42" rx="5"/>
+        <text class="lbl-hi" x="596" y="192" text-anchor="middle">user 消息</text>
+        <text class="cap" x="596" y="210" text-anchor="middle">AGENTS.md + environment</text>
+        <text class="cap" x="596" y="246" text-anchor="middle">… 会话历史 · assistant / reasoning …</text>
+        <rect class="box" x="470" y="258" width="252" height="30" rx="5"/>
+        <text class="lbl" x="596" y="277" text-anchor="middle">function_call_output（工具结果）</text>
+      </g>
+    </svg>
+    <figcaption>Codex 只有 prompt.md 进顶层 instructions；其余全部变成 ResponseItem 排进 input——AGENTS.md 与环境合进一条 user 消息，权限/技能进 developer 消息。</figcaption>
+  </figure>
+
+  <h3>历史消息与角色：ResponseItem 枚举</h3>
+
+  <p><code>input</code> 数组的每个元素都是一个 <code>ResponseItem</code>。它就是前面反复提到的那种<strong>「带数据的 enum」</strong>——同一个位置上可以装好几种完全不同的东西：值自己<strong>带着一个标签</strong>说明"我现在是哪一种"，而每一种形态还能各自携带一组<strong>不一样的字段</strong>（"消息"带着 role 和正文，"工具结果"带着 call_id 和输出，字段根本对不上）。它跟普通枚举的区别就在"能带数据"这四个字；跟 C 语言那种共用一块内存的 union 的区别，则在于<strong>它自己记着现在装的是谁</strong>，编译器会逼你先判断是哪一种、才准去取里面的字段。这个类型头上标着一行 <code>#[serde(tag = "type", rename_all = "snake_case")]</code>。</p>
+
+  <p>这行 <code>#[…]</code> 是 <strong>attribute（属性）</strong>，可以当成 C++ 里的注解/特性标记。<strong>serde</strong> 是 Rust 生态里干序列化/反序列化的标准库（<strong>序列化</strong>=把内存里的结构体转成能传输的文本/字节，这里就是转 JSON；反过来叫反序列化）。<code>tag = "type"</code> 的意思是：转成 JSON 时，<strong>把"当前是哪个变体"的名字写进一个叫 <code>type</code> 的字段</strong>；<code>rename_all = "snake_case"</code> 把变体名转成蛇形。所以线上传的每个 item 长这样：<code>{"type":"message", …}</code> / <code>{"type":"function_call_output", …}</code>——收发双方就靠这个 <code>type</code> 字段认出它是哪种 item。</p>
+
+  <div class="note">
+    <strong>先声明一句：下面这个代码块是<em>速写</em>，不是能编译的原文。</strong>原 enum 在 <code>models.rs</code> 里有一百多行，全贴出来只会淹没重点，所以我做了两处删减，<strong>提前跟你交代清楚，免得你把我的省略当成 Rust 语法</strong>：<br>
+    · 字段列表被我砍掉了大半，只留下跟本页有关的几个，其余用 <code>..</code> 顶掉。<strong>注意这个 <code>..</code> 和前面 responses-lite 那段里的 <code>..</code> 不是一回事</strong>：那边是在<strong>构造</strong>一个结构体、<code>..</code> 表示"其余字段用默认值"，是<strong>真语法</strong>；这里是在<strong>定义</strong>一个 enum，Rust 里<strong>不存在</strong>这种写法，纯粹是我在偷懒。<br>
+    · 最后那十来个变体我只列了名字、用 <code>//</code> 注释掉了——因为"把名字用顿号串成一行"当然也不是合法 Rust。<br>
+    行尾的 <code>// :944</code> 之类是它在源文件里的行号，方便你自己去翻原文。
+  </div>
+
+  <pre><code>pub enum ResponseItem {
+    AdditionalTools { id, role: String, tools: Vec&lt;Value&gt; },
+    Message { id, role: String, content: Vec&lt;ContentItem&gt;, phase, .. },   // :944  普通消息
+    AgentMessage { id, author, recipient, content, .. },                   // :960  多 agent 之间传话
+    Reasoning { .. },                                                      // :971  模型的思考内容
+    FunctionCall { .. },                                                   // :997  模型发起的工具调用
+    FunctionCallOutput { call_id, output: FunctionCallOutputPayload, .. }, // :1034 工具结果
+
+    // ↓ 剩下这些变体跟本页主题无关，我只列名字、不展开字段（这几行是注释，不是代码）：
+    // CustomToolCall、CustomToolCallOutput、LocalShellCall、WebSearchCall、
+    // ToolSearchCall、ImageGenerationCall、Compaction、…… 以及兜底的 Other
+}</code></pre>
+  <span class="src">codex-rs/protocol/src/models.rs:935-1077</span>
+
+  <p><strong>这个 enum 是理解两家差异的关键，值得停一下。</strong>整个 <code>input</code> 就是<strong>一个数组，里面混着好几种完全不同的东西</strong>：普通消息、模型的思考、工具调用、工具结果、压缩摘要（<code>Compaction</code>，历史太长时的压缩产物，见 <a href="../deep-dives/q4-compaction-prompt.html">q4 · compaction 提示词</a>）、子 agent 之间的传话（<code>AgentMessage</code>）……<strong>它们各自是一等公民</strong>。想象一个数组，每一格都可以是这十几种东西里的任意一种，每格自己带着 <code>"type"</code> 标签报出身份——序列化到线上就真的长这样：<code>[{"type":"message",…}, {"type":"reasoning",…}, {"type":"function_call",…}, {"type":"function_call_output",…}]</code>。</p>
+
+  <p>对比一下 ClaudeCode：那边只有 user / assistant 两种消息，上面这些东西全都得<strong>化装成消息里的 content block</strong> 才能存在（工具调用是 assistant 消息里的一个 block，工具结果是 user 消息里的一个 block——回想热身例子）。同一件事，两种建模。</p>
+
+  <p>还有一个结构性差异：<code>Message.role</code> 是<strong>一根自由字符串</strong>——<code>"user"</code> / <code>"assistant"</code> / <code>"developer"</code> / <code>"system"</code> 都能往里填。Anthropic 那边只有 user/assistant 两个 role 加一个独立 system 字段，想加个"开发者层"只能靠文本约定（还记得 <code>&lt;system-reminder&gt;</code> 吗）。</p>
+
+  <p>消息正文里装的是 <code>ContentItem</code>：</p>
+
+  <pre><code>pub enum ContentItem {
+    InputText  { text: String },
+    InputImage { image_url: String, detail: Option&lt;ImageDetail&gt; },
+    OutputText { text: String },
+}</code></pre>
+  <span class="src">codex-rs/protocol/src/models.rs:845-858</span>
+
+  <p><strong>读法</strong>：<code>Input*</code> = 我们发进去的，<code>Output*</code> = 模型吐出来的（历史里两种都有：模型上一轮的回答会以 <code>OutputText</code> 的形态留在数组里，下一轮原样发回去）。<strong>记号拆解</strong>：又是一个"带数据的 enum"——一条消息的 content 是<strong>一个列表</strong>，列表里的每一格要么是一段文本、要么是一张图，各自带着自己的标签。所以图文可以混排在同一条消息里。</p>
+
+  <h3>工具结果：独立的 function_call_output item（不是 user 消息）</h3>
+
+  <p>还记得 ClaudeCode 是拿一条 user 消息回填工具结果吗？Codex 完全不同：工具结果<strong>不是</strong>消息，而是一个专门的 item 类型 <code>ResponseItem::FunctionCallOutput</code>，与模型发出的 <code>ResponseItem::FunctionCall</code>（模型说「我要调这个函数」）按 <code>call_id</code> 配对——<code>call_id</code> 就是 ClaudeCode 那边 <code>tool_use_id</code> 的对应物，都是"认领结果"的钥匙。</p>
+
+  <figure>
+    <svg viewBox="0 0 760 235" role="img" aria-label="工具结果回填的两种形态对照">
+      <defs>
+        <marker id="ar4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+      <g>
+        <text class="lbl-cc mono" x="180" y="20" text-anchor="middle">ClaudeCode · 一切都得装进 messages[]</text>
+        <rect class="box-cc" x="34" y="34" width="292" height="48" rx="6"/>
+        <text class="lbl-cc" x="180" y="54" text-anchor="middle">assistant 消息</text>
+        <text class="cap" x="180" y="72" text-anchor="middle">content: [ tool_use · id = tu_1 ]</text>
+        <path class="arrow" d="M180 84 L180 108" marker-end="url(#ar4)"/>
+        <rect class="box-cc" x="34" y="112" width="292" height="48" rx="6"/>
+        <text class="lbl-cc" x="180" y="132" text-anchor="middle">user 消息（程序假扮的）</text>
+        <text class="cap" x="180" y="150" text-anchor="middle">content: [ tool_result · tool_use_id = tu_1 ]</text>
+        <text class="cap" x="180" y="186" text-anchor="middle">工具结果只能寄生在 user 消息里</text>
+        <text class="cap" x="180" y="204" text-anchor="middle">协议规定，没得选</text>
+      </g>
+      <g>
+        <text class="lbl-cx mono" x="580" y="20" text-anchor="middle">Codex · 每样东西都是一等 item</text>
+        <rect class="box-cx" x="434" y="34" width="292" height="48" rx="6"/>
+        <text class="lbl-cx" x="580" y="54" text-anchor="middle">FunctionCall item</text>
+        <text class="cap" x="580" y="72" text-anchor="middle">call_id = c1 · 模型发起</text>
+        <path class="arrow" d="M580 84 L580 108" marker-end="url(#ar4)"/>
+        <rect class="box-cx" x="434" y="112" width="292" height="48" rx="6"/>
+        <text class="lbl-cx" x="580" y="132" text-anchor="middle">FunctionCallOutput item</text>
+        <text class="cap" x="580" y="150" text-anchor="middle">call_id = c1 · 程序回填</text>
+        <text class="cap" x="580" y="186" text-anchor="middle">工具结果自成一种 item，不占 role</text>
+        <text class="cap" x="580" y="204" text-anchor="middle">同样没得选，只是协议不同</text>
+      </g>
+    </svg>
+    <figcaption>同一件事的两种建模：Anthropic 让工具结果寄生在 user 消息的 content block 里，OpenAI 让它自成一个 item。配对钥匙一个叫 tool_use_id，一个叫 call_id。</figcaption>
+  </figure>
+
+  <p>工具结果的内容用一个专门的枚举装，注意它<strong>可以带图</strong>：</p>
+
+  <pre><code>pub enum FunctionCallOutputContentItem {
+    InputText { text: String },
+    InputImage { image_url: String, detail: Option&lt;ImageDetail&gt; },   // 工具结果可带图
+    EncryptedContent { encrypted_content: String },
+}</code></pre>
+  <span class="src">codex-rs/protocol/src/models.rs:1832-1847</span>
+
+  <p><strong>这段在干什么</strong>：定义"一块工具输出可以是什么"。<strong>记号拆解</strong>：还是那种三选一的"带数据的 enum"——要么是文本，要么是图片（<code>detail: Option&lt;ImageDetail&gt;</code> = 一个可填可不填的清晰度级别），要么是 <code>EncryptedContent</code>（服务端加密内容，客户端原样存、原样透传，自己解不开也不该解——就是前面 <code>include: ["reasoning.encrypted_content"]</code> 拿回来的那种东西）。</p>
+
+  <h3>图片 / 文件：image_url 字符串 + detail 级别</h3>
+
+  <p>Codex 的图片是 <code>image_url: String</code>（一根字符串，可以是 data URI 也可以是网址）<strong>加一个 detail 级别</strong>，不是 Anthropic 那种 <code>source:{type:base64,…}</code> 的嵌套结构：</p>
+
+  <pre><code>pub enum ImageDetail { Auto, Low, High, Original }
+DEFAULT_IMAGE_DETAIL = ImageDetail::High</code></pre>
+  <span class="src">codex-rs/protocol/src/models.rs:881-890</span>
+
+  <p><strong>记号拆解</strong>：终于来了一个跟 <code>enum class</code> 一模一样的东西——四个取值，谁也不带数据。<code>detail</code> 控制模型看图的精细度（越细越贵），默认 <code>High</code>。</p>
+
+  <p>对不支持图片的模型、或走 lite 协议的模型，有三处降级手段：</p>
+  <ul>
+    <li><code>strip_image_details()</code>——把所有 <code>detail</code> 置成 <code>None</code>，省 token。入口是 <code>get_formatted_input_for_request</code>，在 <code>use_responses_lite</code> 时调用。<span class="src">codex-rs/core/src/client_common.rs:52-102</span></li>
+    <li><code>for_prompt(input_modalities)</code>——模型"能吃的模态"里不含 <code>Image</code> 时，<code>normalize_history</code> 直接把历史里的图片整个剥掉。<span class="src">context_manager/history.rs:137-144</span></li>
+    <li><code>replace_last_turn_images()</code>——把工具输出里的图片替换成占位文本（保留"这里本来有张图"的语义，但不再花 token 传它）。<span class="src">context_manager/history.rs:208-238</span></li>
+  </ul>
+
+  <h2>直接对照</h2>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>维度</th><th>ClaudeCode（Messages API）</th><th>Codex（Responses API）</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>API 协议</td><td><code>system[] + messages[] + tools[]</code></td><td><code>instructions(String) + input[] + tools[]</code></td></tr>
+        <tr><td>system prompt 形态</td><td>分段 <code>TextBlockParam[]</code> 数组，每块可挂 cache_control，中间插 boundary marker<br><span class="src">prompts.ts:114 / 560-576</span></td><td>单个 <code>instructions</code> 字符串（prompt.md 全文）；仅 responses-lite 改塞 input<br><span class="src">client.rs:842-860</span></td></tr>
+        <tr><td>身份前缀</td><td>独立 system 块，可 org 级缓存<br><span class="src">system.ts:10-12</span></td><td>写死在 prompt.md 第一行</td></tr>
+        <tr><td>项目指令 CLAUDE.md / AGENTS.md</td><td><code>&lt;system-reminder&gt;</code> 包裹的<strong>第一条 user 消息</strong>，isMeta，<code># claudeMd</code> 段<br><span class="src">utils/api.ts:449-474</span></td><td><code>UserInstructions</code> fragment，<code>role:"user"</code>，<code># AGENTS.md instructions</code> 标记，合进 input 前部 user 消息<br><span class="src">session/mod.rs:3431-3472</span></td></tr>
+        <tr><td>env / cwd / git</td><td>env 进 system 的 <code># Environment</code> 段；git status <strong>追加到 system 尾部</strong></td><td>环境进 <code>role:"user"</code> 的 <code>&lt;environment_context&gt;</code> XML；权限进 <code>role:"developer"</code> 消息</td></tr>
+        <tr><td>可用 role</td><td>仅 user / assistant（system 是独立字段）</td><td>user / assistant / <strong>developer</strong> / system（role 是自由字符串），外加结构化 item 类型</td></tr>
+        <tr><td>工具结果回填</td><td><strong>user 消息</strong>内的 <code>tool_result</code> block，配 <code>tool_use_id</code><br><span class="src">toolExecution.ts:400</span></td><td>独立 item <code>FunctionCallOutput</code>，配 <code>call_id</code><br><span class="src">models.rs:1034</span></td></tr>
+        <tr><td>图片编码</td><td><code>{type:'image', source:{type:'base64', media_type, data}}</code></td><td><code>image_url: String</code> + <code>detail: High</code></td></tr>
+        <tr><td>prompt cache 策略</td><td>客户端<strong>显式</strong>断点：system 分块 + 恰好 1 个 message 级 <code>cache_control</code>（划范围）+ boundary marker + 前缀内 tool_result 挂 <code>cache_reference</code>（起名字，供日后 <code>cache_edits</code> 点名删除）<br><span class="src">claude.ts:3078-3208</span></td><td>服务端托管：<code>prompt_cache_key</code> + <code>store</code>，客户端零断点</td></tr>
+        <tr><td>上下文注入时机</td><td>每次 query 由 <code>prependUserContext</code> / <code>appendSystemContext</code> 现拼</td><td>每个 turn 由 <code>build_initial_context_*</code> 重建成 ResponseItem 装进 history</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2>为什么是这样，不是那样</h2>
+
+  <p><strong>1. 协议决定形态，不是品味决定形态。</strong>「工具结果用什么 role」「图片怎么编码」这类差异，本质是两家 API 契约不同：Anthropic Messages API 把 system 单列、要求工具结果以 user 角色的 tool_result 回填、图片走 base64 source——ClaudeCode 只能顺着来。OpenAI Responses API 把 instructions 单列为字符串、支持 developer 角色、工具调用/结果是一等 item、图片走 image_url——Codex 也只能顺着来。看清这一层，你就不会去问"谁的设计更好"了：他们都没得选。</p>
+
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode</span> 复杂度来自缓存经济学</h4>
+      <p><strong>2.</strong> Anthropic 的缓存要客户端<strong>自己打断点</strong>，于是 ClaudeCode 只能把 system 切成「静态可缓存前缀 + 动态尾部」，用 boundary marker 划界、把每会话都会变的东西一律往后挪，再加恰好一个 message 级 marker，再用 <code>cache_reference</code> 给前缀内的工具结果起名字好日后点名删除。源码注释说得很直白：任何"每会话都不同的比特"要是前置了，前缀哈希的变体数就会 2 的 N 次方地涨，缓存等于白建。控制更细，代码更重——这份复杂度是拿钱换来的。</p>
+      <span class="src">prompts.ts:343-351 · claude.ts:3089 / 3164-3208</span>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex</span> 把缓存丢给服务端</h4>
+      <p><strong>3.</strong> Codex 只发一个 <code>prompt_cache_key</code> + <code>store</code> 标志，客户端一行断点逻辑都没有——<strong>更简单，但对命中率的控制也更弱</strong>。省下来的心力换到了别处：它有 developer 角色，能把「系统级但每轮可变」的权限/技能/协作模式，跟「用户级」的 AGENTS.md/环境干净地分成两条消息，层次更清晰，也贴合 Responses API 里 system &gt; developer &gt; user 的优先级语义。</p>
+      <span class="src">client.rs:888 · prompt.md:26（system/developer 指令优先于 AGENTS.md）</span>
+    </div>
+  </div>
+
+  <p><strong>4. 项目指令该放哪儿，两家给出了同一个答案。</strong>ClaudeCode 把 CLAUDE.md 放第一条 user 消息，Codex 把 AGENTS.md 放 input 前部的 user 消息——路径不同，落点一致：<strong>都不进可缓存的 system 前缀</strong>。理由前面说过：项目指令随仓库变，进 system 就是天天击穿缓存。两个团队各自撞过墙，得出同一条经验。区别只剩包装纸：一个用 <code>&lt;system-reminder&gt;</code>，一个用 <code># AGENTS.md instructions</code> + <code>&lt;INSTRUCTIONS&gt;</code>。</p>
+
+  <h2>可以内化什么</h2>
+
+  <ul>
+    <li><strong>「上下文工程」= 决定每一块信息进哪个字段。</strong>它不是拼字符串，而是<strong>路由</strong>：system / user / developer / tool-result 各有各的语义和缓存后果。你要自己做一个 agent，第一步就该画那张落点图——哪块进哪个字段，想清楚再写代码。</li>
+    <li><strong>可缓存前缀是稀缺资源，别往里塞会变的东西。</strong>两个项目不约而同地把 CLAUDE.md / AGENTS.md 挡在 system 之外。凡是「每会话/每仓库都会变」的内容，一律往后放。连"浏览器中途连上要不要补一段说明"这种小事都得先算这笔账（还记得那句 <code>busts the prompt cache when chrome connects late</code> 吗）。这条规则你换到任何一家 API 上都成立。</li>
+    <li><strong>system prompt 不一定是一根字符串。</strong>ClaudeCode 用 <code>TextBlockParam[]</code> + boundary marker 把它切成「静态前缀 / 动态尾部」——这个形状是被 Anthropic 的显式缓存断点逼出来的。你对接哪家 API，就会长出哪家的形状。</li>
+    <li><strong>工具结果的 role 是协议特征，不是你能自由挑的。</strong>Messages API 要求工具结果以 user 消息 + <code>tool_result</code> block 回填（配 <code>tool_use_id</code>）；Responses API 用一等的 <code>function_call_output</code> item（配 <code>call_id</code>）。看懂这一点，以后瞄一眼陌生代码就能判断它在对接哪家。</li>
+    <li><strong>「改前缀」和「改服务端缓存」是两回事。</strong><code>cache_reference</code> + <code>cache_edits</code> 这套的精髓是：<strong>本地一个字节都不动</strong>，只在请求尾巴上追加一句"把那块从缓存里删了"。想省窗口又不想炸缓存时，这是唯一的正解——别去撕前缀那本书的第 3 页，去最后一页贴便条。</li>
+    <li><strong>历史不是原样发出去的。</strong>ClaudeCode 出门前要过四道清洗（补齐孤儿 tool_use、删 advisor 块、限图片数），Codex 每轮 <code>for_prompt</code> 也会规整历史、按模态剥图。这些"脏活"是你自己写 agent 时最容易漏、也最容易在半夜炸掉的地方——尤其是 <code>ensureToolResultPairing</code>：用户一个 Ctrl-C，你的下一个请求就 400。</li>
+    <li><strong>developer 角色买来的是「一层清晰」。</strong>同一个需求——把"系统注入的东西"和"真人说的话"分开——Codex 有 developer 角色可用，ClaudeCode 只能靠 <code>&lt;system-reminder&gt;</code> 文本约定 + <code>isMeta</code> 标记来凑。能力弱的协议，harness 就得多写代码去补。</li>
+  </ul>
+
+  <p>再往下，「上下文塞进去之后、变长了怎么办」是另一个大题目——那属于 <a href="../concepts/05-context-state.html">05 · 上下文与状态</a> 和 <a href="../deep-dives/q4-compaction-prompt.html">q4 · compaction 提示词</a> 的地盘。这一页只管「一次请求是怎么拼出来的」。</p>
+
+  <div class="rel">
+    <h4>相关</h4>
+    <ul>
+    <li><a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 怎么被调用</a></li>
+    <li><a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · TS / Rust 语法速览</a></li>
+    <li><a href="../concepts/05-context-state.html">05 · 上下文与状态</a></li>
+    <li><a href="../deep-dives/q2-tool-schema-wire.html">q2 · tool-schema-wire</a></li>
+    <li><a href="../deep-dives/q4-compaction-prompt.html">q4 · compaction 提示词</a></li>
+    </ul>
+  </div>
+
+  <div class="foot">
+    源码分析基于 <a href="https://github.com/Rito-w/ClaudeCode">Rito-w/ClaudeCode</a> 与 <a href="https://github.com/openai/codex">openai/codex</a>。所有论断可指到 文件:行号。
+  </div>
+
+</div>
+</body>
+</html>

@@ -1,0 +1,1289 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LLM 还在吐字，工具就已经跑起来了 · WTFisHarness</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<div class="wrap">
+
+  <nav class="nav">
+    <a href="../index.html" class="home">WTFisHarness</a>
+    <a href="../index.html#foundations">前置知识</a>
+    <a href="../index.html#concepts">九大组件</a>
+    <a href="../index.html#deep">专项深挖</a>
+    <a href="../graph.html">关系图</a>
+    <span class="spacer"></span>
+    <a href="https://github.com/Rito-w/ClaudeCode">ClaudeCode</a>
+    <a href="https://github.com/openai/codex">Codex</a>
+  </nav>
+
+  <div class="crumb"><a href="../index.html#deep">专项深挖</a> / q10 · streaming-tool-calls</div>
+
+  <h1>LLM 还在吐字，工具就已经跑起来了</h1>
+  <p class="lede">直觉里的流程是：等 LLM 说完 → 解析 → 调工具 → 等结果 → 再问 LLM。真实的 harness 比这激进得多——它在 SSE 流中途就能把一个工具发出去执行，和模型继续输出重叠；也比这保守得多——它绝不会拿半截 JSON 去猜参数。本页把一次 API 调用内部的微观时序拆开：事件级的解析、锁级的调度、协议级的回填。</p>
+
+  <div class="note">
+    <strong>四个词先说清楚。</strong>
+    <ul>
+      <li><strong>SSE（Server-Sent Events）</strong>：一条长连接上，服务端把回复<em>一小段一小段</em>推过来，每段叫一个「事件」。它是单向的：只有服务端往客户端写，客户端在这条流上说不了话。这一点后面会变成整章的关键。</li>
+      <li><strong><code>tool_use</code> / <code>tool_result</code></strong>：模型自己不能执行任何东西，它只能在回复里吐出一个结构化的请求块（<code>tool_use</code>：我想调 <code>Read</code>，参数是这个路径），真正动手的是 harness，做完再把结果包成 <code>tool_result</code> 塞回历史。不熟的话先看 <a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 怎么被调用</a>。</li>
+      <li><strong>schema（参数规格）</strong>：一份「这个工具的参数应该长什么样」的说明书——有哪些字段、每个字段是什么类型、哪些必填。<code>Read</code> 的 schema 大致是「必须有一个叫 <code>file_path</code> 的字符串字段」。它有两个用途：一是随工具列表发给模型，告诉模型该怎么填；二是模型填完之后，harness 拿它<strong>反过来检查模型填得对不对</strong>——这一步就叫「schema 校验」，本页会反复出现。它长什么样、怎么发给模型，见 <a href="q2-tool-schema-wire.html">Q2 · 工具注册表以何种形式告诉 LLM</a>。</li>
+      <li><strong>agent loop</strong>：「问模型 → 替它干活 → 回填 → 再问」的那个 <code>while</code> 循环。骨架见 <a href="q6-minimal-loop.html">Q6 · 最小 agent-loop</a>。<strong>本页讲的是这个循环体内部的一帧</strong>：q6 是 <code>while</code>，q10 是 <code>while</code> 里那一次 API 调用从开始到结束的全过程。</li>
+    </ul>
+    代码是 TypeScript 和 Rust。凡是不常见的语法（<code>yield</code>、<code>for await</code>、<code>?.</code>、<code>trait</code>、<code>.await</code>……）和没交代过的术语（MCP、token、AbortController……），第一次出现时都会在紧挨着的地方用大白话讲一遍，<strong>读的时候不用往回翻，也不用先去别处补课</strong>；碰到<em>整段</em>陌生的语言（第三节那段 Rust），讲解会摆在代码<em>前面</em>，不让你先对着看不懂的东西干瞪眼。系统对照见 <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · TS / Rust 语法速览</a>。<br>
+    <strong>还有一条给读者的许可：所有语法讲解都装在紧挨代码的括号或列表里，主线论点并不依赖它们。</strong>哪一段看着累了，跳过语法段、只跟着加粗的结论往下走，整章的逻辑照样是完整的——语法可以第二遍再补。
+  </div>
+
+  <div class="key">
+    <span class="l">直接回答</span>
+    执行的触发点<strong>不是「整条回复结束」，而是「某一个工具调用块闭合」</strong>——也就是流里传来「<em>这一个</em>工具调用的参数已经说完了」的那一刻。两家协议各有一个事件代表这件事（ClaudeCode 叫 <code>content_block_stop</code>，Codex 叫 <code>OutputItemDone</code>；这两个名字现在只当标签记住就行，第二节和第四节会把它们各自摆出来看）。只要参数完整、schema 校验通过、权限允许、并发安全，四个条件齐了就<strong>立刻开跑</strong>，可以和模型继续输出重叠。<br>
+    但工具结果<strong>绝不可能「写回」正在进行的那条 HTTP 响应流</strong>——那条流是服务端到客户端的单向输出通道。要让模型看见结果，只能<strong>发起下一次请求</strong>。<strong>这就是 agent loop 必须存在的物理原因：它不是一个设计选择，是 HTTP 半双工留下的疤。</strong><br>
+    （<strong>半双工</strong>：同一条连接上两个方向<strong>只能轮流说话，不能同时说</strong>——客户端先把请求说完，接下来就只剩服务端往回吐，客户端在这条流上再也插不上嘴。两边能同时说的叫<strong>全双工</strong>，比如 WebSocket。这一句是整章的地基，第七节会回到它。）
+  </div>
+
+  <h2>一、天真的流程，和它错在哪</h2>
+
+  <p>如果让人凭直觉写一个 agent，多半会写成这样：</p>
+
+<pre><code>回复 = 调模型(历史)          // 阻塞，等它说完
+工具请求 = 解析(回复)         // 从完整文本里抠出 tool_use
+结果 = 执行(工具请求)         // 挨个跑
+历史 += 结果
+再来一轮</code></pre>
+
+  <p>这段伪代码<strong>能跑，而且语义完全正确</strong>。真实 harness 和它的差别不在正确性，在两处：</p>
+
+  <ul>
+    <li><strong>它把「等模型说完」和「跑工具」串起来了。</strong>模型吐完一个工具调用之后，往往还要接着吐第二个、第三个，甚至再写几百字解释。这段时间里第一个工具本可以已经在跑——白等了。</li>
+    <li><strong>它假设「解析」是一次性的。</strong>但流式协议下，参数是<strong>被切碎了送过来的</strong>。手里随时可能只有半个 JSON。什么时候才算「解析完了」，本身就是个需要设计的问题。</li>
+  </ul>
+
+  <p>两个项目对这两处给出的答案高度一致，但走到那儿的路径完全不同——而路径的差异，恰恰是被<strong>各自的 API 协议形状</strong>逼出来的。</p>
+
+  <h2>二、一个 tool call 在流里长什么样</h2>
+
+  <p>Anthropic 的流式接口不会一次性返回完整 JSON，它推的是一串 SSE 事件。一次 <code>Read</code> 调用大致这样到达：</p>
+
+<pre><code>message_start
+
+content_block_start
+  type = tool_use
+  id   = toolu_01
+  name = Read
+
+content_block_delta
+  delta.type         = input_json_delta
+  delta.partial_json = "{\"file_path\":"
+
+content_block_delta
+  delta.partial_json = "\"src/app.ts\"}"
+
+content_block_stop        &lt;-- 只带一个 index，不带任何负载
+
+message_delta
+message_stop</code></pre>
+
+  <p>请特别注意最后那行注释。<strong>工具参数是被切成多个 <code>input_json_delta.partial_json</code> 碎片流过来的，而闭合事件 <code>content_block_stop</code> 里没有完整参数</strong>——它只告诉你「第 <code>index</code> 号块说完了」。所以客户端<strong>别无选择，必须自己把碎片拼回来</strong>。拼的过程中，手里的字符串随时是非法 JSON：</p>
+
+  <figure>
+    <svg viewBox="0 0 700 250" role="img" aria-label="累积过程中前几步都是非法 JSON，只有闭合后才能解析">
+      <text x="20" y="24" class="cap">客户端手里的字符串（逐个 delta 累积）</text>
+
+      <rect x="20" y="40" width="400" height="34" rx="5" class="box"/>
+      <text x="34" y="62" class="lbl mono">{"file_path":</text>
+      <text x="440" y="62" class="lbl">✗ 非法 JSON — 不能 parse，更不能执行</text>
+
+      <rect x="20" y="90" width="400" height="34" rx="5" class="box"/>
+      <text x="34" y="112" class="lbl mono">{"file_path":"src/ap</text>
+      <text x="440" y="112" class="lbl">✗ 语义上还可能骗过你：路径是错的</text>
+
+      <rect x="20" y="140" width="400" height="34" rx="5" class="box-hi"/>
+      <text x="34" y="162" class="lbl-hi mono">{"file_path":"src/app.ts"}</text>
+      <text x="440" y="162" class="lbl-hi">✓ content_block_stop 到了，才敢 parse</text>
+
+      <path d="M 220 74 L 220 90" class="arrow" marker-end="url(#q10a1)"/>
+      <path d="M 220 124 L 220 140" class="arrow" marker-end="url(#q10a1)"/>
+      <defs>
+        <marker id="q10a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 0 0 L 10 5 L 0 10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <text x="20" y="205" class="cap">第二行是最危险的一种：它<tspan class="lbl-hi">恰好是合法前缀</tspan>，如果搞「猜测式执行」，就会去读一个不存在的文件 src/ap</text>
+      <text x="20" y="228" class="cap">规则因此非常简单：闭合之前，这个字符串没有任何语义，它只是一堆字节</text>
+    </svg>
+    <figcaption>参数在流里是碎的。中途任何一个快照都不可信——哪怕它看起来像个合法的 JSON 片段</figcaption>
+  </figure>
+
+  <h2>三、为什么只累积字符串、故意不做增量解析</h2>
+
+  <p>ClaudeCode 的做法极其朴素：<strong>把碎片当字符串一路加起来</strong>。</p>
+
+<pre><code>case 'input_json_delta':
+  // ...省略两处类型校验...
+  contentBlock.input += delta.partial_json
+  break</code></pre>
+  <span class="src">claudecode-src/src/services/api/claude.ts:2087-2112</span>
+
+  <p>这里有个类型上的小花招：<code>content_block_start</code> 收到 <code>tool_use</code> 时，先把这个块的 <code>input</code> 字段<strong>初始化成空字符串</strong>（<code>input: ''</code>），尽管它最终应该是个对象。<span class="src">claudecode-src/src/services/api/claude.ts:1995-2001</span> 也就是说，<code>input</code> 这个槽位在<strong>同一个名字底下先后装了两种东西</strong>：流还没结束时，它装的是一串还没解析的原始字节；闭合并解析之后，它才变成一个真正的参数对象。<strong>流式过程中的 <code>input</code> 不是「参数」，只是「参数的原料」。</strong>朴素，但很诚实。</p>
+
+  <p>真正有意思的是<strong>为什么不用 SDK 现成的封装</strong>。官方 SDK 提供了一个 <code>BetaMessageStream</code>，它会在每个 delta 到达时替你做一次「部分解析」，让你随时能拿到一个尽力而为的参数对象。ClaudeCode 明确地绕开了它，注释写得很直白：</p>
+
+<pre><code>// Use raw stream instead of BetaMessageStream to avoid O(n²) partial JSON parsing
+// BetaMessageStream calls partialParse() on every input_json_delta, which we don't need
+// since we handle tool input accumulation ourselves</code></pre>
+  <span class="src">claudecode-src/src/services/api/claude.ts:1818-1820</span>
+
+  <p>算一下这个 O(n²) 是怎么来的：假设参数被切成 n 个碎片，SDK 每收到一个碎片就把<strong>到目前为止的整个字符串</strong>重新解析一遍。第 1 次解析长度 1 的串，第 2 次解析长度 2 的串……总工作量是 1+2+…+n。一个 <code>Edit</code> 工具带着几百行新代码当参数时，n 可以是几千，这个平方就很疼了。而 ClaudeCode 需要的只是<strong>最后那一次解析</strong>，中间所有次都是纯浪费。</p>
+
+  <div class="note">
+    <strong>这是一个很好的工程品味样本：便利的抽象在流式高频场景下是有代价的。</strong>SDK 的 <code>partialParse</code> 不是坏设计——它服务的是「想在 UI 上实时显示参数长什么样」的需求。但主循环不需要那个，主循环只需要终点。<strong>看清一个抽象替调用方做了什么、以及那件事到底要不要，是绕开它的前提。</strong>
+  </div>
+
+  <h3>解析失败了怎么办：降级成空对象，而不是崩</h3>
+
+  <p>闭合之后，累积的字符串会走一次 <code>safeParseJSON</code>。如果解析失败（模型吐了非法 JSON，或者流被截断），代码<strong>不抛异常、不重试</strong>，而是把参数降级成一个空对象 <code>{}</code>：</p>
+
+<pre><code>if (typeof contentBlock.input === 'string') {
+  const parsed = safeParseJSON(contentBlock.input)
+  if (parsed === null &amp;&amp; contentBlock.input.length &gt; 0) {
+    // TET/FC-v3 diagnostic: the streamed tool input JSON failed to
+    // parse. We fall back to {} which means downstream validation
+    // sees empty input. ...
+    logEvent('tengu_tool_input_json_parse_fail', { ... })
+  }
+  normalizedInput = parsed ?? {}
+}</code></pre>
+  <span class="src">claudecode-src/src/utils/messages.ts:2676-2694（<code>normalizeContentFromAPI</code>）</span>
+
+  <p>这九行只做了三件事：<strong>累积出来的字符串还是字符串（说明这个块是流式拼出来的）→ 试着解析它 → 解析不出来就记一条埋点，然后拿空对象顶上。</strong>三处写法顺手说清：</p>
+
+  <ul>
+    <li><strong><code>TET/FC-v3</code> 是源码里的内部代号，不是什么公开概念。</strong>它和下一行埋点名字里的 <code>tengu_</code> 前缀是同一类东西——团队内部给某个项目、某一版功能起的名字（在这份快照里，几乎所有埋点事件都以 <code>tengu_</code> 开头）。<strong>它对代码行为没有任何影响，读到直接跳过</strong>；这行注释真正说的只是「流过来的工具参数 JSON 没解析成功」。</li>
+    <li><strong><code>logEvent(...)</code> 是打一条埋点</strong>：把「这里出了什么事」上报给统计后台，好知道线上这种解析失败到底有多常见。它不参与任何控制流。</li>
+    <li><strong><code>??</code> 是 TypeScript 的空值合并运算符</strong>：<code>a ?? b</code> 的意思是「<code>a</code> 要是没有值（<code>null</code> 或 <code>undefined</code>）就用 <code>b</code>」。所以 <code>parsed ?? {}</code> ＝ 解析成功就用解析结果，解析失败就用一个空对象。</li>
+  </ul>
+
+  <p>这个选择很讲究。空对象<strong>必然过不了后面的 schema 校验</strong>（<code>Read</code> 的 schema 要求 <code>file_path</code> 必填，空对象一个字段都没有），于是这次调用会走一条已经存在的、干净的失败路径——生成一条错误 <code>tool_result</code> 告诉模型「你的参数不对」，让模型自己重试。<strong>一个协议层的解析故障，被翻译成了一个模型能理解、能自己纠正的业务层错误。</strong>整条链路上没有任何地方需要写 try/catch 去兜底。</p>
+
+  <h3>Codex 走了反方向：它连累都不累积</h3>
+
+  <div class="note">
+    <strong>先交代一句「md」是什么——后面还会提到它两次。</strong>做这个网站之前，我们先写了一份很长的 markdown 分析笔记，逐节推演两个项目的上下文与工具流程（就是仓库里的 <code>docs/ClaudeCode和Codex上下文处理流程.md</code>，下文一律简称「md」）。<strong>它不是任何一方的官方文档，只是一份待核对的稿子。</strong><br>
+    本站每一页要干的事，就是<strong>拿真实源码去逐条核对那份笔记</strong>：对得上的采纳，对不上的当场纠正，笔记漏掉的补上。所以下文出现「md 说……」「md 没提……」的时候，指的都是这份稿子，而不是什么权威说法。
+  </div>
+
+  <p>那份 md 说 Codex「会先累积这些参数」。<strong>回到源码，事实不是这样。</strong></p>
+
+  <p>Codex 把原始 SSE 事件翻译成内部事件的地方是 <code>process_responses_event</code>。它认得的事件种类是一个明确的白名单。</p>
+
+  <p><strong>代码马上就贴。但那是本页第一段 Rust，所以先把记号认掉、再去看它</strong>——不然第一眼只能对着一堆没见过的符号干瞪眼。下面这六个记号在本页后面的 Rust 代码里反复出现，认这一次，往后就不用再回头翻了。</p>
+
+  <div class="note">
+    <strong>看 Rust 之前，六个记号一次认掉。</strong>
+    <ul>
+      <li><strong><code>Option</code>：装「有值 / 没值」的包装盒。</strong>「这个东西可能不存在」在 Rust 里不是用空指针表示的，而是把它装进一个盒子：有值就是 <code>Some(值)</code>，没值就是 <code>None</code>。想用里面的东西，<strong>必须先开盒</strong>——因此不存在「拿一个空指针直接解引用」这种事故。</li>
+      <li><strong><code>Result</code>：装「成功 / 失败」的包装盒。</strong>同一个套路的另一半。一个可能失败的函数，返回的不是结果本身，而是一个盒子：成功装成 <code>Ok(结果)</code>，失败装成 <code>Err(错误)</code>。<strong>调用方拿到它必须先看是哪一种，不能直接当结果用。</strong>所以下面那段代码里的 <code>Ok(Some(...))</code> 是<strong>两层盒子套在一起</strong>：外层 <code>Ok</code> 说「这次处理没出错」，内层 <code>Some</code> 说「而且确实产出了一个事件」——函数的返回值类型就是「可能失败，成功时也可能没有事件可给」，两种「可能」各占一层盒子。<br>（本页后面还会见到一个后缀 <code>?</code>，比如第十一节伪代码里的 <code>client.stream(...).await?</code>。它是 <code>Result</code> 的速记：<strong>盒子里是 <code>Err</code> 就当场把这个错误原样返回给调用方，是 <code>Ok</code> 就把里面的值取出来接着往下用。</strong>一个问号顶一段 if-判错-return。）</li>
+      <li><strong><code>类型名::变体名(数据)</code>：<code>Option</code> 和 <code>Result</code> 不是两个特例，它们是同一条通用规则的两个实例。</strong>这一条现在讲透，后面十几处写法就全都是同一个东西了。<br>
+      Rust 的<strong>枚举（<code>enum</code>）</strong>不只是一串常量名：<strong>它的每个分支都可以自己带一份数据，而且各分支带的数据可以完全不同类型。</strong>C 里的 enum 只能存一个整数标签；Rust 的 enum 是「<strong>标签 ＋ 这个标签自己捎带的那份数据</strong>」捆在一起。<code>Option</code> 就是一个有两个分支的枚举（<code>Some</code> 这个分支捎带一个值，<code>None</code> 这个分支什么都不带），<code>Result</code> 也是（<code>Ok</code> 捎带结果，<code>Err</code> 捎带错误）。它俩没有任何特殊待遇，只是标准库替你写好了而已。<br>
+      <strong>所以认准这个形状：只要看到 <code>某类型::某变体(...)</code>，就读作「这个枚举现在取的是这一个分支，括号里是这个分支捎带的数据」。</strong>本页后面的 <code>ResponseEvent::OutputItemDone(item)</code>（「这是一个『条目完成』事件，它捎着那个条目」）、<code>Either::Left(读锁守卫)</code>、<code>ResponseItem::FunctionCall { call_id, .. }</code>（捎带的数据也可以用花括号给字段起名字，而不是靠位置排队）——<strong>这些不是三种新语法，全是这一条规则。</strong><br>
+      顺带说清 <code>match</code>：它之所以和枚举是天生一对，就是因为它一边判断「现在是哪个分支」，一边<strong>把这个分支捎带的数据当场拆出来</strong>给你用——所以 <code>match</code> 是「加强版 <code>switch</code>」里那个「加强」的由来。</li>
+      <li><strong><code>&amp;</code>：引用，「借来用一下，不拿走」。</strong><code>&amp;x</code> 是把 <code>x</code> 借给别人看一眼，<code>x</code> 归谁不变。还要注意：Rust 的变量<strong>默认连改都不许改</strong>，要改必须写一个 <code>mut</code>。所以 <code>&amp;mut x</code> 就是「<strong>借出去，而且允许对方就地改</strong>」。本页后面出现的 <code>&amp;mut ctx</code>、<code>&amp;mut Vec&lt;ResponseItem&gt;</code> 都是这个意思：把这份数据借给函数，函数可以直接在原地修改它，不必复制一份再还回来。</li>
+      <li><strong><code>&amp;self</code>：方法签名里对「对象自己」的那个引用。</strong>它出现在参数表的第一位，代表「调用这个方法的那个对象本身」——相当于 C++ 成员函数里隐含的 <code>this</code>、Python 方法里显式写出来的 <code>self</code>，只不过 Rust 要求把它明写出来，还要写清楚是只读地借（<code>&amp;self</code>）还是要改（<code>&amp;mut self</code>）。第五节那几行 trait 方法签名开头的 <code>&amp;self</code>，就是它。</li>
+      <li><strong><code>pub</code> / <code>pub(crate)</code>：可见性修饰符，回答「这个东西允许谁看见」。</strong>Rust 里<strong>默认一切都是私有的</strong>——一个 struct、一个函数，前面什么都不写，就只有它所在的那个模块自己能用（<strong>模块</strong>大致相当于一个源文件或一个命名空间；把整个项目理解成一棵按目录展开的模块树就行）。往前加一个词，就是把可见范围往外放一档：
+      <ul>
+        <li><code>pub</code>＝<strong>完全公开</strong>，模块外面、甚至别的包都能用它。（<strong>包</strong>在 Rust 里叫 <strong>crate</strong>，就是一个可以独立编译出来的库或程序。<code>codex-rs/core</code>、<code>codex-rs/tools</code> 各自都是一个 crate。）</li>
+        <li><code>pub(crate)</code>＝<strong>只在本 crate 内部公开</strong>：这个包自己的各个模块随便用，但不对外暴露，别人 import 不到。</li>
+      </ul>
+      所以后面见到的 <code>pub(crate) struct ToolCallRuntime</code> 读作「这是 codex 这个包<strong>内部</strong>共用的一个类型，外人不需要知道它存在」。<strong>它只影响「谁能引用这个名字」，不影响代码做什么事</strong>——本页所有结论都跟它无关，看到就跳过。</li>
+    </ul>
+  </div>
+
+  <p>记号认完了，现在看代码。</p>
+
+<pre><code>match event.kind.as_str() {
+    "response.output_item.done" =&gt; {
+        if let Some(item_val) = event.item {
+            if let Ok(item) = serde_json::from_value::&lt;ResponseItem&gt;(item_val) {
+                return Ok(Some(ResponseEvent::OutputItemDone(item)));   // &lt;-- 整个 item，参数齐全
+            }
+            debug!("failed to parse ResponseItem from output_item.done");
+        }
+    }
+    "response.output_text.delta"           =&gt; { ... }   // 正文，给 UI 打字机
+    "response.custom_tool_call_input.delta" =&gt; { ... }  // 只有 custom tool 的输入 delta
+    "response.reasoning_summary_text.delta" =&gt; { ... }
+    // ... created / failed / incomplete / completed / output_item.added ...
+}</code></pre>
+  <span class="src">codex-src/codex-rs/codex-api/src/sse/responses.rs:326-459</span>
+
+  <p>有了这几个记号，这段代码就能逐行读下来了。<code>match</code> 按事件名逐个匹配分支。<code>if let Some(item_val) = event.item</code> 的意思是「<strong>如果 <code>event.item</code> 这个盒子里确实装着东西，就把它取出来叫 <code>item_val</code>，然后进这个花括号；盒子是空的就整段跳过</strong>」。同理 <code>if let Ok(item) = ...</code> 是「如果这次反序列化成功了（盒子是 <code>Ok</code> 那一种），就把结果取出来叫 <code>item</code>」。<code>serde_json::from_value::&lt;ResponseItem&gt;(...)</code> 则是把一坨 JSON 值按 <code>ResponseItem</code> 这个类型的形状<strong>反序列化</strong>成一个真正的对象（serde 是 Rust 里干这活儿的标准库）。最后那句 <code>return Ok(Some(ResponseEvent::OutputItemDone(item)))</code> 一口气套了三层，正好是刚认过的两条规则的合体：<strong><code>Ok</code>（没出错）里装着 <code>Some</code>（确实有事件要给），<code>Some</code> 里装着的那个事件，是 <code>ResponseEvent</code> 这个枚举的 <code>OutputItemDone</code> 分支，而这个分支捎带的数据就是 <code>item</code> 本身。</strong></p>
+
+  <p>白名单里<strong>没有 <code>response.function_call_arguments.delta</code></strong>——就是承载普通函数调用参数碎片的那个事件。它不在 <code>match</code> 的任何一个分支里，落到默认分支，<strong>被直接丢弃</strong>。</p>
+
+  <p>这不是我的推测，仓库里有一个测试<strong>把这件事钉死了</strong>：它往流里塞两个 delta 事件，然后断言输出的事件序列里第二个直接就是 <code>Completed</code>——中间那个 <code>function_call_arguments.delta</code> 一个事件都没产生：</p>
+
+<pre><code>async fn parses_tool_call_input_deltas() {
+    let events = run_sse(vec![
+        json!({ "type": "response.custom_tool_call_input.delta",
+                "item_id": "ctc_1", "call_id": "call_1", "delta": "*** Begin" }),
+        json!({ "type": "response.function_call_arguments.delta",
+                "item_id": "fc_1", "delta": "{\"input\":\"" }),      // &lt;-- 这条被吃掉
+        json!({ "type": "response.completed", "response": { "id": "resp1" } }),
+    ]).await;
+
+    assert_matches!(&amp;events[0], ResponseEvent::ToolCallInputDelta { .. } ...);
+    assert_matches!(&amp;events[1], ResponseEvent::Completed { .. });   // &lt;-- 直接跳到 Completed
+}</code></pre>
+  <span class="src">codex-src/codex-rs/codex-api/src/sse/responses.rs:898-927</span>
+
+  <p>（<strong>先把 <code>.await</code> 认掉</strong>，就是 <code>run_sse(...).await</code> 结尾那个后缀——它在本页还会出现好几次。<code>.await</code> 是异步的「<strong>等一下</strong>」：<strong>「这件事要花点时间，我在这一行等它出结果，等到了再往下走。」</strong>它和普通的阻塞式等待有一个关键区别：等的期间它<strong>不会把线程死死堵在这儿</strong>，线程会被让出去干别的活，结果好了再回到这一行接着跑。这里 <code>run_sse(vec![...]).await</code> 就是「把这三个事件喂进流，<em>等</em>它把处理后的事件序列吐完，拿到手叫 <code>events</code>」。眼下知道「<strong>见到 <code>.await</code> ＝ 在这一行等一个异步结果</strong>」就够用了；第六节会用到它更有意思的一面——那时候等的是一把锁。）</p>
+
+  <p>（这两行断言也得拆开讲，否则只能靠中文旁白猜结论。<code>assert_matches!</code> 名字后面带一个 <code>!</code>，说明它是个<strong>宏</strong>——先粗略理解成「一个会在编译期展开成一小段代码的东西」，用起来跟调用函数没区别。<code>assert_matches!(值, 模式)</code> 断言的是「<strong>这个值必须长得符合右边那个模式，否则测试当场失败</strong>」。模式里的 <code>ResponseEvent::ToolCallInputDelta { .. }</code> 是说「它必须是 <code>ToolCallInputDelta</code> 这一种事件」，而花括号里那两个点 <code>..</code> 的意思是「<strong>它里面还有别的字段，但我不关心，是什么都行</strong>」。所以这两行合起来读就是：<strong>输出的第 0 个事件是那条碎片事件，第 1 个事件直接就是 <code>Completed</code></strong>——中间塞进去的 <code>function_call_arguments.delta</code> 在输出里一点痕迹都没留下。上面的 <code>json!({ ... })</code> 同理也是个宏，作用是就地写出一个 JSON 值当输入。）</p>
+
+  <p><strong>为什么 Codex 敢丢？因为 Responses 协议在 <code>output_item.done</code> 里会把完整的 item 对象<em>整个再发一遍</em></strong>——参数、<code>call_id</code>、工具名全在里面，反序列化一下就是一个可执行的调用。Anthropic 的 <code>content_block_stop</code> 不带负载，所以 ClaudeCode <em>必须</em>重组；Responses 的 <code>output_item.done</code> 带完整负载，所以 Codex <em>不必</em>重组。</p>
+
+  <figure>
+    <svg viewBox="0 0 760 330" role="img" aria-label="两家的解析策略：CC 必须重组碎片，Codex 直接丢弃碎片">
+      <rect x="20" y="34" width="340" height="230" rx="7" class="box-cc"/>
+      <text x="36" y="58" class="lbl-cc">ClaudeCode · Anthropic Messages</text>
+
+      <rect x="40" y="72" width="300" height="26" rx="4" class="box"/>
+      <text x="52" y="90" class="lbl mono">content_block_start (id, name)</text>
+
+      <rect x="40" y="106" width="300" height="26" rx="4" class="box"/>
+      <text x="52" y="124" class="lbl mono">input_json_delta × N</text>
+      <text x="52" y="150" class="lbl-cc">↳ 必须累积：input += partial_json</text>
+
+      <rect x="40" y="164" width="300" height="26" rx="4" class="box-hi"/>
+      <text x="52" y="182" class="lbl-hi mono">content_block_stop（无负载）</text>
+
+      <text x="52" y="212" class="cap">闭合事件只给一个 index。参数只存在于</text>
+      <text x="52" y="230" class="cap">客户端自己拼出来的那个字符串里 —— 不拼就没有。</text>
+      <text x="52" y="252" class="lbl-cc">重组是强制的</text>
+
+      <rect x="400" y="34" width="340" height="230" rx="7" class="box-cx"/>
+      <text x="416" y="58" class="lbl-cx">Codex · OpenAI Responses</text>
+
+      <rect x="420" y="72" width="300" height="26" rx="4" class="box"/>
+      <text x="432" y="90" class="lbl mono">output_item.added</text>
+
+      <rect x="420" y="106" width="300" height="26" rx="4" class="box dashed"/>
+      <text x="432" y="124" class="cap mono">function_call_arguments.delta × N</text>
+      <text x="432" y="150" class="lbl-cx">↳ 白名单里没有它 → 丢弃</text>
+
+      <rect x="420" y="164" width="300" height="26" rx="4" class="box-hi"/>
+      <text x="432" y="182" class="lbl-hi mono">output_item.done（完整 item）</text>
+
+      <text x="432" y="212" class="cap">完成事件把整个 FunctionCall 对象再发一遍，</text>
+      <text x="432" y="230" class="cap">serde 反序列化直接得到参数。</text>
+      <text x="432" y="252" class="lbl-cx">重组是多余的</text>
+
+      <rect x="20" y="284" width="720" height="34" rx="5" class="box-hi"/>
+      <text x="380" y="306" class="lbl-hi" text-anchor="middle">两条相反的解析策略，同一条纪律：只在最后那个「闭合」事件上分派工具</text>
+    </svg>
+    <figcaption>协议的形状决定了解析器的形状。看起来「Codex 更省事」，但省事的是协议不是 harness</figcaption>
+  </figure>
+
+  <div class="note">
+    <strong>证据边界。</strong>上面这条结论是对<strong>当前公开源码</strong>（<code>process_responses_event</code> 的 match 分支 + 那个测试）的直接观察。它不代表 Responses 协议本身不发这个事件——事件肯定在网线上，只是 Codex 客户端选择不处理它。另外 <code>custom_tool_call_input.delta</code> 是被处理的，因为 <code>apply_patch</code> 这类工具要靠它在 UI 上实时画 diff（见下节）。
+  </div>
+
+  <h2>四、触发点：一个块闭合，就立刻开跑</h2>
+
+  <p>现在到了本章的核心时刻。<strong>工具执行的触发点在哪？</strong></p>
+
+  <p>ClaudeCode 的答案在 <code>content_block_stop</code> 的处理里：它把刚闭合的<strong>这一个</strong>内容块包成一条 assistant 消息，然后<strong>当场 <code>yield</code> 出去</strong>——不等 <code>message_stop</code>，不等后面还有没有别的块。</p>
+
+<pre><code>case 'content_block_stop': {
+  const contentBlock = contentBlocks[part.index]
+  // ...
+  const m: AssistantMessage = {
+    message: {
+      ...partialMessage,
+      content: normalizeContentFromAPI([contentBlock], tools, options.agentId),  // 这里做 JSON.parse
+    },
+    type: 'assistant',
+    // ...
+  }
+  newMessages.push(m)
+  yield m                       // &lt;-- 流还没结束，这条消息已经出去了
+  break
+}</code></pre>
+  <span class="src">claudecode-src/src/services/api/claude.ts:2171-2211</span>
+
+  <p><strong><code>yield</code> 是这段代码的关键，值得单独讲。</strong>它是 JS/TS <em>生成器函数</em>的关键字，语义和 Python 的 <code>yield</code> 完全一样：函数执行到 <code>yield m</code> 这一行，就把 <code>m</code> 这个值<strong>往外交出去一个</strong>，然后<strong>把自己整个冻在这一行</strong>——局部变量、执行位置全都原地保留；等外面的消费者要下一个了，函数才从冻住的地方解冻、接着往下跑。所以 <code>yield m</code> 不是「函数结束、返回 m」，而是「<strong>这条消息现在就交给上层，我自己还留在流处理的半路上，一会儿回来接着收后面的事件</strong>」。这正是「边收流边出货」的机制基础。（顺带一提，代码里的 <code>...partialMessage</code> 是<strong>展开语法</strong>：把 <code>partialMessage</code> 这个对象里的字段原样摊进新对象里，相当于先复制一份再改几个字段。）</p>
+
+  <p>接住它的是主循环。每收到一条 assistant 消息，就把里面的 <code>tool_use</code> 块<strong>逐个塞进执行器</strong>——注意这段代码是在 <code>for await</code> 消费流的循环<em>里面</em>。</p>
+
+  <p><strong>下面这段里会两次出现 <code>abortController.signal.aborted</code>，先给它一个锚点，免得第一眼没着落</strong>：读作「<strong>这一轮有没有被取消</strong>」——用户按了 ESC，它就是 <code>true</code>。按这个意思先往下走，代码后面第三段会把这个开关讲全。</p>
+
+<pre><code>for await (...) {                              // 还在消费 SSE
+  if (message.type === 'assistant') {
+    const msgToolUseBlocks = message.message.content.filter(
+      content =&gt; content.type === 'tool_use',
+    ) as ToolUseBlock[]
+
+    if (msgToolUseBlocks.length &gt; 0) {
+      toolUseBlocks.push(...msgToolUseBlocks)
+      needsFollowUp = true                     // 循环还得再转一圈
+    }
+
+    if (streamingToolExecutor &amp;&amp; !toolUseContext.abortController.signal.aborted) {
+      for (const toolBlock of msgToolUseBlocks) {
+        streamingToolExecutor.addTool(toolBlock, message)   // &lt;-- 立刻投递，开跑
+      }
+    }
+  }
+
+  // 同一个循环里，顺手把已经跑完的结果收走
+  if (streamingToolExecutor &amp;&amp; !toolUseContext.abortController.signal.aborted) {
+    for (const result of streamingToolExecutor.getCompletedResults()) {
+      if (result.message) {
+        yield result.message
+        toolResults.push(...normalizeMessagesForAPI([result.message], ...).filter(_ =&gt; _.type === 'user'))
+      }
+    }
+  }
+}</code></pre>
+  <span class="src">claudecode-src/src/query.ts:826-862</span>
+
+  <p><strong><code>for await</code> 是这里第二个要紧的语法。</strong>它是 JS 的异步循环：每一轮要取下一个元素时，如果元素<strong>还没到</strong>，它就<strong>在这里挂起等着</strong>，等到了再进循环体。所以这段代码<em>不是</em>「先把整条流收完，再遍历收到的东西」——而是「<strong>事件到一个、处理一个，处理完回去等下一个</strong>」。这个区别是本节的全部要害：<code>addTool(...)</code> 那一行是在流<em>还开着</em>的时候执行的。（另外 <code>content =&gt; content.type === 'tool_use'</code> 是个匿名函数，写法上相当于 Python 的 <code>lambda</code>；<code>as ToolUseBlock[]</code> 只是告诉编译器「这些元素的类型是 <code>ToolUseBlock</code>」，不产生任何运行时动作。）</p>
+
+  <p><strong>代码里还冒出来一个 <code>abortController</code>，也得当场讲清楚</strong>——第六节、第八节都还要反复用到它。<strong><code>AbortController</code> 是 JS 里表示「取消」的标准物件，本质就是一个能被到处传阅的开关。</strong>它分成两面：<strong>开关本体</strong>（<code>abortController</code>）握在有权喊停的人手里，喊停就是调一下它的 <code>.abort()</code>；<strong>只读的那一面</strong>（<code>.signal</code>）可以随便复制、传给任何一个需要被喊停的人，他们随时能查 <code>signal.aborted</code> 是不是已经被扳过了。用户按下 ESC、或者出了别的岔子要停手，扳的就是这个开关。所以代码里那句 <code>!toolUseContext.abortController.signal.aborted</code> 读作：<strong>「这一轮还没有被取消」</strong>——没被取消，才继续投递新工具、才去收结果。</p>
+
+  <p>为什么不用一个普通的布尔变量？因为需要被喊停的东西散落在各处：正在跑的子进程、正在等的网络请求、还在队列里排着的工具……把<strong>同一个 <code>signal</code></strong> 传给它们，一处扳动，所有人当场都能看见。<strong>而且这些开关还能组成一棵树</strong>：一个子开关挂在父开关下面，扳父的连子的一起断，扳子的不动父的——第六节讲「一个 Bash 挂了会连累谁」时用的正是这一手。（Codex 那边的对应物在代码里叫 <code>cancellation_token</code>，同一个东西的另一个名字。）</p>
+
+  <div class="note">
+    <strong>顺手拆掉一个同名陷阱：token 这个词在本页有两个毫不相干的含义，现在一次说清，省得后面撞上再愣一下。</strong>
+    <ul>
+      <li><strong>token ＝「令牌」</strong>：就是刚才那个 <code>cancellation_token</code>——一个可以到处传阅、用来查「是不是该停手了」的凭据。这是通用的编程术语，跟大模型没关系。</li>
+      <li><strong>token ＝「词元」</strong>：<strong>模型不是一个字符一个字符地读文本的，它先把文本切成一小块一小块，每一块就叫一个 token。</strong>一个 token 大致相当于一个常见英文单词、或一个长单词的一小截、或一两个汉字，标点和换行也各占一个。<strong>模型的一切计量都以它为单位</strong>：这次要处理多少内容、算多少钱、上下文最多装得下多长，数的都是 token 数。量级感受一下：几千行代码的上下文，就是几万个 token。第八节讲 prompt cache 时用的是这个含义。（<a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 怎么被调用</a> 里有更完整的说明。）</li>
+    </ul>
+    两个词拼写一样，出处完全不同，<strong>看到时按上下文认：跟「取消 / 中断」放在一起的是令牌，跟「长度 / 计费 / 缓存」放在一起的是词元。</strong>
+  </div>
+
+  <p>Codex 的结构<strong>惊人地同构</strong>。它的流消费循环是一个 <code>loop</code> + <code>match</code>，在 <code>OutputItemDone</code> 分支里把工具的 future 推进一个待办队列：</p>
+
+<pre><code>ResponseEvent::OutputItemDone(mut item) =&gt; {
+    // ...
+    let output_result = match handle_output_item_done(&amp;mut ctx, item, previously_streamed_item).await {
+        Ok(output_result) =&gt; output_result,
+        Err(err) =&gt; break Err(err),
+    };
+    if let Some(tool_future) = output_result.tool_future {
+        in_flight.push_back(tool_future);       // &lt;-- 流还在跑，工具已入队开跑
+    }
+    needs_follow_up |= output_result.needs_follow_up;
+}</code></pre>
+  <span class="src">codex-src/codex-rs/core/src/session/turn.rs:2046-2134</span>
+
+  <p>这段有三处写法得先点破，否则第一眼会卡住。</p>
+
+  <ul>
+    <li><strong><code>break Err(err)</code>——<code>break</code> 后面居然跟了一个值。</strong>这不是笔误：Rust 的 <code>loop</code> 循环<strong>本身可以有一个「返回值」</strong>。<code>break 某个值</code> 的意思是「<strong>跳出这个循环，并且把这个值当作整个循环的结果交出去</strong>」，外面可以直接用 <code>let 结果 = loop { ... };</code> 把它接住。所以这一行读作：<strong>出错了，就带着这个错误退出整条流消费循环，让外面拿到一个 <code>Err</code>。</strong>（不带值的、和常见写法一样的光杆 <code>break</code> 当然也能写，本页第十一节的伪代码里就有。）</li>
+    <li><strong><code>&amp;mut ctx</code></strong>：就是刚认过的可变引用——把 <code>ctx</code>（本轮的上下文）借给 <code>handle_output_item_done</code>，<strong>并且允许它就地修改</strong>。为什么必须是可改的？因为处理一个工具调用要往这份上下文里记东西（比如把这条 <code>FunctionCall</code> 写进历史），只借来看一眼是不够的。同理，上面分支头上的 <code>OutputItemDone(mut item)</code> 里那个 <code>mut</code>，也是在声明「拆出来的这个 <code>item</code> 变量后面还要被改」。</li>
+
+    <li><strong><code>needs_follow_up |= ...</code> 里的 <code>|=</code>：就是「或等于」</strong>，和 <code>x = x | y</code> 是一回事，写法含义都和 C 里的一样。用在一个布尔变量上，效果是「<strong>只要这一整条流里有过任何一次是 <code>true</code>，它就永远是 <code>true</code>，再也回不去</strong>」——一个只能从 false 拨到 true、拨不回来的开关。这里记的正是「这轮流里到底出现过工具调用没有」，也就是第十一节要用来决定「循环还转不转」的那一位信息。</li>
+  </ul>
+
+  <p>（<strong>future</strong> 这个词后面会一直出现，也先钉死：它就是「<strong>一个将来才会算完的任务</strong>」的句柄——一个可以被存进变量、塞进队列、传来传去的对象，代表一件正在办或即将办的事，事办完了才能从它身上取到结果。代码里那几个 <code>.await</code> 还是刚才那个意思：<strong>在这一行等一个异步结果</strong>，等到了再往下走。）</p>
+
+  <p><code>handle_output_item_done</code> 里那句注释把整件事说得很清楚：</p>
+
+<pre><code>// The model emitted a tool call; log it, persist the item immediately, and queue the tool execution.
+Ok(Some(call)) =&gt; {
+    // ...
+    record_completed_response_item(...).await;     // 先把 FunctionCall 写进历史
+    let tool_future: InFlightFuture&lt;'static&gt; = Box::pin(
+        ctx.tool_runtime.clone().handle_tool_call(call, cancellation_token),
+    );
+    output.needs_follow_up = true;
+    output.tool_future = Some(tool_future);
+}</code></pre>
+  <span class="src">codex-src/codex-rs/core/src/stream_events_utils.rs:328-356</span>
+
+  <p>这两行里冒出一个新记号：<code>InFlightFuture&lt;'static&gt;</code> 尖括号里那个<strong>以单引号开头</strong>的 <code>'static</code>。它背后是 Rust 里最不容易一眼看懂的那套规则，<strong>所以这里慢一点走：先把它底下那条地基铺好，这个记号就只是地基的一个自然结论。</strong></p>
+
+  <div class="note">
+    <strong>地基：在 Rust 里，「把数据交给别人」有两种截然不同的方式。</strong>
+    <ul>
+      <li><strong>借（borrow）</strong>——就是第三节认过的 <code>&amp;</code>。<strong>数据还归原主</strong>，别人只是拿着一个指向它的引用看一眼、或者就地改一下。风险也在这儿：<strong>原主一旦被销毁，这个引用就变成了指向一块已经不存在的内存的指针</strong>，也就是悬空指针。</li>
+      <li><strong>搬（move，所有权转移）</strong>——<strong>数据整个换主人</strong>。搬走之后，<strong>原来的主人再也不能碰它了</strong>，清理它的责任也一并交了出去。原主销毁，也带不走已经搬出去的东西。</li>
+    </ul>
+    Rust 的规矩是：<strong>每一份数据在任何时刻都有且只有一个「主人」，主人在自己的作用域结束时负责把它清理掉。</strong>「借」不改变主人是谁，「搬」才改变。<strong>这两个动作的区别，就是下面这个记号存在的全部理由。</strong>
+  </div>
+
+  <p><strong>以单引号开头的记号，在 Rust 里叫「生命周期标注」，它回答的正是「这东西借了谁的数据、因此最多能活多久」。</strong>而 <code>'static</code> 是其中最宽松的一档，意思是：<strong>「它一个人的东西都没借，肚子里全是自己的，所以想活多久就能活多久。」</strong></p>
+
+  <p>为什么这个 future 非得是 <code>'static</code> 不可？因为它马上要被塞进队列、扔到后台去跑，<strong>很可能比创建它的这个函数活得还久</strong>。它要是「借」着这个函数的某个局部变量，函数一返回，局部变量就销毁了，任务手里剩下的就是一个指向已经不存在的东西的引用——正是最难查的那种悬空指针。所以它<strong>必须把用到的东西全「搬」进自己肚子里，一样都不借</strong>。<strong>标上 <code>'static</code>，等于让编译器在编译期就替你把这件事验一遍：这个任务没借任何会先消失的东西，扔出去跑是安全的。</strong></p>
+
+  <p>（那「搬」这个动作在代码里具体长什么样？<strong>就是第六节那个 <code>async move</code> 里的 <code>move</code>——这件事的另一半答案在那儿，读到时会和这里对上。</strong>至于 <code>Box::pin(...)</code>，只是把这个 future 放进堆里、固定住地址，好塞进队列，可以先不管。）</p>
+
+  <p>要点仍然是那一句：<strong>这个任务在被塞进队列的那一刻就已经开始跑了</strong>——为什么「入队」等于「开跑」，第六节讲调度器时会给出确切的机制。</p>
+
+  <p>而那些<strong>参数碎片</strong>事件（<code>ToolCallInputDelta</code>）在 Codex 的流循环里被送去哪儿？送去一个「diff consumer」，也就是<strong>纯粹给界面看的实时预览通道</strong>：</p>
+
+<pre><code>ResponseEvent::ToolCallInputDelta { item_id: _, call_id, delta } =&gt; {
+    let Some((active_call_id, consumer)) = active_tool_argument_diff_consumer.as_mut()
+    else { continue };                                    // 没有消费者就直接扔掉
+    // ...
+    if let Some(event) = consumer.consume_diff(turn_context.as_ref(), call_id, &amp;delta) {
+        sess.send_event(&amp;turn_context, event).await;      // 只 send_event，绝不 dispatch 工具
+    }
+}</code></pre>
+  <span class="src">codex-src/codex-rs/core/src/session/turn.rs:2338-2355</span>
+
+  <p>（这里的 <code>let Some(x) = ... else { continue };</code> 长得很像前面那个 <code>if let Some(x) = ... { ... }</code>，但<strong>结构是反过来的</strong>，值得停一下点破：<code>if let</code> 是「<em>成功</em>就进花括号，失败就整段跳过」——花括号里装的是<strong>成功</strong>分支；而 <code>let ... else</code> 是「<strong>成功就把值取出来、接着往下走正文；<em>失败</em>才进花括号</strong>」——花括号里装的是<strong>失败</strong>分支，而且它必须以 <code>continue</code> / <code>return</code> / <code>break</code> 这类「跳出去」的语句收尾，不许执行完再往下掉。所以这两行读作：<strong>拿不到 diff consumer 就 <code>continue</code>，直接进下一轮循环、把这个碎片扔了；拿到了，<code>active_call_id</code> 和 <code>consumer</code> 就成了后面可以直接用的两个变量。</strong>用它的好处是正常路径不必缩进到花括号里去——这是 Rust 里写「不满足前提就早退」的惯用形式。另外 <code>ResponseEvent::ToolCallInputDelta { item_id: _, call_id, delta }</code> 还是那条枚举规则——<code>ToolCallInputDelta</code> 是 <code>ResponseEvent</code> 的一个分支，它捎带的数据这次是<strong>三个有名字的字段</strong>，所以用花括号（而不是圆括号）就地<strong>拆包</strong>成三个同名变量；<code>item_id: _</code> 里的下划线表示「这个字段我不要」。）</p>
+
+  <p><strong>这是「不拿半截 JSON 执行」在源码结构上最硬的证据：参数碎片和工具分派根本不在同一条通路上。</strong>碎片流向 UI，分派只发生在 <code>OutputItemDone</code>。两条路在代码里就是分开的，想搞错都难。</p>
+
+  <figure>
+    <svg viewBox="0 0 760 320" role="img" aria-label="SSE 流与工具执行重叠的时序图">
+      <defs>
+        <marker id="q10a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 0 0 L 10 5 L 0 10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <text x="20" y="24" class="cap">LLM 的 SSE 响应流（一次 API 调用）</text>
+
+      <rect x="90" y="36" width="110" height="30" rx="4" class="box"/>
+      <text x="145" y="56" class="lbl" text-anchor="middle">正文 text</text>
+      <rect x="200" y="36" width="120" height="30" rx="4" class="box-cc"/>
+      <text x="260" y="56" class="lbl-cc" text-anchor="middle">tool_use#1</text>
+      <rect x="320" y="36" width="130" height="30" rx="4" class="box-cc"/>
+      <text x="385" y="56" class="lbl-cc" text-anchor="middle">tool_use#2</text>
+      <rect x="450" y="36" width="90" height="30" rx="4" class="box"/>
+      <text x="495" y="56" class="lbl" text-anchor="middle">正文 text</text>
+
+      <text x="320" y="82" class="lbl-hi" text-anchor="middle">▲ 闭合</text>
+      <text x="450" y="82" class="lbl-hi" text-anchor="middle">▲ 闭合</text>
+      <text x="545" y="56" class="cap">message_stop</text>
+
+      <path d="M 320 86 L 320 108" class="arrow dashed" marker-end="url(#q10a2)"/>
+      <path d="M 450 86 L 450 148" class="arrow dashed" marker-end="url(#q10a2)"/>
+
+      <text x="20" y="128" class="cap">Harness</text>
+      <rect x="320" y="112" width="150" height="26" rx="4" class="box-hi"/>
+      <text x="395" y="130" class="lbl-hi" text-anchor="middle">执行 Tool#1</text>
+
+      <rect x="450" y="152" width="180" height="26" rx="4" class="box-hi"/>
+      <text x="540" y="170" class="lbl-hi" text-anchor="middle">执行 Tool#2</text>
+
+      <path d="M 540 40 L 540 66" class="arrow dashed"/>
+      <text x="20" y="205" class="cap">下一次 API</text>
+
+      <path d="M 630 178 L 660 178 L 660 200" class="arrow" marker-end="url(#q10a2)"/>
+      <rect x="560" y="204" width="180" height="30" rx="4" class="box-cc"/>
+      <text x="650" y="224" class="lbl-cc" text-anchor="middle">Request #2</text>
+
+      <path d="M 90 258 L 730 258" class="arrow" marker-end="url(#q10a2)"/>
+      <text x="90" y="278" class="cap">时间</text>
+
+      <text x="20" y="300" class="cap">Tool#1 在模型还没说完第二句话时就已经在跑了；但 Request #2 必须等到「流结束 且 所有工具结果到手」——两个条件缺一不可。</text>
+    </svg>
+    <figcaption>重叠是真的：工具执行和模型输出可以并行。但下一次请求是硬同步点，它等的是两件事而不是一件</figcaption>
+  </figure>
+
+  <div class="note">
+    <strong>证据边界。</strong>这条「边流边跑」的路径在 ClaudeCode 里是<strong>一个开关控制的</strong>：<code>const useStreamingToolExecution = config.gates.streamingToolExecution</code>，关掉时 <code>streamingToolExecutor</code> 是 <code>null</code>，工具会走另一条老路 <code>runTools(...)</code>——流<strong>完全结束之后</strong>再统一执行。<span class="src">claudecode-src/src/query.ts:561-568、:1380-1382</span> 代码里还埋了两个对应的埋点事件 <code>tengu_streaming_tool_execution_used</code> / <code>..._not_used</code>，用来统计线上实际有多少次走了新路。<br>
+    这个开关的名字（<code>gates</code>，闸门）说明了它的用途：<strong>新功能先只对一小部分会话打开，观察确实没问题了再逐步扩大范围</strong>，出事随时能关回去——工程上管这套做法叫<strong>灰度发布</strong>。所以准确的说法是：<strong>「流式工具执行」是一条已经实现、但仍由开关控制、只对一部分会话生效的路径，不是一个对所有人无条件成立的事实。</strong>
+  </div>
+
+  <h2>五、「立刻开跑」的精确定义，其实是四个条件</h2>
+
+  <p>第三节说的那份 md 笔记里，给了一句很好的定义：</p>
+
+  <div class="key">
+    <span class="l">精确定义</span>
+    一旦某个 tool-use block 的<strong>参数完整</strong>、<strong>schema 校验通过</strong>、<strong>权限允许</strong>、并且<strong>并发条件满足</strong>，就尽快开始执行。
+  </div>
+
+  <p>这四个条件里，前两个是「参数对不对」，第三个是「准不准干」（那是 <a href="q7-process-control.html">Q7 · 过程管控</a> 的领域）。<strong>而第四个条件藏着本页最好的一个发现。</strong></p>
+
+  <p>看 <code>addTool</code> 的开头——工具刚从流里出来，还没开跑，代码第一件事是<strong>拿 schema 去校验参数</strong>（也就是拿那份「参数该长什么样」的说明书，去对一遍模型实际填的东西），第二件事是<strong>用校验后的参数去问这个调用能不能并发</strong>：</p>
+
+<pre><code>const parsedInput = toolDefinition.inputSchema.safeParse(block.input)
+const isConcurrencySafe = parsedInput?.success
+  ? (() =&gt; {
+      try {
+        return Boolean(toolDefinition.isConcurrencySafe(parsedInput.data))   // &lt;-- 传的是【参数】
+      } catch {
+        return false
+      }
+    })()
+  : false                                                                     // &lt;-- 参数没解析出来 → 一律当作不安全</code></pre>
+  <span class="src">claudecode-src/src/services/tools/StreamingToolExecutor.ts:104-113</span>
+
+  <p>这十行里挤了四个写法，先一次拆干净，拆完会发现它其实只说了一句很简单的话：</p>
+
+  <ul>
+    <li><strong><code>safeParse</code></strong>：名字里的 safe 是指「<strong>校验失败也不抛异常</strong>」。它返回一个带 <code>success</code> 标志的结果对象，成功时 <code>.data</code> 里才有解析好的参数——调用方必须先看标志，不能直接拿 <code>.data</code> 当结果用。</li>
+    <li><strong><code>?.</code> 是「可选访问」</strong>（本页第一次出现，后面还会再见到一次）：<code>a?.b</code> 的意思是「<strong><code>a</code> 要是没有值（<code>null</code> 或 <code>undefined</code>），整个表达式就直接得到 <code>undefined</code>，而不是原地报错崩掉</strong>；<code>a</code> 有值，才真的去取它的 <code>b</code>」。它把「先判空、再取字段」两步缩写成了一个符号。所以 <code>parsedInput?.success</code> = 「校验结果对象万一压根不存在，就当这一位没有值，别去解引用它」。</li>
+    <li><strong><code>条件 ? A : B</code></strong> 就是三目运算符，和 C/C++ 里的写法、含义完全一样：条件成立取 <code>A</code>，否则取 <code>B</code>。这段代码的 <code>B</code> 就是最后那行孤零零的 <code>: false</code>。</li>
+    <li><strong><code>(() =&gt; { ... })()</code> 是「就地定义一个匿名函数，然后<em>立刻</em>把它调用掉」</strong>——注意结尾那对空括号 <code>()</code>，那就是「调用」这个动作本身，所以整个式子的值 = 这次调用的返回值。它和前面见过的 <code>content =&gt; content.type === 'tool_use'</code> 是<strong>同一种匿名函数，但用法不同</strong>：那个是<em>交给别人</em>去调的；这个写完当场自己调自己。<br>
+    <strong>为什么非要绕这一圈？</strong>得先把两个词分清楚，它们是绕这一圈的全部理由：<strong>「表达式」是能算出一个值来的东西</strong>（<code>1 + 2</code>、<code>f(x)</code>、<code>a ? b : c</code>——每一个都能算出一个值，所以都能写在赋值号右边）；<strong>「语句」是做一个动作，它本身不产出值</strong>（<code>if (...) {...}</code>、<code>try {...} catch {...}</code> 都是动作，没法写 <code>const x = try { ... }</code>，那句话根本讲不通）。<br>
+    现在看这里的困境：三目运算符要求它的两个分支<strong>各自能算出一个值</strong>，也就是必须是表达式；可这一支要干的事——「调一下 <code>isConcurrencySafe</code>，万一它抛异常就当 <code>false</code>」——非得用 <code>try/catch</code> 不可，而那是个<strong>语句</strong>，塞不进三目的分支里。<strong>解法就是把这段语句包进一个函数、再当场把这个函数调掉：「调用一个函数」本身是能算出值的，是个表达式。</strong>绕这一圈，就是把一段「只会做动作」的代码<em>变回</em>一个「能算出值」的东西。这个写法有个通行的名字，叫 IIFE（立即执行函数）。</li>
+  </ul>
+
+  <p>拆完再读一遍这十行，它说的就是：<strong>参数校验通过 → 拿校验后的参数去问工具「这次调用能不能并发」，问的过程中万一抛了异常，就当它不能；参数校验没通过 → 想都不用想，直接当它不能。</strong></p>
+
+  <div class="note">
+    <strong>顺手给一个词命名：fail-closed（失败即关闭）。</strong>它的意思是「<strong>一旦拿不准，就默认走最保守、最不放权的那条路</strong>」。名字来自门禁系统的一个老问题：断电了，门该自动锁死（closed）还是自动弹开（open）？金库选前者，消防通道选后者。<br>
+    上面这段代码有两处都是 fail-closed：<code>catch</code> 里返回 <code>false</code>、参数没解析出来也返回 <code>false</code>——<strong>不知道能不能并发，就当作不能并发</strong>。代价是慢一点（本可以并行的调用被迫排队），收益是绝不会让两个可能互相踩的工具同时跑起来。<strong>这个词本页后面还会反复出现，看到它就是这个意思。</strong>
+  </div>
+
+  <p>回到正题。注意 <code>isConcurrencySafe(parsedInput.data)</code> —— <strong>它是个带参数的函数，不是一个常量属性。</strong>为什么？看 Bash 工具的实现：</p>
+
+<pre><code>isConcurrencySafe(input) {
+  return this.isReadOnly?.(input) ?? false
+},
+isReadOnly(input) {
+  const compoundCommandHasCd = commandHasAnyCd(input.command)
+  const result = checkReadOnlyConstraints(input, compoundCommandHasCd)
+  return result.behavior === 'allow'
+},</code></pre>
+  <span class="src">claudecode-src/src/tools/BashTool/BashTool.tsx:434-441</span>
+
+  <p>第一行那两个符号值得拆开看，它俩合起来就是一句大白话。<code>?.</code> 还是刚才那个可选访问，只不过后面跟的不是字段名，而是一对调用括号——<code>this.isReadOnly?.(input)</code> 的意思是「<strong><code>isReadOnly</code> 这个方法要是压根没定义，整个表达式就直接得到 <code>undefined</code>，而不是原地报错崩掉</strong>；定义了，才真的把 <code>input</code> 传进去调它一次」。为什么要防这一手？因为工具是可插拔的，不是每个工具都会写 <code>isReadOnly</code> 这个方法。<code>??</code> 就是前面见过的空值合并：左边没值时取右边。所以 <code>this.isReadOnly?.(input) ?? false</code> 翻译过来是：<strong>「这个工具要是压根没声明过自己只读，那就当它不是只读的。」</strong>——正是刚才命名的 fail-closed，同一个原则的又一处落地。</p>
+
+  <p><strong><code>Bash("git status")</code> 是并发安全的，<code>Bash("rm -rf build")</code> 不是——同一个工具，两个答案，区别只在参数里。</strong>要判断哪一个，你必须先有完整的、解析好的参数。</p>
+
+  <p>于是「不能拿半截 JSON 执行」有了第二个、更硬的理由，而且这个理由跟安全性无关，纯粹是<strong>结构性的</strong>：</p>
+
+  <div class="key">
+    <span class="l">题眼</span>
+    参数不完整时，harness <strong>连「这个调用能不能和别人并行」都无法回答</strong>。<br>
+    所以它压根没有能力去调度一个参数还没到齐的工具——不是「不敢」，是「不能」。<strong>校验不是执行前的一道关卡，它是调度的前置输入。</strong>
+  </div>
+
+  <p>这个链条完整地长这样：</p>
+
+<pre><code>碎片累积 → 块闭合 → JSON.parse → schema 校验 → 得到【参数对象】
+                                                    ↓
+                                    isConcurrencySafe(参数对象) → 拿到调度所需的那一位信息
+                                                    ↓
+                                              进入调度器排队</code></pre>
+
+  <p>而且失败时的降级方向非常一致：<strong>参数解析失败 → <code>isConcurrencySafe = false</code> → 当作有副作用的工具、独占执行。</strong>不知道就往最保守的那边倒。刚才命名的 fail-closed 原则，在两个项目里都被直接写进了工具定义的<strong>默认值</strong>：</p>
+
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode</span> 默认不安全</h4>
+      <pre><code>/**
+ * Defaults (fail-closed where it matters):
+ * - `isEnabled` → `true`
+ * - `isConcurrencySafe` → `false` (assume not safe)
+ * - `isReadOnly` → `false` (assume writes)
+ */
+const TOOL_DEFAULTS = {
+  isEnabled: () =&gt; true,
+  isConcurrencySafe: (_input?: unknown) =&gt; false,
+  isReadOnly: (_input?: unknown) =&gt; false,
+  // ...
+}</code></pre>
+      <span class="src">claudecode-src/src/Tool.ts:748-760</span>
+      <p>一张「工具没说的字段，一律按最保守的值算」的兜底表。</p>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex</span> 默认不安全</h4>
+      <pre><code>pub trait ToolExecutor&lt;Invocation&gt;: Send + Sync {
+    fn tool_name(&amp;self) -&gt; ToolName;
+    fn spec(&amp;self) -&gt; ToolSpec;
+
+    fn supports_parallel_tool_calls(&amp;self) -&gt; bool {
+        false                     // &lt;-- 不主动声明就是串行
+    }
+
+    fn handle(&amp;self, invocation: Invocation) -&gt; ToolExecutorFuture&lt;'_&gt;;
+}</code></pre>
+      <span class="src">codex-src/codex-rs/tools/src/tool_executor.rs:49-69</span>
+      <p>同一件事，用 Rust 的 <code>trait</code> 表达。</p>
+    </div>
+  </div>
+
+  <p>右边那块 Rust 是本页信息密度最高的十行，一口气挤进了五样新东西（最前面那个 <code>pub</code> 和每个方法签名开头那个 <code>&amp;self</code> <strong>都不算新的</strong>——第三节那六个记号里已经认过：一个是「这个名字对外公开」，一个是「对象自己的引用」，相当于 <code>this</code>）。<strong>先给个主次，不然容易迷路：真正跟本节有关的只有一样——那个 <code>{ false }</code> 默认值（下面第二条）。</strong>其余四样都是 Rust 写接口时的固定手续，<strong>第一遍认个脸就行，认不全完全不耽误往下读</strong>，本节的结论一个字都不依赖它们。</p>
+
+  <p>一样一样来，可以对着代码逐行看：</p>
+
+  <ul>
+    <li><strong>第一行的 <code>trait</code> ＝ 接口。</strong>它规定「谁想当一个 <code>ToolExecutor</code>，就必须提供这几个方法」——跟一个抽象基类站在同一个位置上。</li>
+
+    <li><strong>带函数体的方法 ＝ 默认实现。这条是本节的重点。</strong>看仔细：<code>fn tool_name</code> 和 <code>fn handle</code> 只有签名、后面直接是分号，没有函数体——<strong>实现者必须自己写</strong>；而 <code>supports_parallel_tool_calls</code> 后面跟了一对花括号，里面写着 <code>false</code>。这个现成的函数体就叫<strong>默认实现</strong>：实现者不重写它，就白捡这个 <code>false</code>。<strong>「默认串行」因此不是写在文档里的一句约定，而是写在类型系统里的一个缺省值。</strong>（下一段就会看到，Codex 的 shell 工具正是白捡了这个 <code>false</code>。）</li>
+
+    <li><strong><code>&lt;Invocation&gt;</code> ＝ 泛型参数。</strong>同一份接口可以套在不同的「调用」类型上，不用为每种调用各抄一份接口。跟模板/泛型里那个 <code>&lt;T&gt;</code> 是同一个位置上的东西。<br>
+    「不同的调用类型」指的是：一种是内置工具的普通函数调用，另一种是 MCP 调用。<strong>MCP 这个缩写本页后面还会再出现，就在这儿说清楚：MCP（Model Context Protocol，模型上下文协议）是一个公开协议，用来把「提供工具」这件事外包出去。</strong>第三方可以把自己的一堆工具打包成一个独立进程（这个进程就叫 <strong>MCP server</strong>）挂到 harness 上；harness 启动时按这个协议问它「你有哪些工具、每个的 schema 长什么样」，把答案混进发给模型的那份工具列表里；模型真要用其中某个工具时，harness 再按协议把这次调用转发给那个进程，拿回结果。<strong>要害在于：MCP 工具是「跑在别人进程里的外来工具」，harness 对它的内部实现一无所知</strong>——这句话马上就会在本节末尾产生后果。展开见 <a href="q13-tool-mcp-skill.html">Q13 · Tool / MCP / Skill</a>。</li>
+
+    <li><strong><code>: Send + Sync</code> ＝ 两个线程安全约束。</strong>写在 trait 名字后面，意思是：任何实现了这个接口的类型，都必须能<strong>安全地在线程之间搬运</strong>（<code>Send</code>）、并且能<strong>被多个线程同时引用</strong>（<code>Sync</code>）。这不是装饰——工具马上就要被扔到后台线程上去跑，编译器要提前确认这么干不会出事。</li>
+
+    <li><strong><code>ToolExecutorFuture&lt;'_&gt;</code> ＝ 返回值类型。</strong>它是一个前面说过的 future，也就是「将来才会算完的任务」。<br>
+    尖括号里那个 <code>'_</code> 是一个<strong>生命周期标注</strong>。第四节的 <code>'static</code> 也是生命周期标注：两者都以单引号开头，都在讲「能活多久」。<strong>但它们说的不是同一件事，别当成同一个写法。</strong><br>
+    <code>'static</code> 讲的是「<strong>我一个人的东西都没借，所以想活多久就活多久</strong>」。<br>
+    <code>'_</code> 讲的是另一回事：「<strong>这里确实有一个生命周期，但按默认规则一推就知道是哪个，所以我不写，编译器你自己填。</strong>」<br>
+    那这里推出来的是谁的生命周期？是 <code>&amp;self</code> 的，也就是工具对象自己的。<strong>所以这个返回值类型的实际含义是：这个任务活不过工具对象本身。</strong>工具要是先没了，这个任务也就不许再存在。「任务还引用着一个已经被销毁的工具」这种事，编译期就被挡掉了。</li>
+  </ul>
+
+  <p>把五条合起来读，这段声明说的是：<strong>「一个工具 = 能报出名字、能报出 schema、能被跨线程使用、能返回一个异步任务；而且如果它不吭声，就当它不能并行。」</strong>——最后半句才是本节要的那一位信息，前面几句是把它托起来的架子。</p>
+
+  <p>但<strong>「安全」这一位信息是从哪儿算出来的，两家分道扬镳了</strong>。Codex 只看工具名，不看参数：</p>
+
+<pre><code>pub fn tool_supports_parallel(&amp;self, call: &amp;ToolCall) -&gt; bool {
+    self.registry
+        .supports_parallel_tool_calls(&amp;call.tool_name)     // &lt;-- 只用 tool_name
+        .unwrap_or(false)                                   // &lt;-- 不认识的工具 → 串行
+}</code></pre>
+  <span class="src">codex-src/codex-rs/core/src/tools/router.rs:100-104</span>
+
+  <p>（<code>unwrap_or(false)</code>：注册表查不到这个工具名时，返回的是「空盒子」<code>Option</code>，<code>unwrap_or</code> 的意思就是「盒子里没东西的话，就用 <code>false</code>」。跟 TS 那边的 <code>?? false</code> 是同一句话的两种写法。）</p>
+
+  <p>翻遍 <code>core/src/tools/handlers/</code>，主动把它改成 <code>true</code> 的只有寥寥几个：<code>view_image</code>、<code>read_mcp_resource</code>、<code>tool_search</code>、<code>request_plugin_install</code>。<strong><code>shell.rs</code> 没有重写这个方法</strong>，也就是说——它白捡了 trait 里那个 <code>false</code>——<strong>Codex 的 shell 工具永远是独占的，哪怕你只是 <code>ls</code>。</strong></p>
+
+  <p>唯一的例外，正是刚才说的 MCP 工具——那些跑在别人进程里的外来工具。<strong>harness 看不见它们的实现，自然也没法自己判断它们安不安全，只能把决定权交出去</strong>：交给 MCP server 在自己的工具清单里声明的<strong>注解</strong>（annotation，就是工具自我描述里的一些额外标记，比如「我是只读的」）：</p>
+
+<pre><code>fn supports_parallel_tool_calls(&amp;self) -&gt; bool {
+    // Correctly implemented MCP servers should tolerate parallel calls to
+    // tools that advertise themselves as read-only.
+    self.tool_info.supports_parallel_tool_calls
+        || self.tool_info.tool.annotations.as_ref()
+               .and_then(|annotations| annotations.read_only_hint)
+               .unwrap_or(false)
+}</code></pre>
+  <span class="src">codex-src/codex-rs/core/src/tools/handlers/mcp.rs:76-86</span>
+
+  <p>（这几行的意思是：先看 server 有没有直接声明支持并行；没有的话，就去它的注解里翻 <code>read_only_hint</code> 这一项——<code>and_then</code> 是「盒子里有东西的话，再拿它去查下一层」，最后 <code>unwrap_or(false)</code> 兜底：<strong>什么都没查到就是 <code>false</code></strong>。三层链路，终点还是 fail-closed。）</p>
+
+  <div class="tw">
+  <table>
+    <thead>
+      <tr><th>并发安全性</th><th><span class="tag tag-cc">ClaudeCode</span></th><th><span class="tag tag-cx">Codex</span></th></tr>
+    </thead>
+    <tbody>
+      <tr><td>判定粒度</td><td><strong>每次调用</strong>（看参数）</td><td><strong>每个工具</strong>（看名字）</td></tr>
+      <tr><td>入口</td><td><code>isConcurrencySafe(parsedInput)</code></td><td><code>tool_supports_parallel(&amp;call)</code> → 注册表查 <code>tool_name</code></td></tr>
+      <tr><td>默认值</td><td><code>false</code>（<code>TOOL_DEFAULTS</code>）</td><td><code>false</code>（trait 默认实现）</td></tr>
+      <tr><td>参数解析失败时</td><td><code>false</code> → 独占</td><td>整个 item 反序列化失败 → 事件被丢弃，调用根本不成立</td></tr>
+      <tr><td>shell / bash</td><td><code>git status</code> 可并行；<code>rm -rf</code> 独占</td><td><strong>一律独占</strong>（<code>shell.rs</code> 未重写默认值）</td></tr>
+      <tr><td>只读工具</td><td>Read / Grep / Glob / WebFetch 均返回 <code>true</code></td><td><code>view_image</code>、<code>read_mcp_resource</code>、<code>tool_search</code> 等少数</td></tr>
+      <tr><td>MCP 工具</td><td>按工具自身规则</td><td>看 server 声明的 <code>readOnlyHint</code></td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>ClaudeCode 的方案更细、能榨出更多并行度，代价是每个工具都得实现一个「这组参数有没有副作用」的判定函数——Bash 那个 <code>checkReadOnlyConstraints</code> 本身就是一大坨命令行解析逻辑。Codex 的方案更粗、更保守，但一眼就能看懂谁会独占。<strong>这是一个典型的「精确度 vs 可审计性」的取舍，没有谁对谁错。</strong></p>
+
+  <h2>六、调度器的真身：一把读写锁</h2>
+
+  <p>知道了每个调用「安不安全」，接下来就是排队。<strong>两个项目在这里给出了同一个答案，而且 Codex 那边是字面意义上的同一个答案。</strong></p>
+
+  <p>先看 ClaudeCode。它的准入判断只有五行：</p>
+
+<pre><code>private canExecuteTool(isConcurrencySafe: boolean): boolean {
+  const executingTools = this.tools.filter(t =&gt; t.status === 'executing')
+  return (
+    executingTools.length === 0 ||
+    (isConcurrencySafe &amp;&amp; executingTools.every(t =&gt; t.isConcurrencySafe))
+  )
+}</code></pre>
+  <span class="src">claudecode-src/src/services/tools/StreamingToolExecutor.ts:129-135</span>
+
+  <p>读一遍这段的语义：<strong>要么现在没人在跑（我随便跑）；要么我是安全的、并且正在跑的全都是安全的（大家一起跑）。</strong>换句话说：</p>
+
+  <ul>
+    <li>安全的工具之间：可以任意多个同时持有执行权。</li>
+    <li>不安全的工具：必须独自持有执行权，谁都不能陪跑。</li>
+  </ul>
+
+  <p><strong>这就是一把读写锁。</strong>「安全工具 = 读者，可以共享；不安全工具 = 写者，必须排他。」ClaudeCode 是手工用一个数组和一次 <code>filter</code> 把它实现出来的（JavaScript 是单线程的，没有现成的锁原语可用）。</p>
+
+  <p>而 Codex——它<strong>真的就放了一把读写锁在那里</strong>：</p>
+
+<pre><code>pub(crate) struct ToolCallRuntime {
+    router: Arc&lt;ToolRouter&gt;,
+    session: Arc&lt;Session&gt;,
+    step_context: Arc&lt;StepContext&gt;,
+    tracker: SharedTurnDiffTracker,
+    parallel_execution: Arc&lt;RwLock&lt;()&gt;&gt;,      // &lt;-- 就是它
+}</code></pre>
+  <span class="src">codex-src/codex-rs/core/src/tools/parallel.rs:41-48</span>
+
+  <p>这里有三处写法要说：</p>
+
+  <ul>
+    <li>开头的 <code>pub(crate)</code> 就是第三节认过的可见性修饰符——「这个类型只在 codex 这个包内部公开」，跟它做什么事无关，跳过。</li>
+    <li><code>RwLock&lt;()&gt;</code> 的尖括号里装的是空元组 <code>()</code>，也就是<strong>这把锁不保护任何数据</strong>。它不看守什么东西，它只是一个准入闸门：谁能进、几个人能同时进。</li>
+    <li><code>Arc&lt;T&gt;</code> 解决的是「<strong>同一份数据要给好几个地方一起用</strong>」这件事。数据只存一份，谁要用谁就拿一个指向它的句柄。<strong>同时它自己数着「眼下有几个人拿着我」：多一个人拿走就加一，有人用完放手就减一，减到零才真正把这份数据释放掉。</strong>这个数字叫<strong>引用计数</strong>，这类东西的通名是「带引用计数的共享指针」。<br>
+    为什么这里非用它不可？因为锁只能有<strong>一把</strong>（有两把就等于没锁），而要拿着这把锁的工具任务有<strong>很多个</strong>——只能共享。</li>
+  </ul>
+
+  <p>用法就是教科书上那两行：</p>
+
+<pre><code>let supports_parallel = self.router.tool_supports_parallel(&amp;call);
+// ...
+tokio::spawn(async move {
+    let _guard = if supports_parallel {
+        Either::Left(lock.read().await)      // 并发安全 → 读锁，可以和别的读者共存
+    } else {
+        Either::Right(lock.write().await)    // 有副作用 → 写锁，排他，把所有人挡在外面
+    };
+    // 拿到锁了，真正开跑
+    router.dispatch_tool_call_with_terminal_outcome(...).await
+})</code></pre>
+  <span class="src">codex-src/codex-rs/core/src/tools/parallel.rs:100、131-156</span>
+
+  <p>这九行里有五个 Rust 异步写法，逐个说清——<strong>它们合起来正好回答了第四节留下的那个问题：为什么「入队」就等于「开跑」。</strong></p>
+
+  <ul>
+    <li><strong><code>.await</code></strong>：还是第三节认过的那个「在这一行等一个异步结果」，但这里是它最有意思的一次用法。<code>lock.read().await</code> 的意思是「向这把锁申请读权限；<strong>如果现在拿不到，就在这一行挂起，把线程让出去干别的活</strong>，等拿到了再从这里继续往下跑」。跟平时写的阻塞式加锁的区别正在这儿：它<em>不</em>把线程死死堵在这把锁上——一个等锁的工具任务，不会占着一个线程白白空转。</li>
+    <li><strong><code>async move { ... }</code></strong>：一个异步代码块，也就是前面说的那种「将来才会算完的任务」的本体。<strong>关键是开头那个 <code>move</code>，它正是第四节欠下的另一半答案。</strong><br>
+    第四节说过：这个任务必须把用到的东西全<em>搬</em>进自己肚子里、一样都不借，才配得上 <code>'static</code>。<strong><code>move</code> 就是把「搬」这个动作真正做出来的那个关键字。</strong>写上它，<code>lock</code>、<code>router</code> 这些变量就换了主人：它们整个被搬进这个块里，块成了它们的新主人。原来那个函数从此再也不能碰它们，清理它们的责任也一并交了出去。<br>
+    为什么非搬不可？<strong>因为这个块马上要被扔到后台去跑，而当前这个函数很可能先返回。</strong>函数一返回，它的局部变量就该销毁了。这时任务手里要是只「借」着这些变量，剩下的就是一个指向已经没了的东西的引用——那种最难查的悬空指针。<strong>搬进去就没这个问题：变量已经不归那个函数管了，函数返回也带不走它们，任务能独立活到自己跑完为止。</strong>而 Rust 不靠你自觉：编译器在编译期就把这种借用挡掉，逼你写下这个 <code>move</code>。<br>
+    <strong>所以 <code>'static</code> 和 <code>move</code> 是同一件事的两面。</strong><code>'static</code> 是编译器提出的要求：你不许借任何会先消失的东西。<code>move</code> 是代码里满足这个要求的那个动作：那我全搬走。</li>
+    <li><strong><code>tokio::spawn(...)</code></strong>：tokio 是 Rust 最常用的异步运行时（可以理解成一个调度线程池）。<code>spawn</code> 把上面那个异步块<strong>交给运行时，当成一个独立任务立刻开始推进</strong>，并返回一个句柄。<strong>这就是要害：任务是在 <code>spawn</code> 的那一刻开始跑的，不需要任何人来「取」它。</strong>它开跑后做的第一件事就是去抢锁——抢不到就挂在那儿等，抢到了才真正调用工具。而 <code>in_flight</code> 队列里排着的那个 future，只是「<strong>等这个后台任务出结果</strong>」的一层包装。<span class="src">codex-src/codex-rs/core/src/tools/parallel.rs:131-156</span><br>
+    所以第四节那句「入队即开跑」的确切机制是：<strong>执行由 tokio 在后台推进，队列只负责按顺序收结果。</strong>两件事根本是分开的。</li>
+    <li><strong><code>Either::Left</code> / <code>Either::Right</code></strong>：纯粹的类型手续。读锁守卫和写锁守卫是<strong>两种不同的类型</strong>，而 <code>if/else</code> 两个分支必须返回同一个类型，于是把它们装进 <code>Either</code> 这个「要么装左边这种、要么装右边这种」的盒子里，糊平类型差异。语义上没有任何额外含义。（<code>Either</code> 又是第三节那条枚举规则的一个实例：一个有两个分支的枚举，<code>Left</code> 分支捎带一种数据，<code>Right</code> 分支捎带另一种——和 <code>Some(值)</code> / <code>Ok(结果)</code> 是同一套机制，只是这次两个分支都带东西。）</li>
+    <li><strong><code>let _guard = ...</code></strong>：拿到的锁被存进一个变量却<em>从不使用</em>，这不是笔误。<strong>只要这个变量还活着，锁就一直被持有；它在代码块结束时被自动销毁，锁也就自动释放了。</strong>换句话说，「持锁区间」＝「<code>_guard</code> 这个变量的存活区间」，不需要手写任何 unlock，也就不可能忘记解锁。下划线开头的名字是在告诉编译器「我知道它没被用到，别警告我」。</li>
+  </ul>
+
+  <div class="key">
+    <span class="l">最值得内化的一条</span>
+    两个团队、两种语言、两套完全独立的代码，面对「一堆工具同时涌进来，有的能并行有的会互相踩」这个问题，<strong>收敛到了同一个古老的原语：读写锁</strong>。<br>
+    这不是巧合。「多个只读操作可以共享，任何一个写操作必须排他」——这句话既是文件系统的并发模型，也是数据库的并发模型，现在也是 agent 工具调度的并发模型。<strong>agent 里那些看起来很新的问题，内核往往是很旧的问题。</strong>
+  </div>
+
+  <h3>完成顺序可以乱，回填顺序必须稳</h3>
+
+  <p>并行带来一个协议层的麻烦：<strong>三个工具并发跑，谁先结束是不确定的。</strong>但 API 协议要求 <code>tool_result</code> 和 <code>tool_use</code> 严格配对——顺序错了，下一轮请求就是畸形的。</p>
+
+  <p>两家又都用类型/结构把这个不变式钉死了：</p>
+
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode</span> 按数组顺序吐</h4>
+      <p><code>getCompletedResults()</code> 从头遍历 <code>this.tools</code>（<strong>投递顺序</strong>），只吐已完成的；一旦撞到一个「正在执行且不安全」的工具就 <code>break</code>，绝不越过它去吐后面的结果。</p>
+      <pre><code>for (const tool of this.tools) {
+  if (tool.status === 'yielded') continue
+
+  if (tool.status === 'completed' &amp;&amp; tool.results) {
+    tool.status = 'yielded'
+    for (const message of tool.results) {
+      yield { message, newContext: this.toolUseContext }
+    }
+    markToolUseAsComplete(this.toolUseContext, tool.id)
+  } else if (tool.status === 'executing' &amp;&amp; !tool.isConcurrencySafe) {
+    break                      // 后面的先别吐
+  }
+}</code></pre>
+      <span class="src">.../StreamingToolExecutor.ts:412-440</span>
+      <p>类注释直说：<code>Results are buffered and emitted in the order tools were received</code><span class="src">.../StreamingToolExecutor.ts:34-39</span></p>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex</span> 用类型钉死</h4>
+      <p>待办队列的类型是 <code>FuturesOrdered</code>——一个「<strong>按塞进去的顺序</strong>交付结果」的异步队列。哪怕第三个任务先跑完，它也得等前两个先被取走。</p>
+      <pre><code>let mut in_flight: FuturesOrdered&lt;
+        BoxFuture&lt;'static, CodexResult&lt;ResponseInputItem&gt;&gt;
+    &gt; = FuturesOrdered::new();</code></pre>
+      <span class="src">codex-src/codex-rs/core/src/session/turn.rs:1984-1985</span>
+      <pre><code>async fn drain_in_flight(...) -&gt; CodexResult&lt;()&gt; {
+    while let Some(res) = in_flight.next().await {   // 按 push 顺序出来
+        match res {
+            Ok(response_input) =&gt; {
+                let response_item = response_input.into();
+                sess.record_conversation_items(&amp;turn_context, ...).await;
+            }
+            Err(err) =&gt; { error_or_panic(...) }
+        }
+    }
+    Ok(())
+}</code></pre>
+      <span class="src">codex-src/codex-rs/core/src/session/turn.rs:1893-1917</span>
+      <p><code>while let Some(res) = in_flight.next().await</code>：<strong>不断从队列取下一个结果，取不到就挂起等着，直到队列空了为止。</strong>选 <code>FuturesOrdered</code> 而不是 <code>FuturesUnordered</code>，一个类型名就把不变式写进了代码里。</p>
+    </div>
+  </div>
+
+  <figure>
+    <svg viewBox="0 0 760 300" role="img" aria-label="读写锁式的工具调度：只读工具并行，有副作用的工具独占">
+      <defs>
+        <marker id="q10a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 0 0 L 10 5 L 0 10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <text x="20" y="24" class="cap">模型在一条回复里发出 4 个工具调用（投递顺序 ①②③④）</text>
+
+      <rect x="130" y="40" width="150" height="24" rx="4" class="box-hi"/>
+      <text x="140" y="57" class="lbl-hi mono">① Read(a.ts)</text>
+      <rect x="130" y="70" width="190" height="24" rx="4" class="box-hi"/>
+      <text x="140" y="87" class="lbl-hi mono">② Grep("TODO")</text>
+      <rect x="130" y="100" width="120" height="24" rx="4" class="box-hi"/>
+      <text x="140" y="117" class="lbl-hi mono">③ Read(b.ts)</text>
+
+      <text x="330" y="80" class="lbl-hi">读锁 · 三个一起跑</text>
+      <text x="330" y="100" class="cap">只读、无副作用</text>
+
+      <path d="M 320 130 L 360 130" class="arrow dashed"/>
+      <rect x="360" y="140" width="240" height="24" rx="4" class="box-cc"/>
+      <text x="370" y="157" class="lbl-cc mono">④ Bash("npm test")</text>
+      <text x="612" y="157" class="lbl-cc">写锁 · 独占</text>
+
+      <path d="M 130 178 L 620 178" class="arrow dashed"/>
+      <text x="140" y="196" class="cap">④ 必须等 ①②③ 全部释放读锁才能开始；它跑的时候谁都进不来</text>
+
+      <text x="20" y="232" class="cap">完成顺序（实际）</text>
+      <rect x="130" y="216" width="330" height="24" rx="4" class="box"/>
+      <text x="145" y="233" class="lbl mono">③ → ① → ② → ④   （谁快谁先完）</text>
+
+      <text x="20" y="272" class="cap">回填顺序（协议）</text>
+      <rect x="130" y="256" width="330" height="24" rx="4" class="box-hi"/>
+      <text x="145" y="273" class="lbl-hi mono">① → ② → ③ → ④   （必须等于调用顺序）</text>
+
+      <path d="M 470 228 L 500 228 L 500 258 L 470 258" class="arrow" marker-end="url(#q10a3)"/>
+      <text x="512" y="248" class="cap">缓冲 + 重排</text>
+    </svg>
+    <figcaption>读锁共享、写锁排他；结果按调用顺序缓冲后再吐出——tool_use 与 tool_result 的配对顺序不能乱</figcaption>
+  </figure>
+
+  <h3>一个 Bash 挂了，会连累谁</h3>
+
+  <p>ClaudeCode 这里有一条<strong>那份 md 笔记完全没提、但很见功力</strong>的规则。工具产生错误结果时：</p>
+
+<pre><code>if (isErrorResult) {
+  thisToolErrored = true
+  // Only Bash errors cancel siblings. Bash commands often have implicit
+  // dependency chains (e.g. mkdir fails → subsequent commands pointless).
+  // Read/WebFetch/etc are independent — one failure shouldn't nuke the rest.
+  if (tool.block.name === BASH_TOOL_NAME) {
+    this.hasErrored = true
+    this.erroredToolDescription = this.getToolDescription(tool)
+    this.siblingAbortController.abort('sibling_error')
+  }
+}</code></pre>
+  <span class="src">claudecode-src/src/services/tools/StreamingToolExecutor.ts:347-364</span>
+
+  <p><strong>只有 Bash 失败会牵连别人。</strong>理由写在注释里：shell 命令之间常有隐式依赖（<code>mkdir</code> 失败了，后面往那个目录里写东西的命令就没意义了）；而 <code>Read</code>、<code>WebFetch</code> 这些彼此独立，一个失败不该把其余的全毙掉。</p>
+
+  <p>被牵连的工具会拿到一条合成的错误结果，措辞还挺体贴：<code>Cancelled: parallel tool call Bash(npm run build) errored</code>——把肇事者的名字和参数摘要一起告诉模型，模型才知道该重试什么。<span class="src">claudecode-src/src/services/tools/StreamingToolExecutor.ts:189-204</span></p>
+
+  <p>还有个细节值得一提：这个 <code>siblingAbortController</code> 正是第四节说的那种<strong>子开关</strong>——它挂在主 <code>abortController</code> 底下（<strong>取消信号是一棵树：扳掉父开关会连带扳掉所有子开关，反过来则不会</strong>）。注释特意说明了原因——</p>
+
+<pre><code>// Child of toolUseContext.abortController. Fires when a Bash tool errors
+// so sibling subprocesses die immediately instead of running to completion.
+// Aborting this does NOT abort the parent — query.ts won't end the turn.</code></pre>
+  <span class="src">claudecode-src/src/services/tools/StreamingToolExecutor.ts:45-48</span>
+
+  <p><strong>「取消一批工具」和「结束这一轮对话」是两件事，必须能分开表达。</strong>用父子两级取消信号来区分它们，是个很干净的做法。</p>
+
+  <h2>七、结果是怎么进 messages 的——分两步，中间隔着一堵墙</h2>
+
+  <p>工具跑完了，结果要给模型看。<strong>能不能直接写回正在进行的那条流？</strong></p>
+
+  <p><strong>不能。而且这不是设计取舍，是物理约束。</strong>SSE 响应流是服务端到客户端的<strong>单向</strong>输出通道，客户端在这条流上没有写入端。所以工具结果只能走这条路：</p>
+
+  <p><strong>第一步</strong>：工具完成 → 结果被正规化成一条 <code>role: 'user'</code> 的消息（Anthropic 协议规定客户端的执行结果通过 user 消息回填），塞进<strong>本轮的临时数组</strong> <code>toolResults</code>。</p>
+
+  <p><strong>第二步</strong>：流结束、所有工具收尾之后，拼成下一轮的完整消息历史：</p>
+
+<pre><code>const next: State = {
+  messages: [...messagesForQuery, ...assistantMessages, ...toolResults],
+  toolUseContext: toolUseContextWithQueryTracking,
+  turnCount: nextTurnCount,
+  // ...
+  transition: { reason: 'next_turn' },
+}
+state = next
+} // while (true)</code></pre>
+  <span class="src">claudecode-src/src/query.ts:1714-1728</span>
+
+  <p>（那三个 <code>...</code> 又是展开语法：把三个数组里的元素<strong>依次摊平</strong>，接成一个新的大数组。这就是「下一轮请求的完整消息历史」——老历史 + 这轮模型说的话 + 这轮工具的结果。）</p>
+
+  <p>顺带一个容易忽略的事实：<code>toolResults</code> 这个数组里<strong>装的不止工具结果</strong>。流结束之后，harness 还会把各种 <strong>attachment</strong>（附加信息——<strong>模型并没有要，是 harness 自己主动塞给它的那些东西</strong>）也 push 进去：文件变更提醒、memory 预取、skill 发现结果……<span class="src">claudecode-src/src/query.ts:1580-1628</span> 所以它更准确的名字应该是「下一轮要追加到 user 侧的所有东西」。</p>
+
+  <figure>
+    <svg viewBox="0 0 760 300" role="img" aria-label="工具结果回不到当前响应流，只能走下一次请求">
+      <defs>
+        <marker id="q10a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 0 0 L 10 5 L 0 10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <rect x="20" y="40" width="180" height="60" rx="6" class="box-hi"/>
+      <text x="110" y="66" class="lbl-hi" text-anchor="middle">工具执行完成</text>
+      <text x="110" y="86" class="cap" text-anchor="middle">Read / Bash / Edit ...</text>
+
+      <path d="M 200 70 L 245 70" class="arrow" marker-end="url(#q10a4)"/>
+
+      <rect x="250" y="40" width="190" height="60" rx="6" class="box"/>
+      <text x="345" y="64" class="lbl mono" text-anchor="middle">toolResults[]</text>
+      <text x="345" y="86" class="cap" text-anchor="middle">本轮的临时数组</text>
+
+      <path d="M 445 70 L 520 70" class="arrow dashed" marker-end="url(#q10a4)"/>
+      <text x="486" y="60" class="cap" text-anchor="middle">想回去？</text>
+
+      <rect x="560" y="20" width="24" height="240" class="box-cc"/>
+      <text x="600" y="60" class="lbl-cc">HTTP 响应流</text>
+      <text x="600" y="80" class="cap">服务端 → 客户端</text>
+      <text x="600" y="100" class="cap">单向，客户端无写入端</text>
+
+      <text x="524" y="76" class="lbl-hi">✗</text>
+      <text x="450" y="110" class="cap">这条路根本不存在</text>
+
+      <path d="M 345 105 L 345 175" class="arrow" marker-end="url(#q10a4)"/>
+      <text x="356" y="145" class="cap">流结束 + 剩余结果到齐</text>
+
+      <rect x="120" y="180" width="440" height="44" rx="6" class="box-hi"/>
+      <text x="340" y="207" class="lbl-hi mono" text-anchor="middle">[...messagesForQuery, ...assistantMessages, ...toolResults]</text>
+
+      <path d="M 340 228 L 340 252" class="arrow" marker-end="url(#q10a4)"/>
+      <rect x="240" y="256" width="200" height="34" rx="6" class="box-cc"/>
+      <text x="340" y="278" class="lbl-cc" text-anchor="middle">发起下一次 API 请求</text>
+    </svg>
+    <figcaption>那堵墙是 HTTP 本身。工具结果永远绕不过它——只能等这次响应结束，重新发一次请求</figcaption>
+  </figure>
+
+  <div class="key">
+    <span class="l">整章的中心论点</span>
+    <strong>agent loop 之所以是个循环，不是因为哪个架构师喜欢循环，而是因为 HTTP 响应流是单向的。</strong><br>
+    模型说「我要读文件」的那一刻，它正在往一条<em>只出不进</em>的管子里说话。你把文件读出来了，也没有任何办法把内容塞回那条管子。<strong>唯一的通道是「重新发一次请求，把结果放进新请求的历史里」</strong>——而「重新发一次请求」这件事，重复起来就叫 loop。<br>
+    要是哪天协议变成全双工（比如 WebSocket 上的双向流），这个循环的形态就会跟着变。<strong>循环是协议的影子。</strong>
+  </div>
+
+  <h2>八、收尾：绝不能留下孤立的 tool_use</h2>
+
+  <p>API 协议有一条硬规矩：<strong>历史里每一个 <code>tool_use</code>，都必须有一个 <code>tool_use_id</code> 对得上的 <code>tool_result</code>。</strong>缺一个，整个请求就是畸形的，服务端会直接拒收。</p>
+
+  <p>而「工具边流边跑」恰恰制造了大量产生孤儿的机会：用户按了 ESC；某个 Bash 炸了牵连了兄弟；流本身出错要回退重试；工具还在队列里排队根本没开始跑……<strong>这些情况下，<code>tool_use</code> 已经写进历史了，但结果永远不会有。</strong></p>
+
+  <p>两个项目都用<strong>合成一个假结果</strong>来堵这个洞，而且都堵在两个位置。</p>
+
+  <h3>位置一：产生时避免（执行器内部）</h3>
+
+  <p>ClaudeCode 的执行器有一个专门的函数，按三种原因合成不同措辞的错误结果：</p>
+
+  <div class="tw">
+  <table>
+    <thead>
+      <tr><th>原因</th><th>什么时候</th><th>合成的 <code>tool_result</code> 内容</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>user_interrupted</code></td><td>用户按 ESC 打断</td><td><code>REJECT_MESSAGE</code>（界面显示「User rejected edit」而不是「Error editing file」）</td></tr>
+      <tr><td><code>sibling_error</code></td><td>同批的某个 Bash 失败了</td><td><code>Cancelled: parallel tool call Bash(...) errored</code></td></tr>
+      <tr><td><code>streaming_fallback</code></td><td>流式重试，这次的结果整批作废</td><td><code>Streaming fallback - tool execution discarded</code></td></tr>
+    </tbody>
+  </table>
+  </div>
+  <span class="src">claudecode-src/src/services/tools/StreamingToolExecutor.ts:153-205</span>
+
+  <p>还有第四种情况更早：模型调了一个<strong>根本不存在的工具</strong>。这时执行器连队列都不进，直接把这个调用标成 <code>completed</code>，附上现成的错误结果：</p>
+
+<pre><code>const toolDefinition = findToolByName(this.toolDefinitions, block.name)
+if (!toolDefinition) {
+  this.tools.push({
+    id: block.id,
+    status: 'completed',              // &lt;-- 生下来就是完成态
+    isConcurrencySafe: true,
+    results: [ createUserMessage({ content: [{
+        type: 'tool_result',
+        content: `&lt;tool_use_error&gt;Error: No such tool available: ${block.name}&lt;/tool_use_error&gt;`,
+        is_error: true,
+        tool_use_id: block.id,
+    }] }) ],
+    // ...
+  })
+  return
+}</code></pre>
+  <span class="src">claudecode-src/src/services/tools/StreamingToolExecutor.ts:76-102</span>
+
+  <p>主循环里有一段注释把这条纪律说得非常直白——<strong>中断时也必须把执行器抽干</strong>，就为了让它有机会生成这些假结果：</p>
+
+<pre><code>// We need to handle a streaming abort before anything else.
+// When using streamingToolExecutor, we must consume getRemainingResults() so the
+// executor can generate synthetic tool_result blocks for queued/in-progress tools.
+// Without this, tool_use blocks would lack matching tool_result blocks.
+if (toolUseContext.abortController.signal.aborted) {
+  if (streamingToolExecutor) {
+    for await (const update of streamingToolExecutor.getRemainingResults()) {
+      if (update.message) yield update.message
+    }
+  } else {
+    yield* yieldMissingToolResultBlocks(assistantMessages, 'Interrupted by user')
+  }
+  // ...
+}</code></pre>
+  <span class="src">claudecode-src/src/query.ts:1011-1029</span>
+
+  <p>注意 <code>else</code> 那一支：非流式路径下，用另一个函数 <code>yieldMissingToolResultBlocks()</code> 兜同一个底——扫一遍所有 assistant 消息，给每个 <code>tool_use</code> 补一条 <code>Interrupted by user</code>。<span class="src">claudecode-src/src/query.ts:123-148</span> <strong>两条路径，同一条不变式。</strong>（<code>yield*</code> 比 <code>yield</code> 多一个星号，意思是「<strong>把另一个生成器吐出来的东西，一个不落地全部转吐出去</strong>」，相当于替它当传声筒。）</p>
+
+  <h3>位置二：发送前修复（历史正规化）</h3>
+
+  <p>Codex 的做法更偏「兜底」：它在<strong>历史被送去正规化时</strong>统一扫一遍，凡是找不到输出的调用，就地补一个：</p>
+
+<pre><code>pub(crate) fn ensure_call_outputs_present(items: &amp;mut Vec&lt;ResponseItem&gt;) {
+    // ...先收集所有已存在的 output 的 call_id...
+
+    for (idx, item) in items.iter().enumerate() {
+        match item {
+            ResponseItem::FunctionCall { id, call_id, .. }
+                if !function_output_ids.contains(call_id.as_str()) =&gt;
+            {
+                info!("Function call output is missing for call id: {call_id}");
+                missing_outputs_to_insert.push((
+                    idx,
+                    ResponseItem::FunctionCallOutput {
+                        id: synthetic_output_id("fco", id.as_deref()),
+                        call_id: call_id.clone(),
+                        output: FunctionCallOutputPayload::from_text("aborted".to_string()),
+                        internal_chat_message_metadata_passthrough: None,
+                    },
+                ));
+            }
+            // ToolSearchCall / CustomToolCall / LocalShellCall 各有一份同样的处理
+            _ =&gt; {}
+        }
+    }
+    // ...把合成的 output 插到对应 call 的紧后面...
+}</code></pre>
+  <span class="src">codex-src/codex-rs/core/src/context_manager/normalize.rs:18-110</span>
+
+  <p>（这段的骨架是：遍历历史里的每一条 item，<code>match</code> 出「是一个 <code>FunctionCall</code>、<strong>并且</strong>它的 <code>call_id</code> 不在『已有输出』的集合里」的那些——这就是孤儿——然后给每个孤儿造一条内容是 <code>"aborted"</code> 的假输出，记下该插在第几个位置。参数类型 <code>&amp;mut Vec&lt;ResponseItem&gt;</code> 还是第三节认过的可变引用：<strong>把这份历史数组借给函数，允许它就地改</strong>，所以这个函数不返回新历史，它直接在原来那份上动手。）</p>
+
+  <p>（<code>ResponseItem</code> 本身也还是那条枚举规则：一条历史条目可能是 <code>FunctionCall</code>，可能是 <code>FunctionCallOutput</code>，也可能是别的分支，<strong>每个分支捎带的字段各不相同</strong>——<code>FunctionCall</code> 捎着 <code>id</code> / <code>call_id</code> 等等，<code>FunctionCallOutput</code> 捎着 <code>call_id</code> / <code>output</code> 等等。所以这里 <code>ResponseItem::FunctionCall { id, call_id, .. }</code> 做的事是：<strong>只挑出「是 <code>FunctionCall</code> 这个分支」的条目，并把它捎带的 <code>id</code> 和 <code>call_id</code> 就地拆成变量</strong>，<code>..</code> 表示「它还捎了别的字段，我不关心」。至于这个分支后面跟的那句 <code>if !function_output_ids.contains(...)</code>，是<strong>给这条分支加的附加条件</strong>：光是「它是个 <code>FunctionCall</code>」还不够，得同时满足这个条件才算匹配上。）</p>
+
+  <p>它和另外两个修复动作一起，构成了发请求前的一道「消息体检」：</p>
+
+<pre><code>fn normalize_history(&amp;mut self, input_modalities: &amp;[InputModality]) {
+    normalize::ensure_call_outputs_present(&amp;mut self.items);       // 补孤立的 call
+    normalize::remove_orphan_outputs(&amp;mut self.items);             // 删孤立的 output
+    normalize::strip_images_when_unsupported(input_modalities, &amp;mut self.items);
+}</code></pre>
+  <span class="src">codex-src/codex-rs/core/src/context_manager/history.rs:359-367</span>
+
+  <h3>一个藏得很深的细节：合成的 ID 必须是确定性的</h3>
+
+  <p>合成一个假的 <code>FunctionCallOutput</code>，它得有个 <code>id</code>。随手生成一个随机 UUID 行不行？<strong>不行。</strong>看这个常量上面的注释：</p>
+
+<pre><code>// Changing this value would change model-visible IDs and invalidate prompt caches.
+const SYNTHETIC_OUTPUT_ID_NAMESPACE: Uuid = Uuid::from_u128(0x90d38d3e_6a5b_4d52_bfe2_2f1e634bfac4);</code></pre>
+  <span class="src">codex-src/codex-rs/core/src/context_manager/normalize.rs:15-16</span>
+
+  <p>合成 ID 是从一个<strong>固定的命名空间</strong>加上原调用的 id <strong>算</strong>出来的，不是随手抽一个：把「这个固定常量 + 原调用的 id」两段字节拼起来做一次哈希，哈希结果就是新 ID。<strong>同样的输入必然算出同样的输出</strong>，所以同一个孤儿，无论修复多少次、在哪台机器上修复，拿到的都是同一个 ID。</p>
+
+  <p>（这种「拿一个命名空间常量和一个名字，哈希出一个 UUID」的做法有个标准名字，叫 <strong>UUIDv5</strong>。它和平时随手 <code>uuid4()</code> 生成的随机 UUID 正好是<strong>两种相反的东西</strong>：一个是<em>算</em>出来的，同样的输入永远得到同样的 ID；一个是<em>掷骰子</em>掷出来的，每次都不一样。这里要的是前者，理由马上就说。）</p>
+
+  <p>为什么这么在乎？先补一个前提，它是本页第七节那堵墙的直接后果：<strong>模型是无状态的，每一轮请求都必须把整段历史从头再发一遍</strong>（这就是 agent loop 的代价，详见 <a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 怎么被调用</a>）。</p>
+
+  <p>（这里要用到第四节那个同名陷阱里的第二个含义：<strong>token ＝「词元」——模型先把文本切成一小块一小块，每一块就是一个 token，一两个汉字或一个常见英文单词大致算一个</strong>；它是模型计量文本长度的单位，几千行代码就是几万个 token。<strong>本节只需要记住一句：token 数 ≈ 服务端这一轮要算多少东西，token 越多就越慢越贵。</strong>——跟第四节那个用来喊停的「令牌」<code>cancellation_token</code> 毫无关系。）</p>
+
+  <p>于是问题来了：既然每一轮都要把同样的几万个 token 从头发一遍，服务端难道每一轮都得从头重算一遍？为了避免这个浪费，就有了 <strong>prompt cache（提示词缓存）</strong>：服务端把已经算过的<em>请求前缀</em>缓存下来，下一轮如果新请求开头的那一大段字节和上次<strong>一模一样</strong>，这段就直接复用缓存，不用重算，又快又便宜。</p>
+
+  <p>关键在于它是<strong>严格按字节前缀匹配</strong>的：<strong>从第一个不一样的字节开始，后面的全部作废、重算。</strong>于是——如果这个合成 ID 每次都是个新的随机 UUID，那么这条消息就成了历史里的一处「每轮都在变的字节」，<strong>它之后的所有历史每一轮都要重新计算</strong>，几万个 token 的缓存直接打水漂。一个确定性的 ID，就是为了让这段字节<em>永远不变</em>。</p>
+
+  <div class="note">
+    <strong>这就是 q10 和 <a href="q12-prompt-cache-engineering.html">Q12 · prompt cache 工程</a> 的接缝。</strong>一个「异常处理」的细节（怎么给中断的工具补个假结果），最后是被<strong>缓存</strong>的要求管着的。整个 harness 里到处是这种约束穿透——<strong>一个模块的正确性，取决于另一个八竿子打不着的模块的字节稳定性。</strong>
+  </div>
+
+  <h2>九、一个回复里多个工具：往返次数的账</h2>
+
+  <p>把前面所有东西合起来，就能理解为什么现代 harness 要费这么大劲支持并行工具调用。</p>
+
+  <p>模型在<strong>一条</strong>回复里可以吐出多个 <code>tool_use</code>。下一轮的消息形态是：<strong>一条 assistant 消息里两个 <code>tool_use</code>，一条 user 消息里两个 <code>tool_result</code>。</strong>而不是每调一个工具就得单独跟模型对一次话。</p>
+
+<pre><code>不是这样（3 次往返）：
+  模型 → Tool1 → 模型 → Tool2 → 模型 → Tool3 → 模型
+
+而是这样（1 次往返）：
+  模型 → [Tool1, Tool2, Tool3]
+            ↓      ↓      ↓
+         并发/调度执行（读写锁管着）
+            ↓      ↓      ↓
+  模型 ← [Result1, Result2, Result3]</code></pre>
+
+  <p>每次往返的成本，不只是网络延迟，还有<strong>整段历史的重新计算</strong>（prompt cache 没命中的那部分）和模型重新「读一遍上下文」的时间。<strong>把 3 次往返压成 1 次，省下的是最贵的那种资源。</strong>这也是为什么「哪些工具能并行」这个看似枝节的判定，值得 ClaudeCode 专门为 Bash 写一大坨命令行解析去做逐调用判定。</p>
+
+  <h2>十、两家的回填协议：形状不同，骨架一样</h2>
+
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode</span> 二级结构：块套在消息壳里</h4>
+      <pre><code>{ "role": "assistant",
+  "content": [
+    { "type": "tool_use",
+      "id": "toolu_01",
+      "name": "Read",
+      "input": { "file_path": "a.ts" } }
+  ] }
+
+{ "role": "user",
+  "content": [
+    { "type": "tool_result",
+      "tool_use_id": "toolu_01",
+      "content": "文件内容……" }
+  ] }</code></pre>
+      <p>工具结果<strong>必须包进一条 user 消息</strong>里才能存在。配对靠 <code>tool_use_id</code>。</p>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex</span> 扁平结构：调用与结果各自是一等条目</h4>
+      <pre><code>{ "type": "function_call",
+  "name": "shell_command",
+  "arguments": "{\"command\":\"cargo test\"}",
+  "call_id": "call_01" }
+
+{ "type": "function_call_output",
+  "call_id": "call_01",
+  "output": "test result..." }</code></pre>
+      <p>结果<strong>本身就是历史里一条独立的条目</strong>，不用包进任何消息壳。（Responses 协议把请求里的每一条历史都叫一个 <strong>input item</strong>——一条模型说的话是一个 item，一次工具调用是一个 item，一份工具结果也是一个 item，全都平铺在同一个数组里。）配对靠 <code>call_id</code>。</p>
+      <p>Codex 还有更泛化的形式：<code>CustomToolCall/Output</code>、<code>ToolSearchCall/Output</code>、<code>LocalShellCall</code>。</p>
+    </div>
+  </div>
+
+  <p>形状差得挺远，但把两边的流程抽象一层，<strong>骨架完全重合</strong>：</p>
+
+  <div class="tw">
+  <table>
+    <thead>
+      <tr><th>环节</th><th><span class="tag tag-cc">ClaudeCode</span></th><th><span class="tag tag-cx">Codex</span></th></tr>
+    </thead>
+    <tbody>
+      <tr><td>参数怎么到手</td><td>累积 <code>input_json_delta</code> 碎片</td><td><strong>丢弃碎片</strong>，直接从 <code>output_item.done</code> 的完整 item 反序列化</td></tr>
+      <tr><td>什么时候敢分派</td><td><code>content_block_stop</code></td><td><code>OutputItemDone(FunctionCall)</code></td></tr>
+      <tr><td>分派入口</td><td><code>streamingToolExecutor.addTool()</code></td><td><code>in_flight.push_back(tool_future)</code></td></tr>
+      <tr><td>能不能和流重叠</td><td>能（受 <code>config.gates.streamingToolExecution</code> 控制）</td><td>能</td></tr>
+      <tr><td>并发闸门</td><td>手写的 <code>canExecuteTool()</code>，语义 = 读写锁</td><td>字面意义的 <code>RwLock&lt;()&gt;</code></td></tr>
+      <tr><td>并发安全的判定粒度</td><td>每次调用（看参数）</td><td>每个工具（看名字）</td></tr>
+      <tr><td>结果顺序保证</td><td>按投递顺序缓冲后吐出</td><td><code>FuturesOrdered</code> 类型保证</td></tr>
+      <tr><td>配对字段</td><td><code>tool_use_id</code></td><td><code>call_id</code></td></tr>
+      <tr><td>结果的容器</td><td>必须包在 <code>role: user</code> 消息里</td><td>独立的 <code>ResponseItem</code></td></tr>
+      <tr><td>孤儿修复</td><td>执行器合成 3 类错误结果 + 发送前 <code>yieldMissingToolResultBlocks</code></td><td><code>ensure_call_outputs_present()</code> 补 <code>"aborted"</code>，ID 确定性生成</td></tr>
+      <tr><td>模型什么时候看得见结果</td><td colspan="2"><strong>都必须等下一次请求。没有例外。</strong></td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h2>十一、校准后的伪代码</h2>
+
+  <p>把这一整章塞回一个循环里，就是下面这两段。<strong>请对着读——它们是同一件事的两种写法。</strong></p>
+
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode</span></h4>
+      <pre><code>while (true) {
+  const stream = callLLM({ system, messages, tools })
+
+  const assistantMessages = []
+  const toolResults = []
+
+  for await (const event of stream) {    // 事件到一个、处理一个
+    accumulate(event)                    // 碎片拼字符串
+
+    if (event.closesToolUseBlock) {      // content_block_stop
+      const toolUse = parseAndValidate(event.block)
+      executor.addTool(toolUse)          // 参数齐 → 校验 → 判并发 → 排队开跑
+    }
+
+    // 边消费流，边把跑完的收走
+    for (const r of executor.getCompletedResults()) {
+      toolResults.push(normalize(r))
+    }
+  }
+
+  // 流结束了，但工具可能还在跑
+  for await (const r of executor.getRemainingResults()) {
+    toolResults.push(normalize(r))       // 中断时这里生成合成错误结果
+  }
+
+  if (toolResults.length === 0) break    // 模型没调工具 → 收工
+
+  messages = [...messages, ...assistantMessages, ...toolResults]
+  messages = maybeCompact(messages)      // → q11
+}</code></pre>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex</span></h4>
+      <pre><code>loop {
+    let input = conversation_history.for_prompt();
+    let mut stream = client.stream(instructions, input, tools).await?;
+    let mut in_flight = FuturesOrdered::new();
+    let mut needs_follow_up = false;
+
+    while let Some(event) = stream.next().await {   // 等一个事件、处理一个
+        match event {
+            OutputTextDelta(t)     =&gt; show_to_user(t),
+            ToolCallInputDelta(d)  =&gt; diff_consumer.consume(d),   // 只给 UI 看
+
+            OutputItemDone(item) =&gt; {
+                if let Some(f) = handle_output_item_done(item)? {
+                    in_flight.push_back(f);      // 参数齐 → 路由 → 拿锁 → 开跑
+                    needs_follow_up = true;
+                }
+            }
+            Completed { .. } =&gt; break,
+            _ =&gt; {}
+        }
+    }
+
+    // 按 push 顺序抽干，逐条写回 history
+    drain_in_flight(&amp;mut in_flight, sess, turn_ctx).await?;
+
+    if !needs_follow_up { break; }
+    // 有工具跑过 → 继续下一轮：把整段历史重新发给模型
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="note">
+    <strong>顺便一个反直觉的点。</strong>「循环还要不要转下去」这个判断，ClaudeCode <strong>不看 <code>stop_reason</code></strong>（就是服务端在流末尾告诉你「这次为什么停下来」的那个标志位）。源码注释：<br>
+    <code>// Note: stop_reason === 'tool_use' is unreliable -- it's not always set correctly.</code><br>
+    <code>// Set during streaming whenever a tool_use block arrives — the sole loop-exit signal.</code>
+    <span class="src">claudecode-src/src/query.ts:553-557</span><br>
+    真正的信号是「<strong>这次流里到底有没有出现过 <code>tool_use</code> 块</strong>」（<code>needsFollowUp</code>）。Codex 那边一模一样：<code>output.needs_follow_up = true</code> 是在<strong>成功构造出一个 tool call</strong> 时才置位的。<span class="src">codex-src/codex-rs/core/src/stream_events_utils.rs:349</span> <strong>两边都选择相信自己观察到的事实，而不是相信服务端给的标志位。</strong>更多退出条件见 <a href="q5-loop-termination.html">Q5 · 循环何时结束</a>。
+  </div>
+
+  <h2>可以内化什么</h2>
+
+  <ol>
+    <li><strong>agent loop 是 HTTP 的影子。</strong>工具结果回不到正在进行的响应流里——这不是设计选择，是单向通道的物理属性。所有 agent 框架里那个 <code>while</code>，根源都在这儿。想清楚这一点，很多「为什么不能实时把结果喂给模型」的问题就自动消解了。</li>
+
+    <li><strong>「参数完整」不只是为了执行正确，它是调度的前置条件。</strong>没有完整参数，你连「这个调用能不能和别人并行」都算不出来（<code>Bash("git status")</code> 能，<code>Bash("rm -rf")</code> 不能）。这是「不做 partial parse」最硬的理由——不是不敢，是不能。</li>
+
+    <li><strong>并发调度收敛到读写锁。</strong>两个独立团队、两种语言，都得出了「只读工具共享、有副作用的工具排他」，Codex 甚至直接用了 <code>RwLock&lt;()&gt;</code>。agent 里看起来很新的问题，内核常常是很旧的问题——先去旧工具箱里找。</li>
+
+    <li><strong>协议的形状决定解析器的形状。</strong>Anthropic 的闭合事件不带负载 → 客户端<em>必须</em>重组碎片；Responses 的完成事件带完整 item → Codex 干脆<em>丢弃</em>所有参数碎片。看起来是两家「工程品味」不同，其实是被各自的<strong>协议在网线上传的那套字节格式</strong>（业内管这个叫 wire format）逼的。<strong>读别人的实现时，先问「他的协议逼他做什么」，再问「他为什么这么选」。</strong></li>
+
+    <li><strong>失败路径要合流到已有的成功路径上。</strong>JSON 解析失败 → 降级成 <code>{}</code> → 必然过不了 schema 校验 → 走已有的「参数错误」错误结果 → 模型自己重试。不新增分支、不抛异常、不重试——把一个协议层故障翻译成模型能自己纠正的业务层错误。</li>
+
+    <li><strong>不确定就往保守的那边倒（fail-closed）。</strong>参数没解析出来 → 当作不安全；工具没声明只读 → 当作会写；注册表查不到 → 当作不能并行。每一处默认值都指向「独占执行」这个最慢但最安全的选项。</li>
+
+    <li><strong>不变式要用类型和结构去钉，而不是靠注释和自觉。</strong>「结果必须按调用顺序回填」这条协议要求，Codex 用 <code>FuturesOrdered</code>（而不是 <code>FuturesUnordered</code>）一个类型名就锁死了。ClaudeCode 没有这个类型，就用一个 <code>break</code> 把它写进遍历逻辑里。</li>
+
+    <li><strong>约束会穿透模块边界。</strong>「给中断的工具补个假结果」是异常处理的活儿，可它合成的 ID 必须是<strong>确定性</strong>的——因为那条历史要反复重发，一个随机 ID 会让几万 token 的 prompt cache 全部作废。写任何一处代码前，都值得问一句：<strong>这段字节，后面还会不会被再发一遍？</strong></li>
+  </ol>
+
+  <div class="note">
+    <strong>本页的证据边界，集中说明。</strong>
+    <ul>
+      <li><code>claudecode-src/</code> 是<strong>非官方快照</strong>，不是 Anthropic 的官方仓库。它是从 npm 上发布的那个包里<strong>还原</strong>出来的：前端代码在发布前会被压缩成一大团没法读的东西，但打包工具通常会额外附一份 <strong>source map</strong>（源码映射表）——一张记着「压缩后的这一处，原本来自哪个文件、哪一行」的对照表，照着它就能把可读的源码大体还原回来。既然是还原品，函数名、行号、常量都会随版本漂移；本页引的所有行号都以<strong>本地这一份快照</strong>为准。</li>
+      <li>「边流边跑」在 ClaudeCode 里由 <code>config.gates.streamingToolExecution</code> 这个开关控制，存在一条非流式的回退路径。<strong>它是一条已实现、但仍只对一部分会话打开的路径（灰度发布），不是一个对所有用户无条件成立的事实。</strong></li>
+      <li>「Codex 丢弃 <code>function_call_arguments.delta</code>」是对<strong>当前公开源码</strong>的直接观察（<code>process_responses_event</code> 的分支 + 那个断言测试）。这只说明<strong>客户端不处理它</strong>，不说明协议不发它。</li>
+      <li>本页所有跨项目的「同构」判断（读写锁、顺序不变式、孤儿修复）都是我从两边源码里读出来的<strong>结构相似性</strong>，两个团队之间不存在任何已知的相互参照关系。</li>
+    </ul>
+  </div>
+
+  <div class="rel">
+    <h4>相关</h4>
+    <ul>
+    <li><a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 怎么被调用</a></li>
+    <li><a href="../concepts/02-agent-loop.html">02 · Agent Loop</a></li>
+    <li><a href="../deep-dives/q6-minimal-loop.html">Q6 · 最小 agent-loop</a></li>
+    <li><a href="../deep-dives/q7-process-control.html">Q7 · 过程管控</a></li>
+    </ul>
+  </div>
+
+  <div class="foot">
+    WTFisHarness · q10 · 所有结论以本地源码快照为准，行号会随版本漂移
+  </div>
+
+</div>
+</body>
+</html>

@@ -1,0 +1,929 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>工具注册表以何种形式告诉 LLM？ · WTFisHarness</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<div class="wrap">
+
+  <nav class="nav">
+    <a href="../index.html" class="home">WTFisHarness</a>
+    <a href="../index.html#foundations">前置知识</a>
+    <a href="../index.html#concepts">九大组件</a>
+    <a href="../index.html#deep">专项深挖</a>
+    <a href="../graph.html">关系图</a>
+    <span class="spacer"></span>
+    <a href="https://github.com/Rito-w/ClaudeCode">ClaudeCode</a>
+    <a href="https://github.com/openai/codex">Codex</a>
+  </nav>
+
+  <div class="crumb"><a href="../index.html#deep">专项深挖</a> / q2 · tool-schema-wire</div>
+
+  <h1>工具注册表以何种形式告诉 LLM？</h1>
+  <p class="lede">一个 agent 手里配着一堆工具——读文件、跑命令、改代码。可模型是怎么<em>知道</em>这些工具存在的？这份"能力清单"最终以什么形式出现在发往模型的那次网络请求里：是拼进一段提示文本，还是走一个专门的字段？内容是 JSON 吗？工具多到几十上百个、把模型能读的篇幅撑爆了又怎么办？这一页把两个真实项目发出去的请求原样拆开来看——从最基本的"为什么需要这一步"讲起。</p>
+
+  <h2>先别急着看源码：这一步到底在解决什么问题</h2>
+
+  <p>先看一个最平常的场景：调用一个别人写好的 C++ 函数。要让这次调用编译得过去，编译器必须先看到它的<strong>声明</strong>——名字、参数个数、每个参数什么类型：</p>
+
+  <pre><code>// 先 #include 这个头文件，编译器才认识 read_file
+std::string read_file(const std::string&amp; path, int offset, int limit);</code></pre>
+
+  <p>没有这行声明，写 <code>read_file("a.txt")</code> 就是一个编译错误。有了它，编译器才知道少传了两个参数、类型对不对。<strong>大语言模型（LLM）的处境和编译器很像，但更惨</strong>：它没有头文件可 include，它眼里只有一段文本流。没人主动告诉它"有一个叫 Read 的工具、它要一个字符串参数 file_path"，它就<em>完全不知道</em>这件事存在。</p>
+
+  <p>那不告诉它会怎样？它并不会老实说"我没有工具"，而是会开始<strong>编</strong>：编一个听起来很合理的工具名（<code>read_file</code>？<code>open</code>？<code>cat</code>？），编一套听起来很合理的参数（<code>{"path": ...}</code>？<code>{"filename": ...}</code>？），每次编的还不一样。外面那个负责执行的程序拿到这样一串东西，根本没法可靠地解析、更没法执行。</p>
+
+  <p>所以每个 agent 系统里都必须有这么一步：<strong>在每次请求里，把"有哪些工具、每个工具怎么调"这份清单，正式地、结构化地递给模型。</strong>这份清单就是本页的主角——<strong>工具注册表</strong>（tool registry）。可以把它想成"发给模型的头文件"。</p>
+
+  <p>而本页要问的问题很具体：这份"头文件"到底<em>长什么样</em>、<em>放在请求的哪个位置</em>、由谁生成、工具太多时怎么办。</p>
+
+  <div class="note">
+    <strong>读这一页前，这几个词先备好。</strong>下面会反复用到；每个词第一次真正出场时，正文都会就地再解释一遍，先在这儿建立个粗糙印象，读起来会顺很多：
+    <ul>
+      <li><strong>LLM / agent / harness</strong>——LLM（大语言模型）是个"只会想和说"的大脑，它自己动不了手；<strong>harness</strong> 就是包在它外面、真正去动手干活的那层程序（读文件、跑命令的是 harness，不是模型）；两者合起来能自己转圈干活，就叫一个 <strong>agent</strong>。贯穿全站的一句话是「<strong>模型只产生意图，不产生效果</strong>」——它只能<em>请求</em>做某事，做不做、怎么做，是 harness 那道<strong>闸门</strong>说了算。（<a href="../foundations/f1-what-is-agent-harness.html">前置1 · 什么是 agent、什么是 harness</a>）</li>
+      <li><strong>tool_use / tool_result</strong>——模型"调用工具"这件事，实际发生的是：它在回复里吐出一小块结构化数据（<code>tool_use</code>：我想调 Read，参数是这些），程序读到后<em>替它</em>去执行，再把执行结果作为一条 <code>tool_result</code> 消息塞回对话，然后重新发一次请求。模型全程没碰过本机的硬盘。（<a href="../foundations/f2-how-llm-is-called.html#toolcall">前置2 · 工具调用那一节</a>）</li>
+      <li><strong>system prompt（系统提示）</strong>——一次 API 请求里有个专门的字段，装的是"你是谁、你该怎么做事"这类全局指令，由开发者写、地位高于用户的话，模型每一轮都会读到它。它是<em>一段自然语言文本</em>。本页反复要说的一件事就是：<strong>工具定义不放在这里面</strong>。（<a href="../foundations/f2-how-llm-is-called.html">前置2 讲了一次请求的完整形状</a>）</li>
+      <li><strong>schema / JSON Schema</strong>——schema 就是"参数说明书"：描述一个东西该有哪些字段、每个字段什么类型、哪些必填。<strong>JSON Schema</strong> 是把这份说明书本身也写成 JSON 的一套业界标准写法。它扮演的角色，正是前面那个 C++ 函数声明。</li>
+      <li><strong>token / context window</strong>——模型不是按字符、而是按 <strong>token</strong>（词元）来读写和计费的；一个英文词大约 1 个 token，一个汉字大约 1 个多。而模型一次能读进去的 token 有个硬上限，这个上限叫 <strong>context window</strong>（上下文窗口）。本页后半场反复说的"省 token"，省的就是这个：工具说明书本身也要占篇幅，占掉的就是干活的篇幅。（<a href="../foundations/f2-how-llm-is-called.html">前置2 有专门两节</a>）</li>
+      <li><strong>序列化</strong>——把内存里的对象／结构体变成一段可以发出去的文本（这里就是 JSON 文本）。C++ 里手写 <code>to_json()</code> 干的就是这件事。</li>
+      <li><strong>怎么读 TS / Rust</strong>——本页贴的是这两种语言的源码。<strong>每段代码前后都有中文讲解，凡是不常见的语法，都会就地用大白话点一句</strong>，不需要事先会这两门语言。想系统看一遍语法对照表，见 <a href="../foundations/f3-reading-ts-rust-for-cpp.html#cheat">前置3 · 读 TS / Rust 的语法速览</a>。</li>
+    </ul>
+  </div>
+
+  <div class="key">
+    <span class="l">直接回答</span>
+    <strong>两个项目都不把工具塞进 system prompt。</strong>它们各自走 API 请求里一个<strong>独立的 <code>tools</code> 数组字段</strong>，和系统提示、对话历史平级；里面装的是 <strong>JSON Schema</strong>（前面说的那份"参数说明书"）。区别只在这份说明书<em>怎么生出来</em>：<span class="tag tag-cc">ClaudeCode</span> 用 TypeScript 写，它的工具本来就用一个叫 <strong>Zod</strong> 的库定义了参数（一个能在运行时校验参数的库），于是顺手把同一份定义<strong>自动转成 JSON Schema</strong>；<span class="tag tag-cx">Codex</span> 用 Rust 写，Rust 里没有等价的现成库，于是<strong>一块块手写 Rust 结构体</strong>拼出 JSON Schema。工具多到撑不住时，两家不约而同用同一招：<strong>先只报工具名、参数说明书按需现拉</strong>（术语叫「延迟加载 + 工具搜索」）。
+  </div>
+
+  <div class="note">
+    <strong>本页代码块里的"…"有三种，先分清，不然会看串。</strong>
+    <ul>
+      <li><strong>排版省略号</strong>：单独占一行的 <code>...</code>，或参数列表里孤零零的 <code>...</code>——那是<em>我抄源码时没抄全</em>，表示"这里还有别的字段／参数，与本节无关，略过"。它不是任何语言的语法，别去琢磨它。</li>
+      <li><strong>JS 的展开运算符</strong>：紧贴在变量或表达式前面的 <code>...x</code>，比如 <code>[...toolSchemas, ...extraToolSchemas]</code>、<code>...(useBetas &amp;&amp; {...})</code>——这个是<em>真语法</em>，遇到时正文会专门解释。判据很简单：<strong>点后面紧跟着东西的，是语法；后面什么都没有的，是我省略了。</strong></li>
+      <li><strong>字符串内容里的 <code>...</code></strong>：出现在引号里面（比如 description 的原文里），那就是我把一大段英文说明截断了。</li>
+    </ul>
+  </div>
+
+  <figure>
+    <svg viewBox="0 0 760 232" role="img" aria-label="工具定义走 API 独立 tools 字段，不进 system prompt">
+      <defs>
+        <marker id="ar1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <rect class="box" x="20" y="24" width="340" height="196" rx="8"/>
+      <text class="lbl-cc" x="190" y="46" text-anchor="middle">Anthropic Messages API 请求体</text>
+      <rect class="box" x="40" y="60" width="300" height="32" rx="5"/>
+      <text class="lbl" x="190" y="80" text-anchor="middle">system — 系统提示（一段文本）</text>
+      <rect class="box" x="40" y="100" width="300" height="32" rx="5"/>
+      <text class="lbl" x="190" y="120" text-anchor="middle">messages — 对话历史</text>
+      <rect class="box-hi" x="40" y="140" width="300" height="46" rx="5"/>
+      <text class="lbl-hi" x="190" y="167" text-anchor="middle">tools[] — 工具 = JSON Schema</text>
+      <text class="cap" x="190" y="207" text-anchor="middle">三者平级，工具不在 system 文本里</text>
+
+      <rect class="box" x="400" y="24" width="340" height="196" rx="8"/>
+      <text class="lbl-cx" x="570" y="46" text-anchor="middle">OpenAI Responses API 请求体</text>
+      <rect class="box" x="420" y="60" width="300" height="32" rx="5"/>
+      <text class="lbl" x="570" y="80" text-anchor="middle">instructions — 系统提示（一段文本）</text>
+      <rect class="box" x="420" y="100" width="300" height="32" rx="5"/>
+      <text class="lbl" x="570" y="120" text-anchor="middle">input — 对话历史</text>
+      <rect class="box-hi" x="420" y="140" width="300" height="46" rx="5"/>
+      <text class="lbl-hi" x="570" y="167" text-anchor="middle">tools[] — 工具 = JSON Schema</text>
+      <text class="cap" x="570" y="207" text-anchor="middle">同样是独立顶层字段</text>
+    </svg>
+    <figcaption>核心答案：工具走独立 <code>tools</code> 字段（JSON Schema），与系统提示分家。两家 API 字段名不同（system / instructions），结构是一回事</figcaption>
+  </figure>
+
+  <div class="note">
+    <strong>先记结论，再看证据。</strong>下面每一节都能指到具体源码行号。若只想拿走一句话：<em>工具不是 prompt，工具是结构化数据；harness 只负责把它序列化好、放进对的字段，并在工具太多时按需投喂。</em>
+  </div>
+
+  <h2>ClaudeCode：Zod 自动转 JSON Schema</h2>
+
+  <h3>走的是 API 的 <code>tools</code> 字段</h3>
+  <p>最终请求体在 <code>claude.ts</code> 里组装。这是一段 TypeScript，函数 <code>return</code> 了一个<strong>对象字面量</strong>（<code>{ 字段: 值, ... }</code>，等价于 C++ 里现场拼一个结构体填字段，只不过 JS 里连结构体类型都不用先声明）。看清楚 <code>tools</code> 是和 <code>system</code>、<code>messages</code> 平级的独立顶层字段：</p>
+  <pre><code>return {
+  model: normalizeModelStringForAPI(options.model),
+  messages: addCacheBreakpoints(messagesForAPI, ...),   // ← 这个 ... 是我省略了参数，不是语法
+  system,                       // ← system prompt 在这里，工具不在里面
+  tools: allTools,              // ← 工具定义走这个独立数组
+  tool_choice: options.toolChoice,
+  ...(useBetas &amp;&amp; { betas: betasParams }),   // ← 这个 ... 是真语法（见下）
+  metadata: getAPIMetadata(),
+  max_tokens: maxOutputTokens,
+  thinking,
+  ...                           // ← 这个 ... 也是我省略了字段，不是语法
+}</code></pre>
+  <span class="src">src/services/api/claude.ts:1697-1720</span>
+
+  <p><em>这段里有几处写法 C++ 里没有，逐个拆：</em></p>
+  <ul>
+    <li><strong><code>system,</code> 和 <code>thinking,</code> 这两行为什么没有冒号？</strong>这是 JS/TS 的<strong>对象属性简写</strong>：当字段名和要填进去的那个局部变量<em>同名</em>时，可以只写一次。<code>{ system }</code> 完全等价于 <code>{ system: system }</code>，<code>{ thinking }</code> 等价于 <code>{ thinking: thinking }</code>。C++ 没有这个糖，得老老实实写 <code>.system = system</code>。这个写法后面还会撞见好几次，包括 Rust 那边也有同款（Rust 里 <code>FreeformTool { definition }</code> 就是 <code>definition: definition</code>），认准"光有名字、没有冒号"就行。</li>
+
+    <li>
+      <strong><code>addCacheBreakpoints(...)</code> 是干什么的？</strong>它跟本节主题（工具走哪个字段）没关系，但既然它在第一屏就撞脸了，这里先把它交代清楚，免得带着疑问往下读。
+      <br><br>
+      它是个"给消息列表盖戳"的函数：吃进整个 <code>messages</code> 数组，走一遍，在其中某几条消息身上盖一个 <code>cache_control</code> 标记，再把数组吐回来<span class="src">src/services/api/claude.ts:3063-3071</span>。这个标记的意思是：<em>"从请求开头到这条消息为止的内容，请你（服务端）缓存下来，下次同样的开头就别重算了。"</em>源码注释里明确写了它的纪律：<em>"Exactly one message-level cache_control marker per request"</em>（每次请求正好盖一个消息级标记）<span class="src">src/services/api/claude.ts:3078</span>。
+      <br><br>
+      <strong>注意：这里的"断点"跟调试器毫无关系。</strong>breakpoint 这个词在别处几乎总是指调试器里那个"程序跑到这行停下来"的断点——<strong>此断点非彼断点</strong>。这里的<strong>缓存断点</strong>不让任何东西停下来，它是一条<em>分界线</em>：标记"缓存分段到此为止"。更贴切的类比是录像带上的书签、或者游戏里的存档点——"存到这儿"，而不是"停在这儿"。
+      <br><br>
+      为什么值得单独有个函数来干这件事？因为这个缓存<strong>非常值钱</strong>（一次失效能烧掉 5～7 万 token），而 <code>tools</code> 数组恰好也在这段被缓存的开头里——两者是同一件事的两面。本页后半场有一整节讲这个：<a href="#cache">↓ 省 token 的第二层：守住 prompt cache</a>。此刻只要记住"它在给缓存划分界线"就够了。
+    </li>
+
+    <li>
+      <strong><code>tool_choice</code> 是干什么的？</strong>它管的不是"有哪些工具"，而是"这一轮<strong>准不准、必不必须</strong>调工具"。常见取值三档：<code>auto</code>（默认，模型自己看着办——想调就调，不想调就直接出文字）、<code>none</code>（这一轮禁止调任何工具，只准说话）、以及"强制"档（必须调工具，甚至可以指定必须调哪一个）。为什么要有它：有些环节明确<em>不希望</em>模型动手（比如让它总结一下刚才干了什么），有些环节则<em>必须</em>让它产出结构化结果。
+      <br><br>
+      所以 <code>tools</code> 和 <code>tool_choice</code> 是一对搭档：<strong><code>tools</code> 说"有哪些能力"，<code>tool_choice</code> 说"这一轮怎么用这些能力"。</strong>本页主线只追前者，但它就贴在 <code>tools</code> 下一行，先把这半句记住，后面不至于一路犯嘀咕。Codex 那边有同名字段（下文 <code>pub tool_choice: String</code>，值写死 <code>"auto"</code>），含义完全一样。
+    </li>
+
+    <li><strong><code>...(useBetas &amp;&amp; { betas: betasParams })</code></strong> 是 JS 的<strong>对象展开</strong>，C++ 没有直接对应——意思是"如果 <code>useBetas</code> 为真，就把 <code>betas</code> 这个字段也拼进这个对象；否则当它压根不存在"，一种<em>条件性加字段</em>的语法糖。这里的 <code>betas</code> 是 Anthropic API 的实验特性开关：一组默认关着、要显式点名才打开的功能旗标（<a href="../foundations/f2-how-llm-is-called.html#beta">前置2 有一节专讲它</a>）；下文讲工具搜索时还会再撞见它。</li>
+    <li><strong><code>thinking</code></strong> 顺便交代一句：这是"扩展思考"的配置（让模型先想一会儿再答），和本页主题无关，知道它是个平级字段就行（<a href="../foundations/f2-how-llm-is-called.html#thinking">前置2</a>）。</li>
+  </ul>
+
+  <p><code>allTools</code> 怎么来的——把内置工具的 schema 和一些额外工具拼在一起。这里有一句关键注释：<strong>服务端托管工具（比如 web search、advisor）也必须放进 tools 数组，这是 API 契约</strong>，不是 prompt 文本：</p>
+  <pre><code>const extraToolSchemas = [...(options.extraToolSchemas ?? [])]
+if (advisorModel) {
+  // Server tools must be in the tools array by API contract.
+  extraToolSchemas.push({ type: 'advisor_20260301', name: 'advisor', model: advisorModel })
+}
+const allTools = [...toolSchemas, ...extraToolSchemas]</code></pre>
+  <span class="src">src/services/api/claude.ts:1385-1394</span>
+  <p><em>语法拆一下：</em><code>[...toolSchemas, ...extraToolSchemas]</code> 是<strong>数组展开</strong>拼接（又一次真语法的 <code>...</code>，紧贴着变量名），等价于 <code>std::vector</code> 先 <code>insert</code> 一段再 <code>insert</code> 另一段，产出一个新数组。<code>?? []</code> 是「空合并」：左边如果是空值（<code>null/undefined</code>）就取右边的空数组当默认值。</p>
+
+  <p><strong><code>advisor</code> 到底是个什么工具？</strong>它是一个<strong>服务端托管工具</strong>——所谓服务端托管，就是"模型说要用它，它的活儿由 Anthropic 服务端自己干完"，本地这台机器上没有任何对应的执行代码（web search 也是同一类：真正上网搜的是服务端，不是本机）。所以它在客户端仓库里<em>只有注册这一行</em>：<code>type</code>（工具类型标识，带日期版本号 <code>advisor_20260301</code>）、<code>name</code>、以及一个 <code>model</code> 参数——把某个模型型号传过去。从这三个字段能确定的就这么多：它会调起<em>另一个模型</em>来给出建议，具体建议什么、内部怎么跑，实现全在服务端，本仓库里看不到，也就到此为止——<strong>本页不需要再往下追</strong>。因为对本页而言，它的看点只有一个，而且恰恰是那句注释挑明的：<em>哪怕执行 100% 发生在服务端、本地一行代码都没有，它照样必须以 schema 的形式列进 <code>tools</code> 数组</em>（源码注释原文：<code>Server tools must be in the tools array by API contract.</code>）。<strong>不列，模型就不知道有这个能力，也就永远不会去用它。</strong>——这反过来又印证了本页那句主线：模型对世界的全部认知，就是这次请求里发过去的那些字节。</p>
+
+  <h3>单个工具序列化成什么</h3>
+  <p>核心函数 <code>toolToAPISchema()</code> 负责把一个工具对象翻译成 API 能收的 JSON。它拼出的对象只有三个必填字段（名字、描述、参数 schema），其余按条件叠加：</p>
+  <pre><code>base = {
+  name: tool.name,
+  description: await tool.prompt({ ... }),   // ← 描述来自 tool.prompt()，动态生成（此 prompt 非彼 prompt，见下）
+  input_schema,                              // ← 属性简写：等于 input_schema: input_schema
+}
+// 可选字段，条件叠加：
+if (strictToolsEnabled &amp;&amp; tool.strict &amp;&amp; modelSupportsStructuredOutputs) base.strict = true
+if (firstParty &amp;&amp; fgts) base.eager_input_streaming = true
+if (options.deferLoading)  schema.defer_loading = true     // 工具搜索的延迟标记
+if (options.cacheControl)  schema.cache_control = options.cacheControl</code></pre>
+  <span class="src">src/utils/api.ts:119 / 169-230</span>
+
+  <div class="note">
+    <strong>先拆一个重名坑：<code>tool.prompt()</code> 里的 prompt，不是 system prompt。</strong>
+    <br><br>
+    本页前面反复强调"工具定义<em>不</em>进 system prompt"，等于把 prompt 这个词焊死在了"系统提示那段全局指令文本"上。可代码里紧接着就冒出一个 <code>tool.prompt()</code>——同一个英文单词，指的却是完全不同的东西：<strong>它是工具对象身上的一个方法，职责是生成这个工具的 description（那段给模型读的工具说明文字）。</strong>它跟系统提示没有任何关系。
+    <br><br>
+    <strong>此 prompt 非彼 prompt</strong>——就像前面那个"缓存断点不是调试器断点"一样，是同名不同物。撞名的来源是 ClaudeCode 的命名习惯：它把<em>任何一段要给模型读的自然语言</em>都叫 prompt，所以每个工具目录下都有一个 <code>prompt.ts</code>，装的是这个工具的描述文本。
+    <br><br>
+    所以看到这行不必怀疑前面的结论：<code>tool.prompt()</code> 生成的那段描述，最后是作为 JSON 里的 <code>"description"</code> 字段、跟着 <code>tools</code> 数组一起发出去的，<strong>一个字也没有被拼进 system prompt</strong>。
+  </div>
+
+  <p><em>四处要点：</em></p>
+  <ul>
+    <li><code>input_schema,</code> 又是<strong>属性简写</strong>——上面刚讲过的那个：等价于 <code>input_schema: input_schema</code>，值来自同名的局部变量（下一小节就会看到它是怎么算出来的）。</li>
+    <li><code>await tool.prompt(...)</code> 里的 <code>await</code> 表示"等一个还没算完的结果，算完了再往下走"。<code>tool.prompt()</code> 返回的不是描述文本本身，而是一个 <code>Promise</code>——一张「东西还没做好，先给你张取货凭条」式的占位对象；<code>await</code> 就是拿着凭条在这一行停下来等，等到值填进来再继续（<a href="../foundations/f3-reading-ts-rust-for-cpp.html#cheat">前置3</a> 里有 <code>async / await</code> 的对照）。这行真正的看点是：<strong>description 不是写死的常量字符串，而是每次调用现算出来的</strong>——同一个工具，PDF 支不支持、跑在哪个模型上，描述文本可以不一样。</li>
+    <li><strong><code>fgts</code> 是什么？</strong>别被这个缩写卡住——它是从 ClaudeCode 的<strong>远端功能开关系统</strong>里取出来的一个布尔值（feature gate，灰度开关：一个能在服务端随时翻开／关掉、不用发新版本的旗标）。它的全称源码里没展开，也<em>不需要</em>知道；这行代码的含义就是：<em>只有当"走一方接口"且"这个灰度开关是开的"，才打开 <code>eager_input_streaming</code>。</em>当成一句与本页主线无关的 <code>if (开关打开)</code> 跳过即可。（顺带记住"远端可翻的开关"这个概念——本页后半场讲 prompt cache 时，会看到这类开关<em>在会话中途翻转</em>造成的一个真实事故。）</li>
+    <li><code>firstParty</code> 指走 Anthropic 自家一方接口，而不是 Bedrock / Vertex 这些云厂商转售通道（同一个模型，在别人平台上卖，接口细节会有出入）。下文有一节专门把这几条渠道对号入座。</li>
+  </ul>
+
+  <p>那几个可选字段先各交代一句，后面还会遇到：<code>strict</code> 是"结构化输出"开关（要求模型产出的参数<em>严格</em>符合 schema，不许多字段少字段）；<code>eager_input_streaming</code> 让服务端在模型还没吐完参数时就开始流式送出；<code>defer_loading</code> 是本页后半场的主角——延迟加载标记；<code>cache_control</code> 就是刚才那个<strong>缓存断点</strong>，只不过这次盖在<em>一条工具</em>身上而不是一条消息上（<a href="../foundations/f2-how-llm-is-called.html#cache">前置2 · prompt cache</a>，<a href="#cache">下文也会专门讲</a>）。</p>
+
+  <p>还原后，一个工具在 <code>tools</code> 数组里真实长这样。注意这是 JSON，不是某种语言的代码，就是发到线上的原始字节——也就是本页开头说的那份"发给模型的头文件"，只不过写成了 JSON：</p>
+  <pre><code>{
+  "name": "Read",
+  "description": "Reads a file from the local filesystem. ...\n\nUsage:\n- The file_path parameter must be an absolute path ...",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "file_path": { "type": "string", "description": "..." },
+      "offset":    { "type": "number", "description": "..." },
+      "limit":     { "type": "number", "description": "..." }
+    },
+    "required": ["file_path"]
+  },
+  "eager_input_streaming": true
+}</code></pre>
+  <p>对着开头那个 C++ 声明再看一眼，就是同一件事：<code>name</code> = 函数名，<code>properties</code> = 参数表（每个参数还多带一句自然语言描述，因为读它的是模型不是编译器），<code>required</code> = 哪几个参数不能省。<code>"description": "..."</code> 里那些 <code>...</code> 是我截断了原文的长英文。</p>
+
+  <div class="note">
+    <strong>MCP</strong>（Model Context Protocol）是一套让第三方"工具服务器"接进来的标准协议——第三方进程按协议报出自己有哪些工具，harness 把它们混进同一个注册表。MCP 工具、或被延迟加载的工具，会多带 <code>"defer_loading": true</code>；开了结构化输出的工具多带 <code>"strict": true</code>；带缓存断点的多带 <code>"cache_control": {"type":"ephemeral"}</code>。这三个都在下文展开。
+  </div>
+
+  <h3><code>input_schema</code> 从哪来：Zod → JSON Schema</h3>
+  <p>先解释 <strong>Zod</strong>：它是 TypeScript 生态里一个<em>运行时</em>的类型/校验库。用 Zod 写一份 schema，既能在运行时校验"传进来的参数对不对"（模型给的参数可不一定合法，得挡一道），又能反过来导出一份标准 JSON Schema。ClaudeCode 的每个内置工具本来就用 Zod 定义了参数（工具接口上那个 <code>readonly inputSchema</code> 字段，<code>Tool.ts:394</code>），所以这里顺手把同一份 Zod schema 转成 JSON Schema 发给 API——<strong>一份定义，校验和上报两处共用</strong>，不用维护两套、也不会两套对不上：</p>
+  <pre><code>let input_schema = (
+  'inputJSONSchema' in tool &amp;&amp; tool.inputJSONSchema
+    ? tool.inputJSONSchema                    // MCP 工具：直接给 JSON Schema
+    : zodToJsonSchema(tool.inputSchema)       // 内置工具：Zod → JSON Schema
+) as Anthropic.Tool.InputSchema</code></pre>
+  <span class="src">src/utils/api.ts:157-161</span>
+  <p><em>逐处点一下：</em><code>'inputJSONSchema' in tool</code> 是运行时检查"这个对象身上有没有这个成员"——C++ 做不到，因为 C++ 的类型在编译期就钉死了；JS/TS 的对象是动态的，可以现场问它有没有某个字段。<code>a ? b : c</code> 就是三目运算符，和 C++ 一样。末尾的 <code>as T</code> 是"类型断言"，约等于一次 <code>static_cast</code>，只在编译期起作用，运行时什么也不做。逻辑很清楚：MCP 工具自带现成 JSON Schema（不经过 Zod，因为它压根不是本地代码定义的），内置工具才走转换。</p>
+
+  <p>转换函数本身极简，但外面裹了一层 <code>WeakMap</code> 缓存。为什么要缓存？因为 <code>toolToAPISchema()</code> <strong>每个 API 请求都要对每个工具跑一遍，一轮下来大约 60–250 次</strong>，不缓存就是白白重算：</p>
+  <pre><code>import { toJSONSchema, type ZodTypeAny } from 'zod/v4'
+const cache = new WeakMap&lt;ZodTypeAny, JsonSchema7Type&gt;()   // 按引用身份缓存
+export function zodToJsonSchema(schema: ZodTypeAny): JsonSchema7Type {
+  const hit = cache.get(schema)
+  if (hit) return hit
+  const result = toJSONSchema(schema) as JsonSchema7Type
+  cache.set(schema, result)
+  return result
+}</code></pre>
+  <span class="src">src/utils/zodToJsonSchema.ts:9-23</span>
+  <p><em>逐处点一下：</em><code>WeakMap&lt;K, V&gt;</code> 是一个"拿对象身份（相当于指针值）当键"的 map，而且它不阻止键对象被回收。勉强类比 <code>std::map&lt;const void*, V&gt;</code>，但它不持有键的所有权。用意是：同一个 Zod schema 对象只转一次，之后直接命中缓存返回。转换调用的是 Zod v4 自带的 <code>toJSONSchema</code>，没有自己造轮子。</p>
+
+  <h3>description 的写法讲究</h3>
+  <p>工具的 description 是给模型读的自然语言说明——模型全靠它判断"这工具是干嘛的、什么时候该用"。这是"发给模型的头文件"比真头文件多出来的那部分：编译器不需要谁解释这个函数是干嘛的，模型需要。ClaudeCode 在这上面很花心思：</p>
+  <ul>
+    <li><strong>描述来自 <code>tool.prompt()</code></strong>（<code>api.ts:171</code>），不是硬编码字符串——每个工具目录下有个 <code>prompt.ts</code>，里面一段函数按运行时情况（PDF 是否支持、模型型号等）动态拼出描述文本。</li>
+    <li><strong>短描述、完整描述并存</strong>：<code>FileReadTool/prompt.ts:12</code> 有一句 <code>DESCRIPTION = 'Read a file from the local filesystem.'</code>（给 UI、给搜索用的一行），而真正进 API 的是 <code>renderPromptTemplate()</code> 返回的长文，带 <code>Usage:</code> 小节、逐条 bullet、能力边界说明。</li>
+    <li><strong><code>searchHint</code></strong>：工具接口上的一个可选字段，值是一行"能力短语"，专门给下文的「工具搜索」做关键词匹配用。它的写法规范甚至写死在类型注释里——<em>「3–10 words, no trailing period. Prefer terms not already in the tool name（比如给 NotebookEdit 配 'jupyter'）」</em>：别重复工具名里已有的词，要补上工具名没说出口的那些叫法。</li>
+    <li><strong>复杂工具的描述本身就是一份"行为规约"</strong>：<code>TodoWriteTool/prompt.ts</code> 的描述是完整的 <code>## When to Use / ## When NOT to Use / ## Examples</code> 结构化长文，明确列出「3 or more distinct steps」这类触发条件——等于把提示工程直接塞进了工具描述里。</li>
+  </ul>
+  <span class="src">src/Tool.ts:362-404 / src/tools/FileReadTool/prompt.ts:12,31-51 / src/tools/TodoWriteTool/prompt.ts</span>
+
+  <h2>Codex：手写 Rust <code>JsonSchema</code> 结构体</h2>
+
+  <div class="note">
+    <strong>下面是 Rust 代码，别慌。</strong>Codex 用 Rust 写，抓住下面几个对照就够读了：
+    <ul>
+      <li><code>Vec&lt;T&gt;</code> 就是动态数组，≈ <code>std::vector&lt;T&gt;</code>；<code>String</code> ≈ <code>std::string</code>；<code>Option&lt;T&gt;</code> 是"可能有值、也可能是空"的盒子（<code>Some(x)</code> 是有值、<code>None</code> 是空），≈ <code>std::optional&lt;T&gt;</code>。</li>
+      <li><strong><code>Result&lt;T, E&gt;</code></strong>——一个"要么装着成功结果、要么装着错误"的返回值：函数不再是"返回值 + 另外想办法报错"，而是把成功值和错误<em>装进同一个返回值</em>里。调用方拿到它必须先检查是哪一种，不能直接当结果用——这就把"检查错误"从"最好别忘"变成了编译器强制的动作。</li>
+      <li><strong><code>trait</code>（特征）</strong>——Rust 版的"接口"：它规定"实现了我的类型，必须能干这几件事"。最接近 C++ 的<em>抽象基类</em>。比如实现了 <code>Serialize</code> 这个 trait 的类型，就"能被转成 JSON"。</li>
+      <li><strong><code>#[derive(...)]</code>（派生）</strong>——写在类型头上的一行标注，意思是"<em>编译器，这几个 trait 你替我自动实现了吧</em>"。C++ 里最像的是编译器帮你生成的默认拷贝构造函数，只不过 Rust 把这件事做成了显式的、可扩展的一行声明。本页最关心的是 <code>#[derive(Serialize)]</code>：加上它，<strong>serde</strong>（Rust 的序列化库）就能把这个结构体自动转成 JSON——相当于把手写 <code>to_json()</code> 的活儿交给宏去生成。</li>
+    </ul>
+    完整对照见 <a href="../foundations/f3-reading-ts-rust-for-cpp.html#cheat">前置3</a>。
+  </div>
+
+  <h3>也走 API 的 <code>tools</code> 字段</h3>
+  <p>请求结构叫 <code>ResponsesApiRequest</code>，是个普通结构体（<code>struct</code>，就是 C++ 的 struct）。注意 <code>instructions</code>（这条通道上的系统提示字段名）和 <code>tools</code> 是两个分开的字段，工具照样不进提示文本：</p>
+  <pre><code>pub struct ResponsesApiRequest {
+    pub model: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub instructions: String,           // ← system prompt（base_instructions）在这里
+    pub input: Vec&lt;ResponseItem&gt;,       // ← 对话历史
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option&lt;Vec&lt;serde_json::Value&gt;&gt;,   // ← 工具定义走这个独立数组
+    pub tool_choice: String,            // "auto"
+    pub parallel_tool_calls: bool,
+    pub reasoning: Option&lt;Reasoning&gt;,
+    pub include: Vec&lt;String&gt;,           // ["reasoning.encrypted_content"]
+    pub prompt_cache_key: Option&lt;String&gt;,
+    ...                                 // ← 排版省略：还有别的字段，与本节无关
+}</code></pre>
+  <span class="src">codex-rs/codex-api/src/common.rs:216-238</span>
+  <p><em>先把语法点掉：</em>那些 <code>#[serde(...)]</code> 是<strong>贴在字段头上的一张便签</strong>——它本身不是代码、不产生任何运行时开销，只是写给序列化库看的一句话："这个字段该怎么写进 JSON。"<code>skip_serializing_if = "String::is_empty"</code> 的意思是"这个字符串为空时，就干脆别把这个字段写进 JSON"；<code>Option::is_none</code> 同理，值为 <code>None</code>（空）时省略。<code>serde_json::Value</code> 是"能装任意 JSON 的动态类型"，类比 <code>nlohmann::json</code>。于是 <code>tools</code> 的类型 <code>Option&lt;Vec&lt;serde_json::Value&gt;&gt;</code> 读作 <code>std::optional&lt;std::vector&lt;json&gt;&gt;</code>——可能没有，有的话是一串 JSON。</p>
+
+  <p><em>再把这几个字段各交代一句，免得它们悬在那儿（它们都和本页主题无关，但既然抄全了，就不留问号）：</em></p>
+  <ul>
+    <li><code>tool_choice: String</code>——就是前面 ClaudeCode 那节讲过的那个搭档字段：管"这一轮准不准调工具"。Codex 这里写死 <code>"auto"</code>，即模型自己决定要不要调。</li>
+    <li><code>parallel_tool_calls: bool</code>——允不允许模型<strong>在同一次回复里一口气请求好几个工具调用</strong>（比如同时读三个文件），而不是一轮只调一个、来回跑三趟。开着能省往返次数；代价是这几个调用之间不能互相依赖（第二个的参数不能等第一个的结果）。</li>
+    <li><code>reasoning: Option&lt;Reasoning&gt;</code>——推理模型"先想一会儿再答"那段思考过程的配置（想多深、要不要把思考内容返回来）。和 ClaudeCode 请求体里那个 <code>thinking</code> 字段是一回事（<a href="../foundations/f2-how-llm-is-called.html#thinking">前置2</a>）。<strong>与工具 schema 无关，知道它是个平级字段就行。</strong></li>
+    <li><code>include: Vec&lt;String&gt;</code>——要求服务端在响应里<em>额外</em>带回哪些东西。这里点名要 <code>reasoning.encrypted_content</code>：模型的思考过程加密后回传，下一轮再原样发回去，模型才能接着上一轮的思路往下想。同样与工具无关。</li>
+    <li><code>prompt_cache_key: Option&lt;String&gt;</code>——一个由客户端自己给的<strong>缓存标识串</strong>：带同一个 key 的请求，服务端更容易命中同一份缓存。它是"省钱"这条线上的字段（<a href="#cache">↓ 下文有一整节讲这份缓存为什么这么值钱</a>），不是"工具怎么发"这条线上的。</li>
+  </ul>
+
+  <p>再往上一层，一次对话轮次的完整载荷叫 <code>Prompt</code>（<code>core/src/client_common.rs:18</code>），里面 <code>tools: Vec&lt;ToolSpec&gt;</code> 和 <code>base_instructions</code>（系统提示原文）同样是<strong>各自独立的两个字段</strong>，从数据结构层面就没给"把工具拼进提示文本"留位置。</p>
+
+  <div class="note">
+    <strong>唯一例外：responses_lite 模式。</strong>这是面向部分新模型的省 token 路径。此时工具<em>不</em>走 <code>tools</code> 字段，而是被包成一条 <code>ResponseItem::AdditionalTools { role: "developer", tools }</code> 塞进 <code>input</code>（对话历史）数组的最前面，连 base_instructions 也一起变成一条 developer 角色的消息。<code>ResponseItem</code> 是"对话历史里的一项"这个枚举，<code>AdditionalTools</code> 是它的一个变体；<code>role: "developer"</code> 是 OpenAI 那边一种介于 system 与 user 之间的消息角色（消息有 role 这回事，见 <a href="../foundations/f2-how-llm-is-called.html">前置2 · messages 那一节</a>）。注意：即便在这条路上，工具依然是<em>结构化的 JSON</em>，只是换了个投递位置，不是"拼成一段散文"。<span class="src">codex-rs/core/src/client.rs:842-861</span>
+  </div>
+
+  <h3>单个工具序列化：<code>ToolSpec</code> 枚举</h3>
+  <p>发给模型的工具类型叫 <code>ToolSpec</code>。这里要先理解 Rust 的 <code>enum</code>——它<strong>不是</strong> C++ 那种"一串整数常量"的枚举，而是"<strong>带数据的多选一</strong>"：一共列出几种可能，当前只能是其中一种，而<em>每一种可以携带完全不同的数据结构</em>。想象一个结构体里放着"一个表示当前是哪一种的标签 + 一块按那一种去解读的数据"，Rust 把这两半绑成了一个类型，并且强制读之前先看标签。<code>#[serde(tag = "type")]</code> 则规定：序列化成 JSON 时，额外加一个 <code>"type"</code> 字段标明当前是哪个变体（这在 JSON 圈里叫 discriminated union，判别联合）。所以 Codex 的工具不止 function 一种形态：</p>
+  <pre><code>/// When serialized as JSON, this produces a valid "Tool" in the OpenAI Responses API.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(tag = "type")]
+pub enum ToolSpec {
+    #[serde(rename = "function")]    Function(ResponsesApiTool),
+    #[serde(rename = "namespace")]   Namespace(ResponsesApiNamespace),
+    #[serde(rename = "tool_search")] ToolSearch { execution: String, description: String, parameters: JsonSchema },
+    #[serde(rename = "web_search")]  WebSearch { external_web_access: Option&lt;bool&gt;, ... },
+    #[serde(rename = "custom")]      Freeform(FreeformTool),   // apply_patch 用这个
+}</code></pre>
+  <span class="src">codex-rs/tools/src/tool_spec.rs:14</span>
+
+  <p><em>逐处点一下：</em></p>
+  <ul>
+    <li><strong>整个 <code>enum</code></strong> 就读成"这个值同一时刻只可能是下面五种之一，且每一种带着自己的数据"。五个变体 = 五种工具形态：普通函数工具、命名空间分组、工具搜索、联网搜索、自由格式（freeform）。后三种在本页后半场都会具体讲到，先记住"Codex 的工具不是只有一种长相"。（<code>WebSearch</code> 那行里的 <code>...</code> 又是排版省略，它还有别的字段。）</li>
+    <li><code>#[serde(rename = "function")]</code> 就是在说"这个变体在 JSON 里 <code>type</code> 字段的值写作 <code>function</code>"。</li>
+    <li>
+      <strong><code>#[derive(Debug, Clone, Serialize, PartialEq)]</code> 这四个词，只有一个跟本页有关。</strong>按上面那个 note 讲过的：<code>derive</code> = "编译器你帮我自动实现下面这几个 trait"。四个 trait 分别是：
+      <ul>
+        <li><code><strong>Serialize</strong></code> —— <em>本页唯一重要的一个</em>：让 serde 能把这个类型转成 JSON。没有它，这个 <code>ToolSpec</code> 根本发不出去。</li>
+        <li><code>Debug</code> —— 能被打印出来看（<code>println!("{:?}", spec)</code>），约等于自动生成一个给调试用的 <code>operator&lt;&lt;</code>。</li>
+        <li><code>Clone</code> —— 能被显式深拷贝（<code>spec.clone()</code>），约等于拷贝构造函数。</li>
+        <li><code>PartialEq</code> —— 能用 <code>==</code> 比较两个值是否相等，约等于 <code>operator==</code>。</li>
+      </ul>
+      后三个是 Rust 结构体上极其常见的"顺手加上的通用能力"，跟"工具怎么变成 JSON"这条主线<strong>毫无关系</strong>——<em>直接忽略即可</em>，不用回头纠结。以后在别的 Rust 代码里再看到这一行，也是同理：<strong>只挑跟当前话题有关的那个 trait 看，其余的当噪音略过。</strong>
+    </li>
+  </ul>
+
+  <p><code>Function</code> 变体里装的是 <code>ResponsesApiTool</code> 结构体。留意最后一行 <code>output_schema</code> 带了 <code>#[serde(skip)]</code>——它<strong>永远不会</strong>被写进 JSON，模型看不到：</p>
+  <pre><code>pub struct ResponsesApiTool {
+    pub name: String,
+    pub description: String,
+    pub strict: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub defer_loading: Option&lt;bool&gt;,      // 延迟加载标记
+    pub parameters: JsonSchema,
+    #[serde(skip)]
+    pub output_schema: Option&lt;Value&gt;,     // 不发给模型
+}</code></pre>
+  <span class="src">codex-rs/tools/src/responses_api.rs:26</span>
+  <p><em>逐处点一下：</em><code>#[serde(skip)]</code> 和上面那个 <code>skip_serializing_if</code> 的区别是"永远跳过" vs "满足条件才跳过"。<code>output_schema</code>（工具<em>返回值</em>的 schema）留在结构体里是给程序自己校验用的，模型不需要知道，所以一律不序列化——白白省下几十上百 token。这是个很典型的取舍：结构体里有的字段，未必都该给模型看。</p>
+
+  <p>真正的序列化动作，就是把整个 <code>Vec</code> 逐个交给 serde 的 <code>to_value()</code>：</p>
+  <pre><code>pub fn create_tools_json_for_responses_api(tools: &amp;[ToolSpec]) -&gt; Result&lt;Vec&lt;Value&gt;, serde_json::Error&gt; {
+    let mut tools_json = Vec::new();
+    for tool in tools {
+        tools_json.push(serde_json::to_value(tool)?);
+    }
+    Ok(tools_json)
+}</code></pre>
+  <span class="src">codex-rs/tools/src/tool_spec.rs:76-89</span>
+  <p><em>逐处点一下：</em>返回类型 <code>Result&lt;Vec&lt;Value&gt;, serde_json::Error&gt;</code> 就是前面说的那个"要么成功、要么错误"的返回值：要么给出一串 JSON，要么给出一个错误，调用方必须先分清是哪一种。<code>&amp;[ToolSpec]</code> 是"借来看一眼的一段连续数组"——只读、不拥有这块内存，函数用完不负责释放。<code>to_value(tool)?</code> 末尾那个 <code>?</code> 是 Rust 的"甩锅运算符"——成功就取出值继续，失败就立刻从本函数 <code>return</code> 掉那个错误，省去手写 <code>if (err) return err;</code>（不熟见 <a href="../foundations/f3-reading-ts-rust-for-cpp.html#four">前置3 的 <code>?</code> 一节</a>）。<code>Ok(...)</code> 是把成功值包进 <code>Result</code> 再返回。整个函数没有任何魔法：<strong>工具的"上线形态"就是它的 serde 序列化结果</strong>——这也正是前面那个 <code>#[derive(Serialize)]</code> 在这里兑现的地方。</p>
+
+  <p>还原后，一个 function 工具的 JSON 长这样：</p>
+  <pre><code>{
+  "type": "function",
+  "name": "update_plan",
+  "description": "Updates the task plan.\nProvide an optional explanation and a list of plan items ...\n",
+  "strict": false,
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "explanation": { "type": "string", "description": "Optional explanation for this plan update." },
+      "plan": {
+        "type": "array",
+        "description": "The list of steps",
+        "items": {
+          "type": "object",
+          "properties": {
+            "step":   { "type": "string", "description": "Task step text." },
+            "status": { "type": "string", "enum": ["pending","in_progress","completed"], "description": "Step status." }
+          },
+          "required": ["step","status"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "required": ["plan"],
+    "additionalProperties": false
+  }
+}</code></pre>
+  <p>和 ClaudeCode 那份对比：多了个 <code>"type": "function"</code>（因为 Codex 的工具有五种形态，得靠它区分），参数字段叫 <code>parameters</code> 而不是 <code>input_schema</code>——这些只是各家 API 的命名差异，里面装的都是 JSON Schema。这个例子里参数是<em>嵌套</em>的：<code>plan</code> 是个数组，数组的每一项（<code>items</code>）又是个带 <code>step</code> 和 <code>status</code> 两个字段的对象。记住这个嵌套结构，下一节就是看它怎么被手工拼出来的。</p>
+
+  <h3><code>parameters</code> 从哪来：手写结构体，不是从类型 derive</h3>
+  <p>这是和 ClaudeCode 最本质的分歧。ClaudeCode 是"从 Zod 定义自动转出 JSON Schema"；<strong>Codex 的 JSON Schema 是人手一块块拼出来的</strong>，并不从 Rust 类型自动生成。用的积木是一个叫 <code>JsonSchema</code> 的结构体（<code>json_schema.rs:39</code>），它被<strong>刻意收窄</strong>过——文件顶部的注释写明只支持 OpenAI 结构化输出认的那几种类型：string / number / boolean / integer / object / array / null，别的一概不给。每个工具对应一个 <code>*_spec.rs</code> 文件，在里面手写属性表。看 <code>update_plan</code> 这个工具（让模型更新任务清单的），就是上面那份 JSON 的来源：</p>
+  <pre><code>pub fn create_update_plan_tool() -&gt; ToolSpec {
+    // 第一步：先拼「plan 数组里单个元素」的属性表 —— 对应上面 JSON 里 items.properties
+    let plan_item_properties = BTreeMap::from([
+        ("step".to_string(),   JsonSchema::string(Some("Task step text.".to_string()))),
+        ("status".to_string(), JsonSchema::string_enum(
+            vec![json!("pending"), json!("in_progress"), json!("completed")],
+            Some("Step status.".to_string()))),
+    ]);
+    ...   // ← 排版省略：中间几行，见下方"省略号里发生了什么"
+    ToolSpec::Function(ResponsesApiTool {
+        name: "update_plan".to_string(),
+        description: r#"Updates the task plan.
+Provide an optional explanation and a list of plan items, each with a step and status.
+At most one step can be in_progress at a time.
+"#.to_string(),
+        strict: false,
+        defer_loading: None,
+        parameters: JsonSchema::object(properties, Some(vec!["plan".to_string()]), Some(false.into())),
+        output_schema: None,
+    })
+}</code></pre>
+  <span class="src">codex-rs/core/src/tools/handlers/plan_spec.rs:7-58 / codex-rs/tools/src/json_schema.rs:39-77</span>
+
+  <div class="note">
+    <strong>省略号里发生了什么？</strong>（这里名字对不上，容易看愣：开头定义的变量叫 <code>plan_item_properties</code>，最后用的却是 <code>properties</code>。中间那个 <code>...</code> 吞掉的正是这个转换。）被省略的几行做的是<strong>由内向外包三层</strong>——这是手写嵌套 JSON Schema 的标准打法，对照上面那份 JSON 从里往外读一遍就通了：
+    <ol>
+      <li><strong>包成数组元素</strong>：把 <code>plan_item_properties</code> 塞进一个 object schema，得到"单个计划项长什么样"（<code>{step, status}</code>，两个都必填）。</li>
+      <li><strong>包成数组</strong>：再把它作为 <code>items</code> 塞进一个 array schema，得到"<code>plan</code> 这个参数长什么样"（一个计划项的列表）。</li>
+      <li><strong>包成外层属性表</strong>：最后把 <code>explanation</code>（一个普通字符串）和上一步的 <code>plan</code> 一起放进另一个 <code>BTreeMap</code>，<strong>这个 map 才叫 <code>properties</code></strong>——也就是最后一行 <code>JsonSchema::object(properties, ...)</code> 吃进去的那个。</li>
+    </ol>
+    所以 <code>plan_item_properties</code>（内层，数组元素的字段）和 <code>properties</code>（外层，工具本身的参数）是<em>两个不同层级</em>的属性表，不是同一个东西改了名。手写一棵嵌套的 JSON 树（C++ 里用 <code>nlohmann::json</code> 这类库时也一样），就是这么由内向外一层层搭起来的。
+  </div>
+
+  <p><em>代码里逐处点一下：</em></p>
+  <ul>
+    <li><code>BTreeMap::from([...])</code> = 用初始化列表构造一个<strong>按键排好序</strong>的 map，也就是 <code>std::map</code>（而不是哈希表 <code>std::unordered_map</code>；下面会讲为什么非它不可）。<code>from([ ... ])</code> 里的 <code>...</code>——这次是<em>真的写在源码里</em>的元素列表，不是省略号，我把两个元素都抄全了。</li>
+    <li><code>JsonSchema::string(Some("...".to_string()))</code> = 造一个"字符串类型 + 带这段描述"的 schema 节点。<code>Some(x)</code> 是 optional 里装了值 <code>x</code>；<code>"...".to_string()</code> 把字面量转成拥有所有权的 <code>String</code>（Rust 严格区分借用的 <code>&amp;str</code> 和拥有的 <code>String</code>，类比 <code>const char*</code> vs <code>std::string</code>）。<code>JsonSchema::string_enum(...)</code> 同理，多给一串合法取值——就是 JSON 里那个 <code>"enum": ["pending","in_progress","completed"]</code>，等于告诉模型"这个字段只准填这三个词之一"。</li>
+    <li><code>r#"..."#</code> 是 Rust 的<strong>原始字符串</strong>：写在这对记号之间的内容<em>原样</em>算数——真换行就是换行，里面的引号也不必加反斜杠转义。好处是能把一段多行的英文说明直接贴进代码里，而不用拼成 <code>"第一行\n第二行\n"</code> 这种样子。这段就是 update_plan 那句 description 的原文。（C++11 的 <code>R"(...)"</code> 是同一个东西，不认得也不影响往下读。）</li>
+    <li><code>JsonSchema::object(properties, Some(vec!["plan".to_string()]), Some(false.into()))</code> = 造一个 object schema，三个参数依次是：属性表、<code>required</code> 必填字段列表（只有 <code>plan</code> 必填，<code>explanation</code> 可省）、<code>additionalProperties: false</code>（禁止模型往参数里塞额外字段）。</li>
+    <li><code>defer_loading: None</code> = 这个工具不延迟加载（<code>None</code> 就是空 optional，序列化时会被 <code>skip_serializing_if</code> 直接抹掉，JSON 里根本不出现这个键——所以上面那份 JSON 里找不到 <code>defer_loading</code>）。</li>
+  </ul>
+
+  <p>MCP 工具走的是另一条路：<code>parse_mcp_tool()</code> 把第三方服务器报上来的 JSON Schema 解析进一个中间结构 <code>ToolDefinition</code>（<code>tool_definition.rs:5</code>），再由 <code>tool_definition_to_responses_api_tool()</code>（<code>responses_api.rs:127</code>）转成 <code>ResponsesApiTool</code>。和 ClaudeCode 那边"MCP 工具直接用现成 JSON Schema、不过 Zod"是同一个道理：<strong>外来的 schema 已经是 JSON Schema 了，没必要再从本地类型生成一遍。</strong></p>
+
+  <div class="note">
+    <strong>为什么非 <code>BTreeMap</code> 不可？</strong>用有序 map（<code>std::map</code>）而<em>不</em>用 <code>HashMap</code>（<code>std::unordered_map</code>）是有意为之——<strong>它保证 JSON 里属性的顺序每次都一样</strong>，序列化出来的字节就完全确定。字节一确定，服务端的缓存才稳得住（<a href="#cache">下面讲这个缓存为什么这么值钱</a>）。这是 Codex 靠"排序天然确定"换来的稳定，正对应 ClaudeCode 那层 <code>WeakMap</code> 缓存——两家殊途同归，都在守同一条底线：<em>同样的工具集，必须序列化出逐字节相同的结果。</em>
+  </div>
+
+  <h3>description 写法：极简 + 默认值/范围内联</h3>
+  <p>Codex 的描述是硬编码在 Rust 里的字符串，风格和 ClaudeCode 明显不同：<strong>一句话讲清用途，再把参数的默认值、取值范围直接写进各自的 description</strong>，读起来更像 API 文档而不是行为规约。看 shell 工具（跑命令的那个），<strong>确切常量都摆在字符串里给模型看</strong>：</p>
+  <pre><code>("cmd",     JsonSchema::string(Some("Shell command to execute.".to_string()))),
+("workdir", JsonSchema::string(Some("Working directory for the command. Defaults to the turn cwd.".to_string()))),
+("tty",     JsonSchema::boolean(Some("True allocates a PTY for the command; false or omitted uses plain pipes.".to_string()))),
+("yield_time_ms", JsonSchema::number(Some(
+    "Wait before yielding output. Defaults to 10000 ms; effective range is 250-30000 ms.".to_string()))),
+("max_output_tokens", JsonSchema::number(Some(
+    "Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy.".to_string()))),</code></pre>
+  <span class="src">codex-rs/core/src/tools/handlers/shell_spec.rs:26-56</span>
+  <p><em>没有新语法：</em>就是一串"参数名 → schema 节点"的键值对，等价于往 <code>std::map&lt;std::string, JsonSchema&gt;</code> 里塞初始化列表。看点全在内容——yield 默认 10000ms、有效范围 250–30000ms，输出预算默认 10000 tokens，这些数字<em>直接写死在给模型看的描述里</em>，模型读了就知道边界在哪。对比 ClaudeCode 把大段"什么时候用 / 什么时候别用"塞进 description，Codex 把这类行为约束更多放在独立的系统提示里（本页末尾会讲到那份 <code>prompt.md</code>）。</p>
+
+  <div class="note">
+    <strong><code>tty</code> 那行里的 PTY 是什么？</strong>（原文：<em>"True allocates a PTY for the command; false or omitted uses plain pipes."</em>）
+    <br><br>
+    <strong>plain pipes（普通管道）</strong>是默认路子：harness 起一个子进程跑命令，把它的标准输出接成一根管子读回来——常见的 <code>ls &gt; out.txt</code>、或者用 <code>popen()</code> 抓子进程输出，走的就是这个模型。子进程这时<em>不是</em>连在一个终端上，它的输出是在被"喂给另一个程序看"。
+    <br><br>
+    <strong>PTY</strong>（pseudo-terminal，伪终端）则是操作系统提供的一个<strong>假终端设备</strong>：给命令分配一个 PTY，命令一问"我的输出接的是终端吗"，操作系统答"是"，于是它<em>以为</em>自己正跑在一个真的终端窗口里。
+    <br><br>
+    <strong>为什么要区分？因为很多程序会主动探测这件事，然后表现完全不同</strong>：接管道时不上色、不画进度条、按块缓冲输出（于是可能半天一个字都收不到）；接终端时才输出颜色、刷新进度条、逐行吐字。更有一类程序（<code>top</code>、<code>vim</code>、需要交互输入密码的命令）离了终端根本没法正常工作。所以 <code>tty: true</code> 的用途就是：<em>让那些"非终端不干活"的命令也能跑起来、并拿到它们本该有的输出</em>。代价是输出里会混进控制字符（颜色码之类），处理起来更脏——这也正是它默认关着、要模型显式要的原因。
+  </div>
+
+  <h3>特殊工具：freeform 文法，而不是 JSON</h3>
+
+  <p>普通工具要求模型把参数写成一段合法 JSON。<strong>freeform</strong>（自由格式）工具反过来：让模型直接吐一段<em>纯文本</em>，服务端再按一份预先给定的<strong>文法</strong>去解析它。</p>
+
+  <div class="note">
+    <strong>"文法"和 BNF 到底是什么？</strong>
+    <br><br>
+    一份<strong>文法</strong>（grammar）就是<em>一张写死的清单，逐条规定"合法的文本长什么样"</em>。它不是什么高深东西，也不需要懂编译原理才能看：JSON、YAML、以及 C++ 这样的编程语言本身，背后都各有这么一张清单，机器照着它就能判断"这段字符串合不合规矩、该怎么切开来理解"。
+    <br><br>
+    <strong>BNF</strong>（巴科斯范式，Backus–Naur Form）只是<em>写这张清单用的一套记号</em>——1960 年代为了描述 ALGOL 语言而发明的，此后成了业界描述语法的通用写法。语言标准文档里那些 <code>declaration: decl-specifier-seq init-declarator-list ;</code> 式的语法条目，就是 BNF 风格。<strong>不需要会写 BNF</strong>，只要知道"BNF = 描述文法用的记号"，两个词说的其实是同一件事的两面。
+    <br><br>
+    别停留在抽象说明——直接看 Codex 仓库里那份真文法，它就是 <code>apply_patch</code>（改文件的工具）随身携带的那份：
+    <pre><code>start: begin_patch hunk+ end_patch
+begin_patch: "*** Begin Patch" LF
+end_patch: "*** End Patch" LF?
+
+hunk: add_hunk | delete_hunk | update_hunk
+add_hunk: "*** Add File: " filename LF add_line+
+delete_hunk: "*** Delete File: " filename LF
+update_hunk: "*** Update File: " filename LF change_move? change?
+
+change_line: ("+" | "-" | " ") /(.*)/ LF</code></pre>
+    <span class="src">codex-rs/core/src/tools/handlers/apply_patch.lark</span>
+    每一行是一条<strong>规则</strong>：冒号左边是个名字，右边说"它由什么东西按什么顺序拼成"。几个记号一看就懂，和正则很像：<code>+</code> = 一个或多个，<code>?</code> = 可有可无，<code>|</code> = 或者，引号里是必须原样出现的字面文本，<code>/(.*)/</code> 是一段正则（随便什么字符）。所以第一行读作：<em>"一个合法的 patch = 开头标记 + 至少一个 hunk + 结尾标记"</em>。
+    <br><br>
+    最后一个词：<strong>lark</strong> 是 Python 生态里一个流行的解析器工具，上面这套记号就是它的方言（BNF 的一个变体）。文件后缀 <code>.lark</code> 由此而来。<strong>完全不用会 lark</strong>——只要知道这文件里装的是"合法 patch 长什么样"的规则表就够了。
+  </div>
+
+  <p>Codex 的 <code>apply_patch</code> 走的就是这条路：它是 <code>ToolSpec::Freeform</code> 变体（JSON 里的 <code>type: "custom"</code>），把上面那份 lark 文法全文随身带给服务端。<strong>好处很实在：模型不用再把多行 diff 一个字符一个字符地转义进 JSON 字符串。</strong>想想一个 200 行的 patch 全塞进一个 JSON 字符串——每个换行都得写成 <code>\n</code>、每个引号都得转义——又费 token 又极易出错。现在它直接吐纯文本 patch，服务端按文法解析，<strong>省下大量 token</strong>。ClaudeCode 没有对应物，它的 FileEdit 仍是标准 JSON 工具：</p>
+
+  <pre><code>ToolSpec::Freeform(FreeformTool {
+    name: "apply_patch".to_string(),
+    description: "Use the `apply_patch` tool to edit files. This is a FREEFORM tool, so do not wrap the patch in JSON.".to_string(),
+    format: FreeformToolFormat {
+        r#type: "grammar".to_string(),
+        syntax: "lark".to_string(),
+        definition,   // = apply_patch.lark 文法全文
+    },
+})</code></pre>
+  <span class="src">codex-rs/core/src/tools/handlers/apply_patch_spec.rs:8-28（由 models.json 的 "apply_patch_tool_type":"freeform" 启用）</span>
+  <p><em>逐处点一下：</em><code>FreeformTool { ... }</code> 就是结构体聚合初始化。<code>r#type</code> 里的 <code>r#</code> 前缀只是因为 <code>type</code> 在 Rust 里是保留字，得转义一下才能当字段名（跟 C++ 里字段想叫 <code>class</code> 时的尴尬一样）。<code>syntax: "lark"</code> 就是在告诉服务端"我这份文法是用 lark 记号写的，请照着解析"。最后那个孤零零的 <code>definition</code>，是 Rust 的<strong>"字段名 = 同名局部变量"简写</strong>——就是前面 TS 那边 <code>{ system, thinking }</code> 的同款糖，两种语言都有，C++ 没有；它装的就是那份 <code>.lark</code> 文法全文。而 <code>models.json</code> 是 Codex 存各模型能力开关的一份配置文件，里面 <code>"apply_patch_tool_type": "freeform"</code> 这一项决定了某个模型走不走这条路——<strong>同一个工具，对不同模型可以有不同的上线形态。</strong></p>
+
+  <figure>
+    <svg viewBox="0 0 760 180" role="img" aria-label="两个项目从 schema 到 tools 数组的序列化管线">
+      <defs>
+        <marker id="ar2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <rect class="box-cc" x="10" y="30" width="70" height="40" rx="6"/>
+      <text class="lbl-cc" x="45" y="54" text-anchor="middle">CC</text>
+      <g class="arrow">
+        <path d="M240 50 L268 50" marker-end="url(#ar2)"/>
+        <path d="M420 50 L448 50" marker-end="url(#ar2)"/>
+        <path d="M590 50 L618 50" marker-end="url(#ar2)"/>
+      </g>
+      <rect class="box" x="100" y="30" width="140" height="40" rx="6"/>
+      <text class="lbl" x="170" y="54" text-anchor="middle">Zod inputSchema</text>
+      <rect class="box" x="270" y="30" width="150" height="40" rx="6"/>
+      <text class="lbl" x="345" y="54" text-anchor="middle">zodToJsonSchema</text>
+      <rect class="box" x="450" y="30" width="140" height="40" rx="6"/>
+      <text class="lbl" x="520" y="54" text-anchor="middle">toolToAPISchema</text>
+      <rect class="box-hi" x="620" y="30" width="130" height="40" rx="6"/>
+      <text class="lbl-hi" x="685" y="54" text-anchor="middle">tools[]</text>
+
+      <rect class="box-cx" x="10" y="110" width="70" height="40" rx="6"/>
+      <text class="lbl-cx" x="45" y="134" text-anchor="middle">CX</text>
+      <g class="arrow">
+        <path d="M300 130 L328 130" marker-end="url(#ar2)"/>
+        <path d="M490 130 L518 130" marker-end="url(#ar2)"/>
+      </g>
+      <rect class="box" x="100" y="110" width="200" height="40" rx="6"/>
+      <text class="lbl" x="200" y="134" text-anchor="middle">手写 JsonSchema (BTreeMap)</text>
+      <rect class="box" x="330" y="110" width="160" height="40" rx="6"/>
+      <text class="lbl" x="410" y="134" text-anchor="middle">serde to_value()</text>
+      <rect class="box-hi" x="520" y="110" width="130" height="40" rx="6"/>
+      <text class="lbl-hi" x="585" y="134" text-anchor="middle">tools[]</text>
+    </svg>
+    <figcaption>同一个终点、两条来路：CC 自动转 + 缓存压开销；Codex 手写 + 有序序列化保稳定</figcaption>
+  </figure>
+
+  <h2>工具多了怎么控 token</h2>
+
+  <p>到这儿为止，"工具怎么变成 JSON、放进哪个字段"讲完了。接下来是真正让人头疼的工程问题：<strong>这份"头文件"是要钱的。</strong></p>
+
+  <p>回忆一下开头备的那两个词：模型按 <strong>token</strong> 读和算钱（一个英文词大约 1 个 token，一个汉字大约 1 个多），而它一次能读进去的 token 有硬上限，这个桶叫 <strong>context window</strong>（上下文窗口）。工具越多，它们的 schema 加起来越占 token；几十上百个工具的 schema 全塞进去，活还没开始干，桶先被工具说明书吃掉一大截。更要命的是——<strong>这笔账每一轮都要重付</strong>：模型没有记忆，每次请求都得把整份工具清单原样再发一遍（<a href="../foundations/f2-how-llm-is-called.html">前置2 · 模型没有记忆那一节</a>）。接了几个 MCP 服务器之后，这事就从"有点浪费"变成"疼"。</p>
+
+  <p>两家不约而同收敛到同一套解法：<strong>延迟加载 + 搜索式按需拉取</strong>，连字段名都撞成一模一样的 <code>defer_loading</code>。原理是——常用工具照旧带着完整 schema 进 <code>tools</code> 数组；被判定为「延迟工具」的，只在数组里挂一个空壳（一个带 <code>defer_loading: true</code> 的条目），API 会把它的参数 schema 从提示里剥掉，模型一开始只看得见一个工具名；等模型真觉得需要它了，就调一次"工具搜索"，把完整 schema 现拉回来。</p>
+
+  <p>还是用头文件打比方：与其把 500 个头文件全 <code>#include</code> 进来（预处理器一顿狂吃），不如先给模型一份"目录"——只有函数名，用到哪个再把那个声明取来。</p>
+
+  <figure>
+    <svg viewBox="0 0 760 185" role="img" aria-label="延迟加载与工具搜索的按需投喂流程">
+      <defs>
+        <marker id="ar3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+      <g class="arrow">
+        <path d="M180 63 L208 63" marker-end="url(#ar3)"/>
+        <path d="M360 63 L388 63" marker-end="url(#ar3)"/>
+        <path d="M540 63 L568 63" marker-end="url(#ar3)"/>
+        <path class="dashed" d="M655 86 L655 128 Q655 140 643 140 L297 140 Q285 140 285 128 L285 90" marker-end="url(#ar3)"/>
+      </g>
+      <rect class="box" x="20" y="40" width="160" height="46" rx="6"/>
+      <text class="lbl" x="100" y="60" text-anchor="middle">tools[] 里只留壳</text>
+      <text class="cap" x="100" y="76" text-anchor="middle">defer_loading:true</text>
+      <rect class="box" x="210" y="40" width="150" height="46" rx="6"/>
+      <text class="lbl" x="285" y="60" text-anchor="middle">模型只见工具名</text>
+      <text class="cap" x="285" y="76" text-anchor="middle">无参数 schema</text>
+      <rect class="box-hi" x="390" y="40" width="150" height="46" rx="6"/>
+      <text class="lbl-hi" x="465" y="67" text-anchor="middle">调用 ToolSearch</text>
+      <rect class="box" x="570" y="40" width="170" height="46" rx="6"/>
+      <text class="lbl" x="655" y="60" text-anchor="middle">回传完整 schema</text>
+      <text class="cap" x="655" y="76" text-anchor="middle">&lt;functions&gt; 块</text>
+      <text class="cap" x="400" y="167" text-anchor="middle">拿到 schema 即可调用，token 只在需要时才付费</text>
+    </svg>
+    <figcaption>延迟加载：壳留在数组里占位，schema 搜到才展开</figcaption>
+  </figure>
+
+  <h3><span class="tag tag-cc">ClaudeCode</span> 谁会被延迟：<code>isDeferredTool()</code></h3>
+  <p>判定逻辑在一个叫 <code>isDeferredTool()</code> 的函数里。规则不长，但每条背后都有理由——下面把它涉及的几个内部标记逐个交代清楚：</p>
+  <ul>
+    <li><strong>MCP 工具永远延迟</strong>（判据是工具身上的 <code>isMcp === true</code> 标记）。理由：MCP 是第三方接进来的工具服务器，数量不可控、且往往只服务于某个特定工作流，多数轮次里根本用不上——最该藏起来的就是它们。</li>
+    <li><strong>被标了 <code>shouldDefer === true</code> 的工具</strong>——这是工具作者自己在工具定义上打的"我可以被延迟"的招牌。</li>
+    <li><strong>永不延迟</strong>的三类：打了 <code>alwaysLoad === true</code> 标记的（明确声明"我必须一直在场"）；ToolSearch 工具自己（它要是也被藏起来，就没有任何工具能把别的工具搜出来了——先有鸡先有蛋）；还有 Brief 和 SendUserFile 这两个（它们是 harness 跟用户之间的<em>通信通道</em>，比如汇报进度、递交文件，必须随时能用，不能让模型先去搜一轮）。</li>
+  </ul>
+  <span class="src">src/tools/ToolSearchTool/prompt.ts:62-108（isDeferredTool）</span>
+
+  <h3><span class="tag tag-cc">ClaudeCode</span> 什么时候自动开启：阈值 = 窗口的 10%</h3>
+  <p>这套机制不是无条件打开的，而是看一组<strong>确切常量</strong>算出来的阈值：</p>
+  <pre><code>const DEFAULT_AUTO_TOOL_SEARCH_PERCENTAGE = 10   // MCP 工具描述的 token 超过上下文窗口 10% 就自动开
+const CHARS_PER_TOKEN = 2.5                       // token 计数 API 不可用时，按字符数回退估算
+
+function getAutoToolSearchTokenThreshold(model) {
+  return Math.floor(getContextWindowForModel(model, betas) * (getAutoToolSearchPercentage() / 100))
+}</code></pre>
+  <span class="src">src/utils/toolSearch.ts:49 / 100 / 104</span>
+  <p><em>这段逻辑直白到没什么可翻译的：</em>阈值 = 该模型的上下文窗口大小 × 10%。含义是——当 MCP 工具的描述加起来超过窗口的十分之一，就自动切到延迟加载。<code>CHARS_PER_TOKEN = 2.5</code> 是兜底：精确的 token 计数接口用不了时，拿字符数除以 2.5 当 token 数估。注意这里的 <code>betas</code>（实验特性开关）又出现了——因为开了某些实验特性的模型，窗口大小本身就不一样。</p>
+  <p>整套机制的开关由环境变量 <code>ENABLE_TOOL_SEARCH</code> 控制，三档（<code>toolSearch.ts:161-192</code>）：</p>
+  <div class="tw">
+    <table>
+      <thead><tr><th><code>ENABLE_TOOL_SEARCH</code> 取值</th><th>行为</th><th>内部模式名</th></tr></thead>
+      <tbody>
+        <tr><td><code>true</code> / <code>auto:0</code></td><td>总是开延迟加载</td><td><code>tst</code></td></tr>
+        <tr><td><code>auto</code> / <code>auto:1-99</code></td><td>按百分比阈值触发（默认 10%）</td><td><code>tst-auto</code></td></tr>
+        <tr><td><code>false</code> / <code>auto:100</code></td><td>关闭，所有工具一律带全 schema</td><td><code>standard</code></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>另外，<code>haiku</code> 一类的小模型默认<em>不支持</em>这套机制——常量写死在这儿：<code>DEFAULT_UNSUPPORTED_MODEL_PATTERNS = ['haiku']</code><span class="src">src/utils/toolSearch.ts:204</span>。这其实是在赌"小模型还玩不转'先搜工具、再用工具'这种两步走"，与其让它搜砸，不如老老实实把 schema 全给它。</p>
+
+  <div class="note">
+    <strong>插一句：haiku / sonnet / opus 是什么意思？</strong>（文中直接拿 <code>haiku</code> 代称"小模型"，这个命名体系值得交代一句。）
+    <br><br>
+    Claude 的模型按<strong>诗体</strong>命名，篇幅由短到长，正好对应模型由小到大：
+    <ul>
+      <li><strong>Haiku</strong>（俳句，最短的诗体）—— 最小、最快、最便宜的一档。适合分类、简单抽取这类活，能力上限也最低。</li>
+      <li><strong>Sonnet</strong>（十四行诗，中等篇幅）—— 中档主力，速度与智能的平衡点，日常量大的活跑在这一档。</li>
+      <li><strong>Opus</strong>（作品/大作，最长）—— 最强、最贵的一档，留给最难的推理和长链条 agent 任务。</li>
+    </ul>
+    每一档还有版本号（Haiku 4.5、Sonnet 4.6…），但对本页来说只要记住<strong>档位关系</strong>就够了。所以上面那行常量的意思就是：<em>"跑在最小那一档模型上时，别开工具搜索。"</em>——这类"按模型档位开关花活"的判断，本页末尾还会再遇到一次（Codex 的 code_mode 只对新模型开）。
+  </div>
+
+  <h3><span class="tag tag-cc">ClaudeCode</span> 同一个开关，四条渠道四种叫法</h3>
+
+  <p>先说<strong>渠道</strong>是什么，不然下面的表看不懂。同一个 Claude 模型，可以从好几个不同的"门"调到它：既能直连 Anthropic 自家的 API（源码里叫 <code>firstParty</code>，一方接口），也能从<strong>三大云平台</strong>买——微软、Google、亚马逊都把 Claude 上架到了自家的云上代售。为什么会有这种事：大公司的采购和数据合规往往绑死在某一朵云上，与其让客户新开一个供应商账号，不如让他们在已经买了的云里顺手把模型也买了。<strong>模型是同一个，换的只是门口的手续。</strong></p>
+
+  <p>而 harness 要吞掉的，正是这些手续上的出入。就本页关心的「工具搜索」而言，<strong>只有一句话值得记：同一个能力开关，在四条渠道上名字不同、放的位置也不同，harness 替调用方把这层差异抹平了。</strong>调用方只管说"我要开工具搜索"，别的不用管。</p>
+
+  <p>具体差在哪，下面这张表是佐证——<em>看个大概就行，不用背</em>：</p>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>渠道</th><th>是谁家的门</th><th>「工具搜索」这个 beta 开关在这儿叫什么 / 放在哪</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>一方接口</strong><br><span class="src">代码里的 firstParty</span></td>
+          <td>Anthropic 自己</td>
+          <td rowspan="2"><code>advanced-tool-use</code>，正常放进 <code>betas</code> 字段</td>
+        </tr>
+        <tr>
+          <td><strong>Foundry</strong></td>
+          <td>微软（Azure AI Foundry）</td>
+        </tr>
+        <tr>
+          <td><strong>Vertex</strong></td>
+          <td>Google（Google Cloud）</td>
+          <td>改叫 <code>tool-search-tool</code>，仍放进 <code>betas</code> 字段</td>
+        </tr>
+        <tr>
+          <td><strong>Bedrock</strong></td>
+          <td>亚马逊（AWS）</td>
+          <td>也叫 <code>tool-search-tool</code>，但还得<em>额外</em>再塞一份进 <code>extraBodyParams</code><span class="src">claude.ts:1177 附近</span></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>表里唯一有意思的一点：<strong>别拿"是不是 Anthropic 自家的门"去套分组。</strong>Foundry 明明是微软的地盘，却和一方接口<strong>共用同一个 beta 名字</strong>；Vertex 和 Bedrock 才是共用另一个。分组依据不是"谁家的门"，而是"这条渠道上这个开关碰巧叫什么名"——纯历史遗留，没有道理可讲，<em>说不出它们的本质区别是正常的，因为本来就没有</em>。这类脏活正是 harness 存在的一部分意义：任何一个用起来干净利落的"统一接口"，背后大概率都藏着这么一张表。</p>
+
+  <h3><span class="tag tag-cc">ClaudeCode</span> 延迟工具怎么"告诉"模型它们存在</h3>
+  <p>答案是：<strong>只报名字，不报 schema</strong>。名字塞在一个特制的标签块里：</p>
+  <pre><code>// getToolLocationHint()：src/tools/ToolSearchTool/prompt.ts:35-42
+开了 delta 开关时： Deferred tools appear by name in &lt;system-reminder&gt; messages.
+未开时：           Deferred tools appear by name in &lt;available-deferred-tools&gt; messages.
+
+// claude.ts:1331-1339 真正拼这个块（formatDeferredToolLine 每行只输出一个 tool.name）
+content: `&lt;available-deferred-tools&gt;\n${deferredToolList}\n&lt;/available-deferred-tools&gt;`</code></pre>
+  <span class="src">src/tools/ToolSearchTool/prompt.ts:35-42,115-117 / src/services/api/claude.ts:1331-1339</span>
+  <p><em>先把这几个尖括号标签讲清楚：</em><code>&lt;system-reminder&gt;</code> 和 <code>&lt;available-deferred-tools&gt;</code> 都<strong>不是 HTML，也不是 API 的字段</strong>，而是 harness 自己塞进提示文本里的一对自定义标记——模型被训练成认得这类标签，会把里面的内容当作"系统在旁白提醒我"来看待。这里装的就是一份清单，潜台词是：<em>这些工具确实存在，但参数说明书得自己去搜。</em>走哪种标签取决于一个内部开关（叫 <code>delta</code>，开了就用新的 <code>&lt;system-reminder&gt;</code> 通道）。<code>formatDeferredToolLine()</code> 每个工具<em>只</em>吐一个名字——连前面提到的 <code>searchHint</code> 都不给（源码注释写明：A/B 实验试过给，没收益，撤了）。</p>
+  <p><em>顺带一个语法点：</em>那个反引号字符串里的 <code>${deferredToolList}</code> 是 JS 的<strong>模板字符串插值</strong>：先写一段带占位符的字符串，运行时把变量的值填进占位符的位置——效果等同于手工做一次字符串拼接，只是写起来更直观；<code>\n</code> 就是换行符。</p>
+
+  <p>那模型怎么把 schema 搜回来？调 <code>ToolSearch</code> 这个工具。下面这段英文<strong>就是 ToolSearch 工具自己的 description 原文</strong>——也就是发进 <code>tools</code> 数组、教模型怎么用它的那段说明：</p>
+  <pre><code>This tool takes a query, matches it against the deferred tool list, and returns the
+matched tools' complete JSONSchema definitions inside a &lt;functions&gt; block. Once a
+tool's schema appears in that result, it is callable exactly like any tool defined
+at the top of the prompt.
+
+Result format: each matched tool appears as one
+&lt;function&gt;{"description": "...", "name": "...", "parameters": {...}}&lt;/function&gt;
+line inside the &lt;functions&gt; block — the same encoding as the tool list at the top of the prompt.
+
+Query forms:
+- "select:Read,Edit,Grep" — fetch these exact tools by name
+- "notebook jupyter" — keyword search, up to max_results best matches
+- "+slack send" — require "slack" in the name, rank by remaining terms</code></pre>
+  <span class="src">src/tools/ToolSearchTool/prompt.ts:44-51 / src/tools/ToolSearchTool/ToolSearchTool.ts:28-32</span>
+  <p>它在跟模型说三件事。<strong>一，搜到什么</strong>：命中的工具，其完整 JSON Schema 会被放进一个 <code>&lt;functions&gt;</code> 块回传给模型——又是一个自定义标签块，编码格式和"一开始就摆在提示顶部的那份工具清单"一模一样，所以模型不用学新东西。<strong>二，拿到之后怎么用</strong>：schema 一旦出现在那里，这个工具就和原生工具一样能直接调了。<strong>三，怎么查</strong>：三种写法——<code>select:名字1,名字2</code> 精确点名、裸关键词模糊搜、<code>+词</code> 强制名字里必须含这个词。默认一次返回 <code>max_results = 5</code> 条（<code>ToolSearchTool.ts:31</code> 的 <code>.default(5)</code>）。</p>
+
+  <div class="note">
+    <strong>值得点明的一处细节：这个"搜索"其实很土。</strong>ClaudeCode 的 ToolSearch 内部是<strong>手写的关键词打分启发式</strong>——精确匹配加 3 分、名字命中加 4 分、描述命中加 2 分之类的土办法（<code>ToolSearchTool.ts:266-289</code>），谁分高谁排前面。
+    <br><br>
+    它<em>不是</em> <strong>BM25</strong>。BM25 是信息检索领域的一个经典打分公式（名字来自 "Best Matching 25"，搜索引擎里用了几十年的老牌算法），干的活就是给"这份文档和这个查询有多相关"打个分。它的三条直觉，一句话各讲一遍：<strong>①</strong> 查询词在这份文档里出现得越多，越可能相关——但收益递减，出现 20 次并不比 10 次相关一倍（术语叫词频饱和）；<strong>②</strong> 一个词在整个文档集里越<em>罕见</em>，它命中时越有信息量（命中 "jupyter" 比命中 "the" 有价值得多）；<strong>③</strong> 长文档天生更容易蒙中关键词，所以要按长度打个折。把查询里每个词的分加起来，就是这份文档的最终得分。
+    <br><br>
+    换句话说，ClaudeCode 是"拍脑袋定几个权重"，而下面要讲的 Codex 明说自己用的是 BM25——同一个需求，一个走土办法、一个上正规军。<strong>这也说明"工具搜索"这件事本身并不神秘：它就是一次普通的文本检索，只不过被检索的文档是工具的描述。</strong>
+  </div>
+
+  <h3 id="cache"><span class="tag tag-cc">ClaudeCode</span> 省 token 的第二层：守住 prompt cache</h3>
+
+  <p>（本页开头那个 <code>addCacheBreakpoints</code> 埋的坑，在这里填上。）</p>
+
+  <p>先解释 <strong>prompt cache（提示缓存）</strong>：服务端会把请求里<em>不变的前缀</em>缓存下来，下次同样的前缀命中缓存，这段 token 就便宜很多（<a href="../foundations/f2-how-llm-is-called.html#cache">前置2 有详细一节</a>）。这里的关键词是<strong>前缀</strong>——缓存是从请求最开头往下匹配的，匹到哪儿算哪儿。而<strong>缓存断点</strong>（<code>cache_control</code>）就是客户端亲手划下的那条线：<em>"从开头到这里为止，请缓存。"</em>（还是开头那个意思上的断点：<em>分段的边界</em>，不是让程序停下来。）</p>
+
+  <p>这个缓存有个残酷的性质——<strong>前缀里只要变了一个字节，缓存就整段作废，从头按全价重算</strong>。而 <code>tools</code> 数组恰恰位于请求最前面，属于前缀的一部分。ClaudeCode 的注释里给了个吓人的数字：一次这样的失效，能崩掉 <strong>5～7 万 token</strong> 的缓存。</p>
+
+  <p>所以它防的不是"算得慢"，而是"算出来的字节莫名其妙变了"。于是在 <code>toolToAPISchema()</code> 外面又套了一层 session 级缓存：</p>
+  <pre><code>// src/utils/api.ts:136-152
+// 动机（源码注释）：GrowthBook A/B 实验可能在会话中途翻转，或 tool.prompt() 输出漂移，
+// 一旦发生，序列化出来的字节就变了 → 服务端 prompt cache 整段失效。
+const cache = getToolSchemaCache()
+const key = tool.inputJSONSchema ? `${tool.name}:${JSON.stringify(tool.inputJSONSchema)}` : tool.name
+// 命中就直接复用上次序列化好的结果，绝不重新问 tool.prompt() 要描述</code></pre>
+  <span class="src">src/utils/api.ts:136-152</span>
+  <p><em>没有新语法：</em>就是一个"按工具名做 key"的普通 map 缓存（<code>std::unordered_map&lt;std::string, Schema&gt;</code>），只不过它的生命周期是整个会话。关键在<strong>为什么</strong>要它：<code>tool.prompt()</code> 是个每次现算的函数（还记得前面那个 <code>await tool.prompt()</code> 吗），它的输出理论上可能在两次调用之间飘。</p>
+
+  <div class="note">
+    <strong>GrowthBook 是什么？</strong>（注释里点名了它，这里补一句背景。）
+    <br><br>
+    它是一个开源的<strong>功能开关 / A/B 实验平台</strong>——就是前面 <code>fgts</code> 那类"远端可以随时翻的开关"的老家。工作方式大致是：<em>哪个用户该看到哪个实验分支</em>这份配置存在服务端，客户端启动时（以及运行中定期）把它拉下来，代码里就写 <code>if (flag_enabled) {...}</code>。
+    <br><br>
+    <strong>要命的正是"运行中定期拉"这个性质：开关的值可能在一次会话的中途改变。</strong>假设某个实验开关控制着某个工具的描述文本长什么样——它在会话第 3 轮翻转了，第 4 轮那个工具的 description 就和前 3 轮不一样了，序列化出来的字节随之变化，<code>tools</code> 数组变了，<strong>几万 token 的缓存瞬间蒸发</strong>。这是一次真实的、极其隐蔽的事故：没人改代码、没人改配置，钱就凭空多花了。
+    <br><br>
+    所以那层 session 级缓存的目的不是省 CPU——<strong>是省钱</strong>：第一次算出来什么样，这个会话里就死死钉住不许再变。
+  </div>
+
+  <p>还有一处很讲究的细节：<code>claude.ts:1461-1465</code> 专门把 <code>defer_loading</code> 的工具<strong>排除出缓存检测哈希</strong>。原因是这些工具的 schema 本来就会被 API 剥掉、不进真正的提示前缀，那它们变不变都影响不到真实的缓存 key——如果傻乎乎把它们也算进哈希，反而会误判"前缀变了"而白白丢弃缓存。这种精细到"哪些字节算数、哪些不算数"的程度，正说明这层缓存有多值钱。</p>
+
+  <h3><span class="tag tag-cx">Codex</span> 四招：tool_search(BM25) + defer + namespace + code_mode</h3>
+  <p>Codex 在同一套思路上多叠了两招。先看它的 <code>tool_search</code> 工具的描述原文——它明说自己用的就是上面刚讲过的 <strong>BM25</strong>（词频饱和 + 罕见词加权 + 长度折扣的那个经典检索公式，比 ClaudeCode 那套手写权重正规得多）：</p>
+  <pre><code>let description = format!(
+    "# Tool discovery\n\nSearches over deferred tool metadata with BM25 and exposes matching \
+     tools for the next model call.\n\nYou have access to tools from the following sources:\n\
+     {source_descriptions}\nSome of the tools may not have been provided to you upfront, and you \
+     should use this tool (`{TOOL_SEARCH_TOOL_NAME}`) to search for the required tools. For MCP \
+     tool discovery, always use `{TOOL_SEARCH_TOOL_NAME}` instead of `list_mcp_resources` ...");</code></pre>
+  <span class="src">codex-rs/core/src/tools/handlers/tool_search_spec.rs:49-61</span>
+  <p><em>逐处点一下：</em><code>format!</code> 是 Rust 的<strong>格式化宏</strong>：写一段带占位符的模板字符串，运行时把变量填进去（<code>printf</code> 那一类东西，只不过占位符是花括号），<code>{source_descriptions}</code>、<code>{TOOL_SEARCH_TOOL_NAME}</code> 就是这里的占位符。行尾那个反斜杠 <code>\</code> 只是把过长的字符串字面量续到下一行（源码折行，<em>不</em>产生真正的换行），真正的换行是里面写的 <code>\n</code>——这个坑 C++ 里也有，别看串了。（结尾字符串里的 <code>...</code> 还是我截断了原文。）这个工具只有两个参数：<code>query</code>（必填）和 <code>limit</code>。</p>
+
+  <p>四招合起来：</p>
+  <ul>
+    <li><strong>tool_search（BM25）</strong>：默认一次返回 8 个匹配工具——确切常量 <code>TOOL_SEARCH_DEFAULT_LIMIT = 8</code>（<code>codex-rs/tools/src/tool_discovery.rs:7</code>），对比 ClaudeCode 的 <code>max_results = 5</code>。</li>
+    <li><strong>defer_loading</strong>：由方法 <code>into_deferred()</code> 把一个工具改造成"延迟态"——把 <code>output_schema</code> 清空、<code>defer_loading</code> 置 <code>true</code>，于是它在 <code>tools</code> 数组里只剩一个壳，完整 schema 只进 BM25 索引，被搜中才展开。<span class="src">codex-rs/tools/src/tool_definition.rs:21-25</span><br><em>顺带一个命名约定：</em>Rust 里 <code>into_xxx</code> 这类名字有固定含义——"把自己吃掉，返回一个改造后的新值"，调用完之后原来那个对象就不复存在了（它的数据被搬进了新对象）。</li>
+    <li><strong>namespace 分组</strong>：<code>ResponsesApiNamespace</code>（<code>responses_api.rs:52</code>）把一组相关工具打包成 <code>tools</code> 数组里的<em>一个</em>顶层条目 <code>{type:"namespace", name, description, tools:[...]}</code>，另有 <code>coalesce_loadable_tool_specs()</code>（<code>responses_api.rs:77</code>）负责把同名命名空间合并到一起。作用就是减少顶层条目数——像把一堆散落的自由函数收进一个 C++ namespace，模型看到的目录变短了。</li>
+    <li><strong>code_mode（最激进）</strong>：当 <code>models.json</code> 给某个模型（如 gpt-5.2）设了 <code>"tool_mode": "code_mode_only"</code>，工具就<em>不再</em>逐个以 JSON function 的形式呈现，而是被翻译成一套 <strong>TypeScript 接口声明</strong>塞进上下文，模型改为"<strong>写调用这些接口的代码</strong>"来使唤工具。相当于把"发过去 50 份工具说明书"换成"发过去一个头文件，让模型自己写代码去调"——一整批工具压成一份类型声明，省 token 的力度比 defer_loading 还狠一个量级。ClaudeCode 没有这个机制。<span class="src">codex-rs/tools/src/code_mode.rs（tool_spec_to_code_mode_tool_definition @55）；models.json:20/133</span></li>
+  </ul>
+
+  <figure>
+    <svg viewBox="0 0 760 200" role="img" aria-label="普通 function 模式与 code_mode 的对比">
+      <rect class="box" x="20" y="34" width="330" height="132" rx="8"/>
+      <text class="lbl" x="185" y="56" text-anchor="middle">普通 function 模式</text>
+      <rect class="box" x="40" y="68" width="290" height="24" rx="4"/>
+      <text class="cap" x="185" y="84" text-anchor="middle">shell → 一份 JSON schema</text>
+      <rect class="box" x="40" y="98" width="290" height="24" rx="4"/>
+      <text class="cap" x="185" y="114" text-anchor="middle">apply_patch → 一份 JSON schema</text>
+      <rect class="box" x="40" y="128" width="290" height="24" rx="4"/>
+      <text class="cap" x="185" y="144" text-anchor="middle">… 每个工具各一份，全进 tools[]</text>
+      <text class="cap" x="185" y="186" text-anchor="middle">工具越多，tools[] 越长</text>
+
+      <rect class="box-hi" x="410" y="34" width="330" height="132" rx="8"/>
+      <text class="lbl-hi" x="575" y="56" text-anchor="middle">code_mode</text>
+      <rect class="box" x="430" y="68" width="290" height="54" rx="4"/>
+      <text class="lbl" x="575" y="90" text-anchor="middle">一份 TypeScript 接口声明</text>
+      <text class="cap" x="575" y="110" text-anchor="middle">declare function shell(cmd: string): ...</text>
+      <rect class="box" x="430" y="128" width="290" height="24" rx="4"/>
+      <text class="lbl" x="575" y="145" text-anchor="middle">模型写代码来调工具</text>
+      <text class="cap" x="575" y="186" text-anchor="middle">一整批工具压成一份类型声明</text>
+    </svg>
+    <figcaption>code_mode：不再发 N 份说明书，改发一个"头文件"让模型自己写调用代码</figcaption>
+  </figure>
+
+  <h3><span class="tag tag-cx">Codex</span> 「曝光度」：这一轮，模型到底能看见哪些工具</h3>
+
+  <p>前面讲的都是"某个工具<em>怎么</em>变成 JSON"。最后一个问题是：<strong>这一轮，它到底进不进 <code>tools</code> 数组？</strong>——这是<em>每轮重算</em>的，在 <code>build_tool_router()</code> → <code>build_model_visible_specs_and_registry()</code> 里完成<span class="src">codex-rs/core/src/tools/spec_plan.rs:159-260</span>。</p>
+
+  <p>每个工具身上挂着一个叫「<strong>曝光度</strong>」（<code>exposure</code>）的属性。它是个 Rust 枚举，<strong>一共四个值</strong>（不是三个，容易数漏一个）：</p>
+
+  <pre><code>pub enum ToolExposure {
+    /// 直接可见：正常进 tools 数组。
+    Direct,
+
+    /// Register this tool for later discovery, but omit it from the initial
+    /// model-visible tool list. Deferred tools must provide search metadata ...
+    Deferred,
+
+    /// Include this tool in the initial model-visible tool list only.
+    /// In code-mode-only sessions, this keeps the tool callable as a normal
+    /// model tool while excluding it from the nested code-mode tool surface.
+    DirectModelOnly,
+
+    /// Keep this tool registered for dispatch without exposing it to the model.
+    Hidden,
+}
+
+impl ToolExposure {
+    pub fn is_direct(self) -&gt; bool {
+        matches!(self, Self::Direct | Self::DirectModelOnly)
+    }
+}</code></pre>
+  <span class="src">codex-rs/tools/src/tool_executor.rs:20-42</span>
+
+  <p><em>逐处点一下：</em>这个 <code>enum</code> 的四个变体都不带数据，所以它<em>确实</em>就是 C++ 那种普通枚举。<code>impl ToolExposure { ... }</code> 是给这个类型挂成员函数的语法（C++ 里成员函数直接写在 class 内部，Rust 则把数据和方法分开写）。<code>matches!(self, A | B)</code> 是个宏，读作"self 是 A 或 B 吗"，返回 bool——等价于 <code>return x == A || x == B;</code>。</p>
+
+  <p>筛选规则就一行：<strong>只有 <code>exposure.is_direct()</code> 为真的工具才进 <code>tools</code> 数组</strong><span class="src">codex-rs/core/src/tools/spec_plan.rs:250</span>。而 <code>is_direct()</code> 对 <code>Direct</code> 和 <code>DirectModelOnly</code> 返回真——所以 <strong>Deferred 和 Hidden 这两档都不进</strong>。四档逐个说清楚：</p>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>曝光度</th><th>模型看得见吗</th><th>能被调用吗</th><th>谁会是这一档 / 为什么</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>Direct</code></td>
+          <td>是，完整 schema 进 <code>tools</code></td>
+          <td>能</td>
+          <td>绝大多数工具的默认档。</td>
+        </tr>
+        <tr>
+          <td><code>Deferred</code></td>
+          <td>否，只进搜索索引，不进初始清单</td>
+          <td>能，但得先搜出来</td>
+          <td>就是前面讲的<strong>延迟加载</strong>。典型是被标记为延迟的 MCP 工具<span class="src">spec_plan.rs:897</span>。注释还写明：这一档<strong>必须</strong>提供搜索元数据（<code>search_info</code>），否则模型永远搜不到它，等于凭空消失。</td>
+        </tr>
+        <tr>
+          <td><code>DirectModelOnly</code></td>
+          <td>是，进 <code>tools</code></td>
+          <td>能</td>
+          <td>一个 <strong>code_mode 专属的例外档</strong>：它照常作为普通工具给模型看，但<em>不</em>被翻译进 code_mode 那份 TypeScript 接口声明里。用在 <code>RequestUserInputHandler</code>（问用户）和 <code>NewContextWindowHandler</code> 这类工具上<span class="src">spec_plan.rs:716-729</span>——道理很直白：<em>"向用户提问"这种事，不该让模型在沙箱里写代码去调。</em></td>
+        </tr>
+        <tr>
+          <td><code>Hidden</code></td>
+          <td>否，完全不告诉模型</td>
+          <td><strong>能——照样执行</strong></td>
+          <td>见下面详解。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p><strong><code>Hidden</code> 最反直觉，单独讲。</strong>它的注释是全场最精辟的一句：<em>"Keep this tool registered for dispatch without exposing it to the model."</em>——<strong>留在路由表里以便派发执行，但不对模型曝光</strong>。注意这不是"禁用"：工具还在，还能跑，只是模型不知道它存在。</p>
+
+  <p>什么样的工具会落到这一档？源码里有一个<strong>确切的、唯一的</strong>例子，读一遍就全懂了：</p>
+
+  <pre><code>match shell_type_for_model_and_features(&amp;turn_context.model_info, features) {
+    ConfigShellToolType::UnifiedExec =&gt; {
+        planned_tools.add(ExecCommandHandler::new(...));   // 新的 unified exec，模型可见
+        planned_tools.add(WriteStdinHandler);
+
+        // Keep the legacy shell tool registered while unified exec is
+        // model-visible.
+        planned_tools.add_dispatch_only(ShellCommandHandler::new(shell_command_options));
+    }
+    ConfigShellToolType::Disabled =&gt; {}
+    ConfigShellToolType::Default
+    | ConfigShellToolType::Local
+    | ConfigShellToolType::ShellCommand =&gt; {
+        planned_tools.add(ShellCommandHandler::new(shell_command_options));   // 老的 shell，模型可见
+    }
+}</code></pre>
+  <span class="src">codex-rs/core/src/tools/spec_plan.rs:654-677（add_dispatch_only 的定义在 :129-134，就是 add_with_exposure(handler, ToolExposure::Hidden)）</span>
+
+  <p><em>逐处点一下：</em><code>match</code> 是 Rust 的模式匹配，可以粗看成一个<strong>必须穷尽所有分支</strong>的 <code>switch</code>（漏了分支编译不过，这点比 C++ 强）。<code>|</code> 在分支里是"或"，即 C++ 里连写几个 <code>case</code> 落穿。<code>::</code> 和 C++ 一样是作用域限定。</p>
+
+  <p><strong>这段代码在说的事：</strong>Codex 有两代跑命令的工具——老的 <code>shell_command</code> 和新的 unified exec。当这一轮判定该用<em>新</em>的那套时（<code>UnifiedExec</code> 分支），它把新工具正常注册给模型看，然后——注意那句源码注释——<em>"unified exec 对模型可见期间，把老的 shell 工具继续挂在注册表里"</em>，用 <code>add_dispatch_only()</code>，也就是 <code>Hidden</code> 档。</p>
+
+  <p><strong>为什么要这么干？<code>Hidden</code> 本质上是一道向后兼容的后门。</strong>模型这一轮压根不会被告知有 <code>shell_command</code> 这个工具（它该用新的），但万一<em>还是</em>飞来一个 <code>shell_command</code> 调用——可能来自被恢复的历史会话、可能来自某个还惦记着旧工具名的模型——路由表里它还在，于是照常派发、照常执行，而不是甩一个"未知工具"的错误把整轮搞崩。</p>
+
+  <p>所以回答那个悬着的问题：<strong>Hidden 由谁、按什么规则决定？</strong>——由 <code>build_tool_router()</code> 每轮重新决定，依据是<em>模型型号</em>（<code>turn_context.model_info</code>）和<em>功能开关</em>（<code>features</code>）算出来的"这个模型该用哪代 shell 工具"。它<strong>不是</strong>什么神秘的权限系统，就是新旧工具交替期的一个务实安排：<em>新的推给模型，老的留着接盘。</em></p>
+
+  <div class="note">
+    <strong>一个容易踩的坑（读源码时会撞上）：</strong>Codex 的 <code>core/*.md</code> 里躺着几个 <code>*_prompt.md</code>（比如 <code>gpt_5_codex_prompt.md</code>），看名字像是系统提示，但翻遍 Rust 代码<em>没有一处</em>引用它们——是没人用的死文件。真正的系统提示是 <code>models-manager/prompt.md</code>（275 行），由 <code>model_info.rs:17</code> 一行 <code>BASE_INSTRUCTIONS = include_str!("../prompt.md")</code> 载入。<em>这里的 <code>include_str!(...)</code></em> 是在编译期把该文件的<em>内容</em>整段读成一个字符串常量、嵌进二进制，很像把一个文件 <code>#include</code> 成一段字符串字面量。<br><br>而这份真提示里<strong>只是"提到"工具怎么用</strong>——给了个 <code>apply_patch</code> 的调用范例（<code>prompt.md:132</code>）、一节 <code># Tool Guidelines</code> 讲怎么用 shell（<code>prompt.md:258</code>）——<strong>但不含任何工具 schema</strong>。schema 一个不落全走 API 的 <code>tools</code> 字段。这正好从反面再一次印证本页的核心结论。
+  </div>
+
+  <h2>直接对照</h2>
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode</span></h4>
+      <p>TS 生态里 Zod 本来就是工具输入的运行时 schema，顺手 <code>toJSONSchema</code> 复用一份，<strong>零维护成本</strong>；代价是每轮 60–250 次转换，要靠 <code>WeakMap</code> 把开销压下去。description 当「模型行为规约」来写，工具自解释性强、能独立演化。省 token 的心思重点花在 <strong>prompt cache 稳定性</strong>上——因为它那边缓存一崩就是 5–7 万 token。</p>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex</span></h4>
+      <p>Rust 没有等价的「运行时 schema 即 JSON Schema」库，索性手写一个收窄到 OpenAI 子集的 <code>JsonSchema</code> 结构体——<strong>精确贴合目标 API、序列化字节完全可控</strong>（<code>BTreeMap</code> 有序即缓存稳定，不用再加一层缓存）。description 当「API 文档」来写，短。省 token 更激进：多出 namespace 分组和 code_mode（把整批工具压成一份代码接口）。</p>
+    </div>
+  </div>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>维度</th><th>ClaudeCode</th><th>Codex</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>传输通道</td><td>Messages API 顶层 <code>tools</code></td><td>Responses API 顶层 <code>tools</code>（lite 模式退化成 <code>input</code> 里的 developer message）</td></tr>
+        <tr><td>schema 来源</td><td><strong>Zod → JSON Schema 自动转</strong>（<code>zodToJsonSchema.ts:20</code>）</td><td><strong>手写 <code>JsonSchema</code> 结构体</strong>（每个 <code>*_spec.rs</code> 拼 BTreeMap）</td></tr>
+        <tr><td>单工具结构</td><td><code>{name, description, input_schema, strict?, eager_input_streaming?, defer_loading?, cache_control?}</code></td><td><code>{type, name, description, strict, parameters, defer_loading?}</code>（<code>type</code> 区分 function / namespace / tool_search / web_search / custom）</td></tr>
+        <tr><td>description 来源</td><td>动态 <code>tool.prompt()</code>，长文行为规约（Usage / When to use / Examples）</td><td>硬编码 Rust 字符串，极简，默认值与范围内联进参数描述</td></tr>
+        <tr><td>缓存稳定手段</td><td>WeakMap（按 Zod 对象引用）+ session 级 <code>toolSchemaCache</code>（按工具名），防 A/B 中途翻转搅乱字节</td><td>BTreeMap 有序序列化，天然逐字节确定，无需额外缓存层</td></tr>
+        <tr><td>省 token 主机制</td><td>ToolSearch + <code>defer_loading</code>；自动阈值 = 上下文窗口 <strong>10%</strong></td><td>tool_search(BM25) + <code>defer_loading</code> + namespace 分组 + <strong>code_mode</strong></td></tr>
+        <tr><td>搜索默认返回条数</td><td><code>max_results = 5</code>（<code>ToolSearchTool.ts:31</code>）</td><td><code>TOOL_SEARCH_DEFAULT_LIMIT = 8</code>（<code>tool_discovery.rs:7</code>）</td></tr>
+        <tr><td>搜索算法</td><td>手写关键词打分启发式（+3/+4/+2 权重），非 BM25</td><td><strong>BM25</strong></td></tr>
+        <tr><td>延迟工具如何告知模型</td><td>只报名字，装在 <code>&lt;system-reminder&gt;</code> / <code>&lt;available-deferred-tools&gt;</code> 块里；schema 走 <code>&lt;functions&gt;</code> 块回传</td><td>元数据进 BM25 索引，命中才展开完整 spec</td></tr>
+        <tr><td>「这轮给不给模型看」的建模</td><td>布尔式：<code>isDeferredTool()</code> 判是否延迟</td><td>四档枚举 <code>ToolExposure</code>：Direct / Deferred / DirectModelOnly / <strong>Hidden</strong>（注册可派发但不曝光，用于新旧 shell 工具交替）</td></tr>
+        <tr><td>特殊工具形态</td><td>全部 JSON schema（含 FileEdit）</td><td><code>apply_patch</code> 用 freeform / lark 文法（<code>type:"custom"</code>），省掉 diff 的 JSON 转义</td></tr>
+        <tr><td>服务端托管工具</td><td>advisor / web search 直接进 tools 数组（"API contract"）</td><td>web_search 是 <code>ToolSpec::WebSearch</code> 变体</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2>可以内化什么</h2>
+  <ul>
+    <li><strong>工具是数据，不是 prompt。</strong>无论哪家，工具定义都走 API 的独立 <code>tools</code> 字段、内容是 JSON Schema。把工具往 system prompt 里手拼是反模式——会污染缓存、没法结构化校验参数，还白白丢掉服务端给的 <code>tool_choice</code>（强制/禁止调工具）、并行调用这些能力。</li>
+    <li><strong>schema 怎么生成，跟着语言生态走。</strong>生态里有现成的运行时 schema 库（TS 的 Zod）就复用一份自动转；没有（Rust）就手写一个收窄到目标 API 子集的结构体。两条路都对，选哪条由「维护成本 vs 字节可控性」这道权衡决定。</li>
+    <li><strong>序列化字节稳不稳，直接换算成钱。</strong>工具数组一变，服务端 prompt cache 就失效（ClaudeCode 说一次崩 5–7 万 token）。所以两家都在死守稳定：ClaudeCode 用引用缓存 + 把延迟工具排除出缓存哈希，Codex 用 <code>BTreeMap</code> 有序序列化。写工具注册表时，<em>让相同输入产出逐字节相同的输出</em>是硬要求，不是锦上添花。</li>
+    <li><strong>description 有两种哲学，按整体的 prompt 架构选。</strong>想让工具能独立演化、自带触发条件，就把行为规约写进 description（ClaudeCode 的 TodoWrite 式长文）；想让 prompt 集中、工具描述省 token，就只写一句话 + 把默认值和范围内联进参数说明（Codex 式 API 文档）。</li>
+    <li><strong>工具一多，「延迟加载 + 搜索按需拉取」是当前的主流解法。</strong>两个互不相干的项目收敛到同名的 <code>defer_loading</code> 字段和搜索式发现，说明这已经是行业共识。工具集只要有膨胀的可能（尤其是接了 MCP），就该提前设计好"延迟壳 + 搜索入口"，别等 token 爆了才补。Codex 的 namespace 分组和 code_mode（把整批工具压成一份代码接口、让模型写代码来调）是更激进的下一步。</li>
+    <li><strong>"模型看得见"和"能被执行"是两件事，值得分开建模。</strong>Codex 的 <code>ToolExposure</code> 把它拆成四档，其中 <code>Hidden</code>（注册但不曝光）专门用来接住新旧工具交替期的漏网调用。这个思路很通用：<em>注册表决定"能不能跑"，曝光度决定"要不要说"</em>——做工具下线、灰度切换时会用得上。</li>
+    <li><strong>不是每个模型都配得上这些花活。</strong>ClaudeCode 对 haiku 类小模型默认关掉工具搜索，Codex 只对新模型开 code_mode——这些开关背后其实是在赌"模型现在还做不到某件事"。模型一代代变强，这类假设就得跟着改；把它们做成配置（<code>models.json</code>、环境变量）而不是写死在代码里，是有道理的。</li>
+  </ul>
+
+  <div class="rel">
+    <h4>相关</h4>
+    <ul>
+    <li><a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 怎么被调用</a></li>
+    <li><a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · 读 TS / Rust 的语法速览</a></li>
+    <li><a href="../concepts/03-tool-registry.html">03 · Tool Registry</a></li>
+    <li><a href="../deep-dives/q1-context-assembly.html">Q1 · 上下文怎么塞进 LLM</a></li>
+    </ul>
+  </div>
+
+  <div class="foot">
+    源码分析基于 <a href="https://github.com/Rito-w/ClaudeCode">Rito-w/ClaudeCode</a> 与 <a href="https://github.com/openai/codex">openai/codex</a>。
+  </div>
+
+</div>
+</body>
+</html>

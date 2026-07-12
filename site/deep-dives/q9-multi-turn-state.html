@@ -1,0 +1,1612 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>多轮会话是怎么攒起来的？ · WTFisHarness</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<div class="wrap">
+
+  <nav class="nav">
+    <a href="../index.html" class="home">WTFisHarness</a>
+    <a href="../index.html#foundations">前置知识</a>
+    <a href="../index.html#concepts">九大组件</a>
+    <a href="../index.html#deep">专项深挖</a>
+    <a href="../graph.html">关系图</a>
+    <span class="spacer"></span>
+    <a href="https://github.com/Rito-w/ClaudeCode">ClaudeCode</a>
+    <a href="https://github.com/openai/codex">Codex</a>
+  </nav>
+
+  <div class="crumb"><a href="../index.html#deep">专项深挖</a> / q9 · multi-turn-state</div>
+
+  <h1>多轮会话是怎么攒起来的？</h1>
+  <p class="lede">你和 agent 聊了 20 轮，它"记得"第 3 轮说过的话。那这 20 轮存在哪？第 21 次请求发出去的时候，前面 20 轮是不是又原封不动地重传了一遍？这看着就很浪费——用一个 session id 加上新增内容不就行了吗？这一页从"记得"这个幻觉开始，一路拆到两个项目的存储层、无状态协议的工程后果，以及 Codex 那条真实存在、但触发条件苛刻得吓人的网络增量通道。</p>
+
+  <div class="note">
+    <strong>先定义一个从头用到尾的词：<code>CLAUDE.md</code>。</strong>它就是一个<strong>普通的 Markdown 文本文件</strong>，放在项目根目录（也可以放在用户主目录），里面写的是<strong>你希望 agent 每次都记着的项目规矩</strong>——这个仓库怎么跑测试、代码风格是什么、哪些目录不许碰、术语怎么叫。它<strong>不是 API 协议里的任何东西</strong>，纯粹是 ClaudeCode 自己的约定：harness 在发请求前把这个文件的正文读出来、拼进上下文，模型才"知道"这些规矩。<strong>不读进去，它就只是一个躺在磁盘上、谁也不看的文件。</strong><br><br>
+    它具体被塞进请求的哪个字段、为什么塞在那儿，是 <a href="../deep-dives/q1-context-assembly.html">q1 · 上下文怎么塞进 LLM</a> 的题目——那一页拆的是<strong>一次</strong>请求的字段：某个常量叫什么、CLAUDE.md 注入成第几条消息。<strong>本页拆的是这份请求如何随时间演化</strong>：它怎么变长、存在哪、什么时候被重写、哪一段能省着不发。<br><br>
+    所以关于 CLAUDE.md，本页只追一件事：<strong>它什么时候被重新读盘</strong>——那是第七节，也是本页最反直觉的一个坑。
+  </div>
+
+  <div class="note">
+    <strong>五个词打底，本页全程都在用。</strong>它们的完整讲法在 <a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 怎么被调用</a>；这里先各给一句话的最小定义，后面读到卡壳时可以翻回来对一眼：
+    <ul>
+      <li><code>messages</code> —— 发给模型的那个<strong>消息数组</strong>，按时间从旧到新排。整段对话历史就装在里面。</li>
+      <li><code>role</code> —— 每条消息头上的一个标签，说明"这句话是谁说的"：<code>user</code>（人、或程序假扮的人）、<code>assistant</code>（模型）、<code>system</code>（最高层指令）。</li>
+      <li><code>tool_use</code> —— 模型吐出来的一条"<strong>我想调用某个工具</strong>"的结构化请求（工具名 + 参数）。它只是<strong>意图</strong>：模型自己动不了手，真去执行的是 harness。</li>
+      <li><code>tool_result</code> —— harness 把工具真跑完之后，<strong>把结果递回给模型</strong>的那条消息。在 Anthropic 协议里它没有专属 role，只能挂在一条 <code>user</code> 消息里（第二节会讲透这为什么是必然的）。</li>
+      <li><code>token</code> —— 模型眼里的最小文本单位，大致是"一个词或半个词"。<strong>请求里的所有内容都按 token 计数收费</strong>，上下文装得下多少也是按 token 算的。</li>
+    </ul>
+  </div>
+
+  <div class="key">
+    <span class="l">核心回答</span>
+    <strong>"记得"是个幻觉。</strong>Anthropic Messages API 在这一层是<strong>无状态</strong>的：模型不是一个常驻进程，不是一个 <code>new</code> 出来、状态一直挂在那儿的对象。所以每一轮，客户端都要从本地把"当前有效上下文"<strong>重新构造一份完整发出去</strong>。<br><br>
+    于是出现了一个漂亮的不对称：<strong>本地存储是增量的</strong>（往 JSONL 里追加一行），<strong>网络传输是全量的</strong>（整段历史重发一遍）。<br><br>
+    那个"session id + delta"的设想不是没人想到。它在 Anthropic 侧被实现成了 <strong>prompt cache</strong>（提示词缓存）——一句话说清：字节照发，但服务端认出"开头这一大截跟上次逐字节一模一样"，就直接复用上次算好的中间结果，只认真算新加的那一小截；<strong>所以它省的是算力（也就是钱），不是带宽。</strong>（完整机制在第五节，读到这里先记住这一句就够。）<br><br>
+    而在 Codex 侧，<strong>货真价实的网络增量真的存在</strong>（<code>previous_response_id</code>），但只在<strong>同一个用户 turn 内部</strong>、且请求的其余 12 个属性<strong>全部逐字段相等</strong>时才敢用。
+  </div>
+
+  <div class="note">
+    <strong>证据边界（本页反复适用）。</strong>ClaudeCode 没有官方开源仓库；本站读的 <code>claudecode-src/</code> 对应 <a href="https://github.com/Rito-w/ClaudeCode">Rito-w/ClaudeCode</a>，是<strong>从 npm 发布包的 source map 还原出来的非官方快照</strong>。函数名、常量、行号都会随版本漂移。Codex 侧的 <code>codex-src/</code> 则是 <a href="https://github.com/openai/codex">openai/codex</a> 官方公开仓库。<br><br>
+    因此本页凡是说"Codex 没有 X"的地方，一律写成<strong>"当前公开源码里没有看到 X"</strong>——这两句话不是一个意思。
+  </div>
+
+  <div class="note">
+    <strong>这一页塞的东西不少，先给一张路线图，随时知道自己走到哪儿了。</strong>
+    <ul>
+      <li><strong>一、</strong>模型根本不记事——"记得"这个幻觉是怎么伪造出来的。</li>
+      <li><strong>二、</strong>同一份请求的<strong>三种切法</strong>（协议容器 / 语义类别 / 缓存前缀链）。问"到底有几块"之前，先问"你在看哪一层"。</li>
+      <li><strong>三、</strong>两种"轮"：人按一次回车（大轮） vs 背后悄悄打了 5 次 API（小轮）。</li>
+      <li><strong>四、</strong>这些消息到底<strong>存在哪</strong>：ClaudeCode 两份状态，Codex 四层存储。</li>
+      <li><strong>五、</strong>为什么不能只发"session id + 新增内容"——以及这笔账真正贵在哪。</li>
+      <li><strong>六、</strong>Codex 那条真实存在的网络增量通道，和它苛刻到吓人的触发条件。<em>（本页最锋利的一节。）</em></li>
+      <li><strong>七、</strong>一个反直觉的坑：改了 CLAUDE.md，下一轮不一定生效。</li>
+      <li><strong>八、九、</strong>把零件装回去：完整装配流水线 + 两家全景对照。</li>
+    </ul>
+    每一节都能单独读。哪一节卡住了，直接跳到下一节，不影响后面。
+  </div>
+
+  <h2>一、先把幻觉拆掉</h2>
+
+  <p>先把这件事说得足够绝对：<strong>模型这一侧不存任何东西。</strong></p>
+
+  <p>调一次大模型，跟调一个远端的网络接口没有本质区别：请求进去，响应出来，连接关掉，对面把这次交互<strong>忘得一干二净</strong>。它不认识你，也不认识你上一句话。你在第 21 轮问"你刚才说的那个函数叫什么来着"，模型之所以能答上来，唯一的原因是——<strong>你把前面 20 轮又重新贴了一遍给它看</strong>。</p>
+
+  <p>所谓"上下文"，就是这份每次重贴的材料。所谓"多轮会话"，就是这份材料在客户端一轮一轮变胖的过程。</p>
+
+  <p>这立刻推出一个反直觉的结论：<strong>会话历史的所有权在客户端，不在服务端。</strong>harness（运行在你机器上的那个程序）是唯一持有对话真相的人。它想改就改，想删就删，想从中间分叉出一条新会话也随时可以——因为服务端根本没有一份"权威副本"可以跟它打架。</p>
+
+  <p>把存储和传输并排画出来，那个不对称就一目了然了：</p>
+
+  <figure>
+    <svg viewBox="0 0 760 285" role="img" aria-label="本地增量追加 vs 网络全量重发">
+      <defs>
+        <marker id="q9m1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <text class="lbl" x="150" y="20" text-anchor="middle">本地磁盘：增量追加</text>
+      <text class="cap" x="150" y="36" text-anchor="middle">session.jsonl —— 每条消息就是一行</text>
+
+      <rect class="box" x="30" y="48" width="240" height="18" rx="3"/>
+      <text class="cap" x="40" y="61">{"role":"user", "U1"}</text>
+      <rect class="box" x="30" y="70" width="240" height="18" rx="3"/>
+      <text class="cap" x="40" y="83">{"role":"assistant", tool_use}</text>
+      <rect class="box" x="30" y="92" width="240" height="18" rx="3"/>
+      <text class="cap" x="40" y="105">{"role":"user", tool_result}</text>
+      <rect class="box" x="30" y="114" width="240" height="18" rx="3"/>
+      <text class="cap" x="40" y="127">{"role":"assistant", "A1"}</text>
+      <rect class="box-hi" x="30" y="136" width="240" height="18" rx="3"/>
+      <text class="cap" x="40" y="149">{"role":"user", "U2"}   ← 新增一行</text>
+
+      <g class="arrow">
+        <path d="M150 162 L150 190" marker-end="url(#q9m1)"/>
+      </g>
+      <text class="cap" x="150" y="210" text-anchor="middle">写入量 = O(新消息)</text>
+      <text class="cap" x="150" y="228" text-anchor="middle">旧行一个字节都不重写</text>
+
+      <text class="lbl" x="570" y="20" text-anchor="middle">网络请求：全量重发</text>
+      <text class="cap" x="570" y="36" text-anchor="middle">每一轮都把整段有效上下文重造一遍</text>
+
+      <rect class="box-cc" x="400" y="100" width="90" height="60" rx="4"/>
+      <text class="cap" x="445" y="126" text-anchor="middle">S+T</text>
+      <text class="cap" x="445" y="142" text-anchor="middle">+U1</text>
+      <text class="cap" x="445" y="176" text-anchor="middle">请求 #1</text>
+
+      <rect class="box-cc" x="510" y="62" width="90" height="98" rx="4"/>
+      <text class="cap" x="555" y="90" text-anchor="middle">S+T</text>
+      <text class="cap" x="555" y="106" text-anchor="middle">+U1+A1</text>
+      <text class="cap" x="555" y="122" text-anchor="middle">+tool</text>
+      <text class="cap" x="555" y="138" text-anchor="middle">+U2</text>
+      <text class="cap" x="555" y="176" text-anchor="middle">请求 #2</text>
+
+      <rect class="box-cc" x="620" y="48" width="90" height="112" rx="4"/>
+      <text class="cap" x="665" y="76" text-anchor="middle">S+T</text>
+      <text class="cap" x="665" y="92" text-anchor="middle">+U1+A1</text>
+      <text class="cap" x="665" y="108" text-anchor="middle">+tool</text>
+      <text class="cap" x="665" y="124" text-anchor="middle">+U2+A2</text>
+      <text class="cap" x="665" y="140" text-anchor="middle">+U3</text>
+      <text class="cap" x="665" y="176" text-anchor="middle">请求 #3</text>
+
+      <g class="arrow">
+        <path d="M400 190 L710 190" marker-end="url(#q9m1)"/>
+      </g>
+      <text class="cap" x="555" y="210" text-anchor="middle">上传量 = O(整段历史)，逐轮变胖</text>
+      <text class="cap" x="555" y="228" text-anchor="middle">每一次都要按 token 重新收一遍钱</text>
+
+      <text class="cap" x="380" y="265" text-anchor="middle">同一份会话，两种完全不同的增长曲线。左边是 append，右边是 replay。</text>
+    </svg>
+    <figcaption>本地增量、网络全量——这个不对称是本页所有后续设计的起点。图里的 S 是 system prompt，T 是工具清单。</figcaption>
+  </figure>
+
+  <h2>二、"到底有几块？"——同一份请求的三种切法</h2>
+
+  <p>在往下走之前，得先解决一个很常见的抽象层次混乱。人们说"请求分三部分"，也说"上下文有七八类"，还说"缓存是一条前缀链"——<strong>这三句话都对，它们是同一份请求体的三种正交切法。</strong>把它们混在一起，后面全乱。</p>
+
+  <h3>切法一：API 协议层 = 3 个容器</h3>
+
+  <p>这一层看的是"请求体的 JSON 有哪几个顶层字段"。两家的答案形状不同，但都是三个：</p>
+
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode</span> · Anthropic Messages API</h4>
+      <pre><code>{
+  "system":   [ TextBlockParam, ... ],
+  "messages": [ MessageParam, ... ],
+  "tools":    [ ... ]
+}</code></pre>
+      <p><code>system</code> 是<strong>一个数组</strong>（一块块文本，每块可以单独挂缓存标记），不是一整个字符串。<code>TextBlockParam</code> / <code>MessageParam</code> 只是这两个数组里<strong>元素的类型名</strong>，字面意思就是"一块文本"和"一条消息"。</p>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex</span> · OpenAI Responses API</h4>
+      <pre><code>pub struct Prompt {
+    pub input: Vec&lt;ResponseItem&gt;,
+    pub tools: Vec&lt;ToolSpec&gt;,
+    pub parallel_tool_calls: bool,
+    pub base_instructions: Cow&lt;'static, str&gt;,
+    pub output_schema: Option&lt;Value&gt;,
+}</code></pre>
+      <p><code>base_instructions</code> 最后填到顶层 <code>instructions</code>，是<strong>一整个字符串</strong>。</p>
+      <p>这里冒出四个 Rust 类型，<strong>先按"最小理解"读过去就行</strong>，够用来看懂这个结构体：</p>
+      <ul>
+        <li><code>Vec&lt;T&gt;</code> —— <strong>T 的动态数组</strong>，能往后追加、会自动扩容。</li>
+        <li><code>Option&lt;T&gt;</code> —— "<strong>要么装着一个 T、要么什么都没有</strong>"。取值之前必须先判断自己拿到的是哪一种，不能直接当 T 用。</li>
+        <li><code>Value</code> —— <strong>一个还没定形的 JSON 值</strong>，运行时才知道它是数字、字符串还是一整个对象。</li>
+        <li><code>Cow&lt;'static, str&gt;</code> —— <strong>当成"一个字符串"读过去就行</strong>，它对本页的逻辑没有任何影响。</li>
+      </ul>
+      <p>这四个的细账（外加本页 Rust 代码里到处都是的那个 <code>&amp;</code> 符号）放在下面的<strong>「语法小抄」</strong>框里。<strong>急着读正题可以直接跳过它</strong>，后面卡住了再回来翻。</p>
+    </div>
+  </div>
+
+  <div class="note">
+    <strong>先把 <code>schema</code> 这个词定死——本页后面到处在用它，含糊过去会一路别扭。</strong><br><br>
+    <strong>schema = 一份"描述数据长什么样"的说明书。</strong>它本身<strong>不装数据</strong>，只规定形状：应该有哪几个字段、每个字段叫什么名字、是什么类型、哪几个必填。打个比方，函数声明 <code>int add(int a, int b)</code> 只交代"要两个整数、返回一个整数"，不交代具体传的是 3 还是 5——schema 干的就是这种活，只不过它描述的是一坨 JSON 数据的形状，而且它自己通常也是用 JSON 写的。<br><br>
+    这个词在本页有<strong>两处用法，含义同一个、对象不同</strong>：
+    <ul>
+      <li>上面那个 <code>output_schema</code> —— 拿一份说明书去<strong>卡住模型的输出</strong>：要求模型吐出来的 JSON 必须长成这个形状。所以 <code>output_schema: Option&lt;Value&gt;</code> 整个读作"<strong>可能带着一份 JSON、也可能没有；带的时候，那份 JSON 是一份说明书</strong>"。</li>
+      <li>下一段表格里的 <strong>"工具 schema"</strong> —— 拿一份说明书去描述<strong>某个工具接受哪些参数</strong>，好让模型知道该怎么调它。（工具 schema 具体长什么样、怎么发过去，是 <a href="../deep-dives/q2-tool-schema-wire.html">q2</a> 的题目。）</li>
+    </ul>
+  </div>
+
+  <div class="note">
+    <strong>语法小抄：<code>Value</code> / <code>Cow&lt;'static, str&gt;</code> / <code>&amp;</code> 的细账。</strong>上面那四个"最小理解"已经够读懂结构体了，<strong>这一框是想刨根问底时才看的</strong>，跳过不影响正题。（更多这类语法在 <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · 读 TS / Rust 的语法速览</a>。）
+    <ul>
+      <li><strong><code>Value</code> 为什么叫"还没定形"。</strong>它来自 Rust 的 JSON 库（serde_json）：可能是数字、字符串、布尔、数组，也可能是一整个对象，具体是哪一种<strong>要到运行时看了才知道</strong>——跟 Python 里 <code>json.loads()</code> 返回的那坨东西是一回事，你拿到手也得先看看它到底是 dict 还是 list。</li>
+      <li><strong><code>Cow&lt;'static, str&gt;</code> 是两件互不相干的事拼在一起</strong>，一次看一件就不玄了：
+        <ul>
+          <li><strong><code>Cow</code> 说的是"要不要拷贝"。</strong>它是 clone-on-write（写时复制）的缩写：平时它只<strong>借用</strong>一份现成的常量文本，一个字节都不拷；只有真要动内容的时候，才复制出一份自己的来改。目的很朴素——<strong>省掉那次没必要的拷贝</strong>。</li>
+          <li><strong><code>'static</code> 说的是"被借的那份东西能活多久"。</strong>既然是借用，就得回答一个问题：借来的这份文本，会不会在我还拿着它的时候就被别人释放掉？<code>'static</code> 就是写给编译器看的一句保证——<strong>这份文本一直活到进程结束</strong>，所以永远不会出现"东西没了、借条还在"的悬空指针。</li>
+        </ul>
+        合起来：<strong>一个借着不拷贝、又保证被借的东西不会中途消失的字符串。</strong>就是个省拷贝的小优化。</li>
+      <li><strong>类型前面那个 <code>&amp;</code>，读作"引用"。</strong>本页后面的 Rust 代码里<strong>到处都是</strong>（<code>&amp;ResponsesApiRequest</code>、<code>&amp;self</code>、<code>&amp;[InputModality]</code>……），含义只有一句：<strong>只借来看看，不把东西搬走。</strong>函数拿到的是指向那份数据的一个地址，<strong>不是</strong>数据的一份拷贝（所以把一个几万条的历史数组传进去也不花钱）；函数结束时它也<strong>不负责销毁</strong>这份数据，用完还给原主。<code>fn f(x: &amp;Foo)</code> 大致对应 C 里的 <code>void f(const Foo* x)</code>：能读、不搬走、也不用管释放。看到 <code>&amp;</code> 就在心里念一句"<strong>借用一下</strong>"，本页所有代码都够用了。</li>
+    </ul>
+  </div>
+
+  <p><code>model</code> / <code>max_tokens</code> / <code>metadata</code> 这些也是请求字段，但通常不算进"上下文三块"——它们是<strong>调用参数</strong>，不是<strong>喂给模型看的内容</strong>。</p>
+
+  <h3>切法二：内容语义层 = 七八类</h3>
+
+  <p>这一层问的是"这些内容<strong>实际上是什么东西</strong>"。答案跟容器数对不上，因为好几类内容会挤进同一个容器。</p>
+
+  <p>下面这张表里会冒出 <strong>content block</strong> 这个词，本页后面还会反复用，先把它定义死：<strong>Anthropic 的一条消息，它的 <code>content</code> 字段不是一整个字符串，而是一个数组；这个数组里的每一个元素，就叫一个 content block。</strong>每个 block 自带一个 <code>type</code> 字段说明自己是哪一种——纯文本、图片、一次工具调用（<code>tool_use</code>）、一份工具结果（<code>tool_result</code>）。所以 content block 是<strong>消息内部的子元素</strong>，它<strong>不是</strong>请求体的顶层字段，必须寄居在某一条消息里面。打个比方：一条消息是一个信封，content block 是信封里塞的一张张纸。</p>
+
+  <div class="tw">
+  <table>
+    <thead><tr><th>语义类别</th><th>最终落进哪个容器</th></tr></thead>
+    <tbody>
+      <tr><td>工具 schema（每个工具的"函数声明"）</td><td><code>tools[]</code></td></tr>
+      <tr><td>身份与全局规则（"You are Claude Code…"）</td><td><code>system[]</code></td></tr>
+      <tr><td>环境：cwd / 平台 / git 状态</td><td><code>system[]</code></td></tr>
+      <tr><td>项目指令 CLAUDE.md / memory</td><td><strong><code>messages[]</code> 的第一条 user 消息</strong></td></tr>
+      <tr><td>用户历史消息 U1 / U2 / …</td><td><code>messages[]</code></td></tr>
+      <tr><td>assistant 历史回答 A1 / A2 / …</td><td><code>messages[]</code></td></tr>
+      <tr><td><code>tool_use</code> 与 <code>tool_result</code></td><td><code>messages[]</code> 里的 <strong>content block</strong></td></tr>
+      <tr><td>图片 / PDF 等媒体</td><td><code>messages[]</code> 里的 <strong>content block</strong></td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p><strong>这里要钉死一个常见误解：<code>tool_result</code> 不是第四个顶层部分。</strong>它没有自己的字段，它藏在两层里面：</p>
+
+  <pre><code>messages[]
+  └── { role: "user" }
+        └── content[]
+              └── { type: "tool_result", tool_use_id: "toolu_01A", content: "..." }</code></pre>
+
+  <p>图片同理——<code>{ type: "image", ... }</code>，也是一个 content block。所以"上下文有四块：system / messages / tools / tool_result"这句话是错的，它把两个不同层级的东西并列了。（CLAUDE.md 为什么被赶出 <code>system</code>、伪装成 user 消息注入，是 <a href="../deep-dives/q1-context-assembly.html">q1</a> 的题目，一句话说清就是：<strong>它天天变，放进稳定前缀里会把缓存天天打烂。</strong>）</p>
+
+  <h3>切法三：缓存扁平层 = 一条前缀链</h3>
+
+  <p>这一层的视角最"低"：服务端不关心你的 JSON 有几个字段，它关心的是<strong>这次请求的前缀跟上次是不是逐字节一样</strong>。在这个视角下，整份请求塌缩成一条链：</p>
+
+  <pre><code>tools → system → messages[0] → messages[1] → messages[2] → …</code></pre>
+
+  <p>缓存是<strong>严格前缀匹配</strong>：从头开始比，比到第一个不一样的地方为止，前面那截可以复用，后面全部重算。这条规则会反过来倒逼上下文的排列顺序——<strong>越稳定的内容越要往前放</strong>。整个 harness 的上下文设计因此变成一道排序题。这条线是 <a href="../deep-dives/q12-prompt-cache-engineering.html">q12 · prompt cache 工程</a> 的主线，本页只需要知道"还有第三种看法"。</p>
+
+  <div class="note">
+    <strong>证据边界。</strong>"前缀链"是<strong>面向客户端的契约描述</strong>。服务端内部真正的 token 序列<strong>不承诺</strong>可以由请求 JSON 的字段顺序逐一推导出来。所以上面这条链只能当作"缓存命中与否的心智模型"，不能当成"服务端内存里就是这么排的"。
+  </div>
+
+  <p>三种切法叠在一起，就是本章的招牌图：</p>
+
+  <figure>
+    <svg viewBox="0 0 780 400" role="img" aria-label="同一份请求的三种正交切法：语义类别、协议容器、缓存前缀链">
+      <defs>
+        <marker id="q9m2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <text class="lbl" x="102" y="28" text-anchor="middle">② 语义层：七八类</text>
+      <text class="lbl" x="390" y="28" text-anchor="middle">① 协议层：3 个容器</text>
+      <text class="lbl" x="667" y="28" text-anchor="middle">③ 缓存层：一条前缀链</text>
+
+      <rect class="box" x="15" y="55" width="175" height="26" rx="4"/>
+      <text class="cap" x="102" y="72" text-anchor="middle">工具 schema</text>
+      <rect class="box-cc" x="15" y="89" width="175" height="26" rx="4"/>
+      <text class="cap" x="102" y="106" text-anchor="middle">身份与全局规则</text>
+      <rect class="box-cc" x="15" y="123" width="175" height="26" rx="4"/>
+      <text class="cap" x="102" y="140" text-anchor="middle">环境 / cwd / git</text>
+      <rect class="box-hi" x="15" y="157" width="175" height="26" rx="4"/>
+      <text class="cap" x="102" y="174" text-anchor="middle">CLAUDE.md / memory</text>
+      <rect class="box" x="15" y="191" width="175" height="26" rx="4"/>
+      <text class="cap" x="102" y="208" text-anchor="middle">用户消息 U1 / U2</text>
+      <rect class="box" x="15" y="225" width="175" height="26" rx="4"/>
+      <text class="cap" x="102" y="242" text-anchor="middle">assistant 回答 A1 / A2</text>
+      <rect class="box" x="15" y="259" width="175" height="26" rx="4"/>
+      <text class="cap" x="102" y="276" text-anchor="middle">tool_use / tool_result</text>
+      <rect class="box" x="15" y="293" width="175" height="26" rx="4"/>
+      <text class="cap" x="102" y="310" text-anchor="middle">图片 / PDF</text>
+
+      <g class="arrow">
+        <path d="M192 68 L298 85" marker-end="url(#q9m2)"/>
+        <path d="M192 102 L298 168" marker-end="url(#q9m2)"/>
+        <path d="M192 136 L298 182" marker-end="url(#q9m2)"/>
+        <path d="M192 170 L298 258" marker-end="url(#q9m2)"/>
+        <path d="M192 204 L298 272" marker-end="url(#q9m2)"/>
+        <path d="M192 238 L298 288" marker-end="url(#q9m2)"/>
+        <path d="M192 272 L298 302" marker-end="url(#q9m2)"/>
+        <path d="M192 306 L298 316" marker-end="url(#q9m2)"/>
+      </g>
+
+      <rect class="box" x="300" y="60" width="180" height="52" rx="5"/>
+      <text class="lbl" x="390" y="84" text-anchor="middle">tools[ ]</text>
+      <text class="cap" x="390" y="101" text-anchor="middle">工具清单</text>
+
+      <rect class="box-cc" x="300" y="128" width="180" height="72" rx="5"/>
+      <text class="lbl-cc" x="390" y="158" text-anchor="middle">system[ ]</text>
+      <text class="cap" x="390" y="177" text-anchor="middle">可跨会话缓存的稳定前缀</text>
+
+      <rect class="box" x="300" y="216" width="180" height="120" rx="5"/>
+      <text class="lbl" x="390" y="244" text-anchor="middle">messages[ ]</text>
+      <text class="cap" x="390" y="264" text-anchor="middle">CLAUDE.md 在这里（第 0 条）</text>
+      <text class="cap" x="390" y="282" text-anchor="middle">tool_result 是这里的</text>
+      <text class="cap" x="390" y="298" text-anchor="middle">content block，不是顶层字段</text>
+      <text class="cap" x="390" y="322" text-anchor="middle">每轮变长的就是它</text>
+
+      <g class="arrow">
+        <path d="M484 190 L578 130" marker-end="url(#q9m2)"/>
+      </g>
+
+      <rect class="box" x="583" y="66" width="165" height="22" rx="3"/>
+      <text class="cap" x="665" y="81" text-anchor="middle">tools</text>
+      <rect class="box-cc" x="583" y="94" width="165" height="22" rx="3"/>
+      <text class="cap" x="665" y="109" text-anchor="middle">system</text>
+      <rect class="box-hi" x="583" y="122" width="165" height="22" rx="3"/>
+      <text class="cap" x="665" y="137" text-anchor="middle">messages[0] CLAUDE.md</text>
+      <rect class="box" x="583" y="150" width="165" height="22" rx="3"/>
+      <text class="cap" x="665" y="165" text-anchor="middle">messages[1] U1</text>
+      <rect class="box" x="583" y="178" width="165" height="22" rx="3"/>
+      <text class="cap" x="665" y="193" text-anchor="middle">messages[2] A1</text>
+      <rect class="box" x="583" y="206" width="165" height="22" rx="3"/>
+      <text class="cap" x="665" y="221" text-anchor="middle">messages[3] tool_result</text>
+      <rect class="box" x="583" y="234" width="165" height="22" rx="3"/>
+      <text class="cap" x="665" y="249" text-anchor="middle">messages[4] U2</text>
+      <text class="cap" x="665" y="274" text-anchor="middle">⋮</text>
+
+      <g class="arrow">
+        <path d="M570 70 L570 285" class="dashed" marker-end="url(#q9m2)"/>
+      </g>
+      <text class="cap" x="665" y="300" text-anchor="middle">严格前缀匹配的比对方向</text>
+      <text class="cap" x="665" y="318" text-anchor="middle">越靠前越该稳定</text>
+
+      <text class="cap" x="390" y="368" text-anchor="middle">同一份请求，三个抽象层次。问"到底有几块"之前，先问"你在看哪一层"。</text>
+    </svg>
+    <figcaption>本章招牌图。左：内容<strong>是什么</strong>（七八类）。中：它<strong>装进哪个字段</strong>（三个容器）。右：服务端<strong>怎么比对</strong>（一条扁平前缀链）。三层各自自洽，混着说必然打架。</figcaption>
+  </figure>
+
+  <h3>两家的形态差异：二级结构 vs 事件化扁平</h3>
+
+  <p>这个差异是理解后面一切的钥匙，值得单拎出来讲透。</p>
+
+  <p><strong>Anthropic 是二级结构</strong>：<code>message → content block</code>。工具调用和工具结果<strong>没有独立身份</strong>，必须包进 assistant / user 的消息壳里当 content block。这就是为什么工具结果要"假扮成一条 user 消息"——协议里根本没有第三种 role 可以放它。</p>
+
+  <p><strong>Responses 是事件化的扁平结构</strong>：<code>input[]</code> 里每个元素都是一等公民。</p>
+
+  <p>那 <code>ResponseItem</code> 是什么？<strong>说白了就是"这个数组里的元素，允许长成好几种完全不一样的样子"</strong>——有的是一条消息，有的是一次工具调用，有的是一份工具结果。它们挤在同一个数组里，靠<strong>每个元素自带的一个 <code>type</code> 字段</strong>来区分自己到底是哪一种。读的人先看 <code>type</code>，再决定按什么形状去解释剩下的字段。<em>（这种"一个位置能装好几种东西、另配一个标签说明装的是哪种"的结构，学名叫<strong>带标签的联合体</strong>；C 里用一个 <code>union</code> 加一个 <code>kind</code> 字段手搓出来的就是它。这个名字知道就行，不知道也不影响往下读。）</em></p>
+
+  <p>看一眼真实的 <code>input[]</code> 就全明白了：</p>
+
+  <pre><code>"input": [
+  { "type": "message",              "role": "developer", "content": "项目环境和指令……" },
+  { "type": "message",              "role": "user",      "content": "检查登录失败的问题" },
+  { "type": "function_call",        "name": "shell_command",
+                                    "arguments": "{\"command\":\"rg login src\"}",
+                                    "call_id": "call_01" },
+  { "type": "function_call_output", "call_id": "call_01",
+                                    "output": "src/auth/login.rs:..." },
+  { "type": "message",              "role": "assistant", "content": "问题出在 token 刷新逻辑。" }
+]</code></pre>
+
+  <p>注意第 3、4 条：<strong><code>function_call</code> 和 <code>function_call_output</code> 就是 <code>input[]</code> 里的独立元素，不用包进任何消息壳。</strong>此外 <code>reasoning</code>（模型的思考内容）、<code>image</code>、<code>compaction item</code>（一条"压缩条目"——所谓压缩，就是<strong>把一大截旧历史改写成一段摘要</strong>，下一节会把这个词彻底讲清，这里先照面认个脸）也都是平级的一等条目。</p>
+
+  <p>还多一个 role：Responses 有 <code>developer</code>，专门放"系统注入的、但不是最高层指令"的东西。ClaudeCode 没有这一格，只能靠 <code>&lt;system-reminder&gt;</code> 文本约定 + <code>isMeta</code> 布尔标记来凑。<strong>协议少一层，harness 就要多写代码去补。</strong></p>
+
+  <div class="note">
+    <strong><code>isMeta</code> 是什么？</strong>本页后面还会再见到它一次，先把它定义死。<br><br>
+    它是 ClaudeCode <strong>自己的消息对象上多加的一个布尔字段</strong>——注意，<strong>不是 Anthropic 协议里的字段</strong>，而是 harness 内部的记账：
+    <pre><code>export type MessageBase = {
+  uuid?: string
+  parentUuid?: string
+  isMeta?: boolean          // ← 就是它
+  ...
+}</code></pre>
+    <span class="src">claudecode-src/src/types/message.ts:6-16</span>
+    <strong>先说清那几个问号。</strong>TS 里<strong>字段名后面紧跟一个 <code>?</code>，意思是"这个字段可以没有"</strong>——也就是<strong>可选字段</strong>：<code>isMeta?: boolean</code> 读作"要么有一个布尔值 <code>isMeta</code>，要么这条消息上压根没有这个键"。所以上面三个字段全是可选的：一条消息可以不带 <code>uuid</code>、不带 <code>parentUuid</code>、不带 <code>isMeta</code>，照样是合法的 <code>MessageBase</code>。<strong>本页后面还会看到问号出现在别的位置（函数参数后、方法调用中间），那是另外的含义，到时候会单独讲——先把"字段名后的 <code>?</code> = 可有可无"这一条记住。</strong><br><br>
+    <strong>谁会打上这个标记？</strong>凡是<strong>程序自己伪造出来、塞进 <code>messages[]</code> 的 user 消息</strong>：CLAUDE.md 的注入、各种 <code>&lt;system-reminder&gt;</code> 提示、工具附带的元信息……都带 <code>isMeta: true</code>。真正由人敲键盘打进来的那句话，不带。<br><br>
+    <strong>谁在检查它、检查了之后怎样？</strong>源码里的注释一句话说透了它的用途：<em>"hidden in the transcript UI but visible to the model"</em><span class="src">claudecode-src/src/types/textInputTypes.ts:330-334</span>——<strong>终端界面渲染时把它跳过（用户不会看到一堆自己没说过的话），但它照常发给模型。</strong>此外，凡是要在历史里"找一条真正的用户消息"的地方都会拿它做过滤，比如找本次会话第一条真实提问<span class="src">claudecode-src/src/screens/REPL.tsx:2717</span>、决定哪些消息需要回执<span class="src">claudecode-src/src/QueryEngine.ts:466-471</span>。<br><br>
+    一句话：<strong><code>isMeta</code> 就是"这条 user 消息其实是程序假扮的"这个事实的标记。</strong>Responses 用一个专门的 <code>developer</code> role 表达同一件事，ClaudeCode 只能自己加一个字段来记。
+  </div>
+
+  <p>把这三种切法分清之后，才能正式问那个真正的问题：这份东西<strong>是怎么一轮一轮长出来的</strong>。</p>
+
+  <h2>三、两种"轮"——本章最重要的一组概念</h2>
+
+  <p>"多轮会话"这个词里的"轮"，指的其实是两个完全不同的东西。分不清它俩，后面所有的数字都对不上。</p>
+
+  <h3>大轮次：人按一次回车</h3>
+
+  <pre><code>U1 → A1 → U2 → A2 → U3 → ...</code></pre>
+
+  <p>这是从<strong>用户视角</strong>看到的对话。你说一句，它答一句。20 轮对话，就是你敲了 20 次回车。</p>
+
+  <h3>小轮次：一次任务内部的工具循环</h3>
+
+  <p>但你只说了一句<strong>"修复这个登录问题并运行测试"</strong>——从这一句回车开始，到 agent 给出最终答复为止，harness 在背后可能已经调了 <strong>5 次 API</strong>：</p>
+
+  <pre><code>API #1:  [S][T] U1
+         → assistant: tool_use(Read)          ← 模型只是"想读"，harness 才去真读
+
+API #2:  [S][T] U1, A(tool_use Read), U(tool_result)
+         → assistant: tool_use(Grep)
+
+API #3:  [S][T] 前面全部 + U(tool_result Grep)
+         → assistant: tool_use(Edit)
+
+API #4:  [S][T] 前面全部 + U(tool_result Edit)
+         → assistant: tool_use(Bash "npm test")
+
+API #5:  [S][T] 前面全部 + U(tool_result Bash)
+         → assistant: "修好了，测试全过。"      ← 没有 tool_use 了，本轮结束</code></pre>
+
+  <p>每一次 <code>tool_use</code> 回来，harness 就在本地执行工具，把结果包成一条 <code>role: "user"</code> 消息塞回数组，然后<strong>把整个数组重新发一遍</strong>。所以：</p>
+
+  <div class="key">
+    <span class="l">关键推论</span>
+    <strong>上下文增长的主力，往往不是用户多说了几句，而是一次任务内部的工具循环。</strong>一个 <code>Bash("npm test")</code> 可能一口气吐回 30,000 token 的日志——那相当于用户敲几百次回车才能打出来的量。所以后面那些"压缩上下文"的机制（<a href="../deep-dives/q11-context-recycling.html">q11</a>），瞄准的几乎全是<strong>工具结果</strong>，而不是用户消息。
+  </div>
+
+  <div class="note">
+    <strong>"压缩 / compact"到底把上下文怎么了？——这个词从这里开始本页反复出现（"压缩边界""compact 之后模型忘了细节""autocompact"），现在就把它定死，别让你一路靠上下文猜。</strong><br><br>
+    <strong>压缩不是"把旧消息删掉了事"，而是"把旧消息改写成一段摘要"。</strong>具体做法朴素得有点意外：harness 把前面那几十条历史（尤其是那些动辄上万 token 的工具输出）<strong>专门发给模型读一遍</strong>，让它写出一段"到目前为止发生了什么、结论是什么、还剩什么没做"的摘要；然后<strong>用这一段摘要，顶替掉原来那几十条消息</strong>。同一段事实，从几万 token 变成几百 token——<strong>细节没了，主干还在。</strong><br><br>
+    跟着这个定义，有两件事本页后面一直在用：
+    <ul>
+      <li><strong>被顶替掉的只是"发出去的那一份"。</strong>原始消息在本地内存数组和磁盘文件里<strong>一条都没少</strong>（第四节会看到）。压缩只作用于每一轮现造出来的那份请求。所以才有那句常听到的话：<strong>"compact 之后模型忘了细节，但你翻本地记录还能找到"</strong>——事实源没丢，只是模型看不见了。</li>
+      <li><strong>摘要落地的那个位置，叫"压缩边界"（compact boundary）。</strong>此后每次构造请求，harness 都从这个边界处把历史切一刀，<strong>只取边界之后的那一截</strong>。第四节那个名字长长的 <code>getMessagesAfterCompactBoundary</code>，干的就是这一刀。</li>
+    </ul>
+    压缩其实分好几档轻重（"整段重写成一个摘要"只是最重的那一档；还有更轻的，比如只把旧工具结果的正文掏空、只把中间某一段折叠成摘要而原文照留）。<strong>完整的五级机制是 <a href="../deep-dives/q11-context-recycling.html">q11 · 上下文五级回收</a> 的整章内容，本页不展开</strong>——本页只需要你带着这一句往下读：<strong>压缩 = 把一截历史改写成摘要，且只改发出去的那一份。</strong>
+  </div>
+
+  <h3>Codex 的三层命名更清楚——建议全站统一用它</h3>
+
+  <pre><code>Thread                    ← 一个可恢复的长会话（有 thread id / rollout 文件 / SQLite 行）
+└── User Turn             ← 用户按一次回车提交的一个任务
+    └── Sampling Request  ← 一次真正打到 Responses API 的调用
+        └── Sampling Request
+        └── ...</code></pre>
+
+  <p>这套命名不是我编的，它就写在 <code>run_turn</code> 的文档注释里：</p>
+
+  <pre><code>/// the model replies with either:
+///
+/// - requested function calls
+/// - an assistant message
+///
+/// While it is possible for the model to return multiple of these items in a
+/// single sampling request, in practice, we generally one item per sampling request:
+///
+/// - If the model requests a function call, we execute it and send the output
+///   back to the model in the next sampling request.
+/// - If the model sends only an assistant message, we record it in the
+///   conversation history and consider the turn complete.
+pub(crate) async fn run_turn(...)</code></pre>
+  <span class="src">codex-rs/core/src/session/turn.rs:130-143</span>
+
+  <p>翻成大白话：<strong>模型只要还在要求调工具，这个 turn 就没完；直到它只吐纯文本，turn 才算结束。</strong>（"什么时候跳出这个循环"是 <a href="../deep-dives/q5-loop-termination.html">q5</a> 的题目。）</p>
+
+  <div class="note">
+    <strong>一个容易踩的坑：ClaudeCode 代码里的 <code>turn</code> 指的是小轮次。</strong><br><br>
+    <code>query.ts</code> 每递归一次（也就是每打一次 API），就有 <code>const nextTurnCount = turnCount + 1</code><span class="src">claudecode-src/src/query.ts:1679</span>，然后把 <code>turnCount: nextTurnCount</code> 传给下一层递归<span class="src">claudecode-src/src/query.ts:1716</span>。<br><br>
+    所以配置里那个 <code>maxTurns</code> 限的是<strong>工具循环能跑多少圈</strong>，<strong>不是</strong>"用户能说几句话"。看到 <code>turn</code> 这个词，先确认它是哪一种。
+  </div>
+
+  <figure>
+    <svg viewBox="0 0 760 300" role="img" aria-label="用户大轮次与内部采样小轮次的时序对照">
+      <defs>
+        <marker id="q9m3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <text class="lbl" x="30" y="22">上层：用户看到的大轮次（User Turn）</text>
+
+      <g class="arrow">
+        <path d="M30 62 L740 62" marker-end="url(#q9m3)"/>
+      </g>
+      <rect class="box-hi" x="52" y="48" width="46" height="26" rx="4"/>
+      <text class="cap" x="75" y="66" text-anchor="middle">U1</text>
+      <rect class="box" x="252" y="48" width="46" height="26" rx="4"/>
+      <text class="cap" x="275" y="66" text-anchor="middle">A1</text>
+      <rect class="box" x="392" y="48" width="46" height="26" rx="4"/>
+      <text class="cap" x="415" y="66" text-anchor="middle">U2</text>
+      <rect class="box" x="562" y="48" width="46" height="26" rx="4"/>
+      <text class="cap" x="585" y="66" text-anchor="middle">A2</text>
+      <text class="cap" x="700" y="80" text-anchor="middle">时间 →</text>
+
+      <rect class="arrow dashed" x="44" y="38" width="262" height="46" rx="6"/>
+      <text class="lbl-hi" x="175" y="104" text-anchor="middle">一个 User Turn（用户按一次回车）</text>
+
+      <g class="arrow">
+        <path d="M60 112 L40 148" class="dashed"/>
+        <path d="M295 112 L718 148" class="dashed"/>
+      </g>
+
+      <text class="lbl" x="30" y="176">下层：把这一个 User Turn 展开 —— 5 次 Sampling Request</text>
+
+      <rect class="box-cc" x="34" y="192" width="128" height="40" rx="4"/>
+      <text class="cap" x="98" y="209" text-anchor="middle">Sampling #1</text>
+      <text class="cap" x="98" y="225" text-anchor="middle">→ tool_use(Read)</text>
+
+      <rect class="box-cc" x="172" y="192" width="128" height="40" rx="4"/>
+      <text class="cap" x="236" y="209" text-anchor="middle">Sampling #2</text>
+      <text class="cap" x="236" y="225" text-anchor="middle">→ tool_use(Grep)</text>
+
+      <rect class="box-cc" x="310" y="192" width="128" height="40" rx="4"/>
+      <text class="cap" x="374" y="209" text-anchor="middle">Sampling #3</text>
+      <text class="cap" x="374" y="225" text-anchor="middle">→ tool_use(Edit)</text>
+
+      <rect class="box-cc" x="448" y="192" width="128" height="40" rx="4"/>
+      <text class="cap" x="512" y="209" text-anchor="middle">Sampling #4</text>
+      <text class="cap" x="512" y="225" text-anchor="middle">→ tool_use(Bash)</text>
+
+      <rect class="box-hi" x="586" y="192" width="132" height="40" rx="4"/>
+      <text class="cap" x="652" y="209" text-anchor="middle">Sampling #5</text>
+      <text class="cap" x="652" y="225" text-anchor="middle">→ 纯文本，收工</text>
+
+      <g class="arrow">
+        <path d="M164 212 L170 212" marker-end="url(#q9m3)"/>
+        <path d="M302 212 L308 212" marker-end="url(#q9m3)"/>
+        <path d="M440 212 L446 212" marker-end="url(#q9m3)"/>
+        <path d="M578 212 L584 212" marker-end="url(#q9m3)"/>
+      </g>
+
+      <text class="cap" x="376" y="256" text-anchor="middle">每一格之间，harness 在本地跑工具、把结果塞回 messages[]，然后整个数组重发</text>
+      <text class="cap" x="376" y="282" text-anchor="middle">用户以为聊了 1 轮，实际打了 5 次 API —— 上下文就是在这一层胖起来的</text>
+    </svg>
+    <figcaption>两种"轮"。上面稀疏，下面密集。ClaudeCode 源码里的 <code>turnCount</code> 数的是<strong>下面这一排</strong>。</figcaption>
+  </figure>
+
+  <h2>四、这些消息到底存在哪</h2>
+
+  <h3><span class="tag tag-cc">ClaudeCode</span>：两份状态</h3>
+
+  <p><strong>内存里</strong>，会话就是一个普通数组，挂在 <strong>REPL</strong> 界面的 state（界面状态）上。<em>REPL 是 read-eval-print loop 的缩写，指的就是"你在终端里敲一句、它答一句、然后接着等你敲下一句"的那种交互式命令行界面——ClaudeCode 的整个终端界面本身就是一个 REPL。</em></p>
+
+  <pre><code>const [messages, rawSetMessages] = useState&lt;MessageType[]&gt;(initialMessages ?? []);</code></pre>
+  <span class="src">claudecode-src/src/screens/REPL.tsx:1214</span>
+
+  <p><strong>这一行在干什么</strong>（几个 TS / React 的写法一次讲清）：<code>useState</code> 是界面框架 React 里"申请一块界面状态"的函数，它一次返回两样东西——<strong>当前的值</strong>和<strong>一个用来改这个值的函数</strong>。等号左边的 <code>const [messages, rawSetMessages] = ...</code> 不是在声明数组，而是"数组解构"：把返回的那两样东西按顺序取出来，分别取名叫 <code>messages</code> 和 <code>rawSetMessages</code>。尖括号里的 <code>&lt;MessageType[]&gt;</code> 是给编译器的类型标注，说明"这块状态里装的是 MessageType 的数组"。<code>initialMessages ?? []</code> 中的 <code>??</code> 读作"左边要是空（null/undefined）就用右边"，也就是"没传初始消息就从空数组开始"。<br><br>
+  一句话：<strong>会话历史在内存里就是一个普通数组，挂在界面组件的状态上。</strong></p>
+
+  <p>请注意这里的形态：它是<strong>一条按时间排序、每条带 role 的消息流</strong>——<strong>不是</strong>分开的 <code>userPrompts[]</code> + <code>toolResults[]</code> 两个数组。用户的提问、模型的回答、工具的输出，全都平等地按发生顺序排在同一个数组里：</p>
+
+  <pre><code>messages = [
+  UserPrompt1,
+  AssistantResponse1,
+
+  UserPrompt2,
+  AssistantToolUse2,     // 模型说"我想调 Read"
+  UserToolResult2,       // 程序假扮 user，把 Read 的结果递回去
+  AssistantResponse2,
+
+  UserPrompt3,
+  ...
+]</code></pre>
+
+  <p><strong>磁盘上</strong>，同一份东西被增量追加进一个 JSONL（每行一个 JSON 对象）文件：</p>
+
+  <pre><code>export function getProjectsDir(): string {
+  return join(getClaudeConfigHomeDir(), 'projects')
+}
+
+export function getTranscriptPath(): string {
+  const projectDir = getSessionProjectDir() ?? getProjectDir(getOriginalCwd())
+  return join(projectDir, `${getSessionId()}.jsonl`)
+}</code></pre>
+  <span class="src">claudecode-src/src/utils/sessionStorage.ts:198-205</span>
+
+  <p>也就是 <code>~/.claude/projects/&lt;编码过的项目路径&gt;/&lt;session-id&gt;.jsonl</code>。每行带 <code>uuid</code> / <code>parentUuid</code> / <code>sessionId</code> / <code>cwd</code> / <code>gitBranch</code> 等元数据——<code>parentUuid</code> 让这份 transcript 实际上是一棵<strong>树</strong>而不是一条线，这就是"会话分叉"能实现的底层原因。</p>
+
+  <p>顺手一个能说明规模的常量，就在同一个文件里：</p>
+
+  <pre><code>// 50 MB — session JSONL can grow to multiple GB (inc-3930). Callers that
+// read the raw transcript must bail out above this threshold to avoid OOM.
+export const MAX_TRANSCRIPT_READ_BYTES = 50 * 1024 * 1024</code></pre>
+  <span class="src">claudecode-src/src/utils/sessionStorage.ts:227-229</span>
+
+  <p><strong>会话 JSONL 能长到好几个 GB</strong>，大到一次性读进内存就会 <strong>OOM</strong>——out of memory，内存耗尽：进程要的内存系统给不出来，于是它被当场杀掉。所以凡是要读这个文件的地方，都必须在 50MB 处直接放弃。这个常量很好地说明了"本地增量"和"网络全量"之间的鸿沟有多大——<strong>磁盘上那几个 GB，绝不可能每次都发出去。</strong>发出去的只是"当前有效上下文"这一小截。</p>
+
+  <h3>那"当前有效上下文"是怎么从这一大坨里切出来的</h3>
+
+  <p>每次要发请求，<code>query.ts</code> 的第一件事就是切：</p>
+
+  <pre><code>let messagesForQuery = [...getMessagesAfterCompactBoundary(messages)]</code></pre>
+  <span class="src">claudecode-src/src/query.ts:365</span>
+
+  <p>方括号里那三个点（<code>...</code>）在 JS/TS 里叫<strong>展开</strong>：把右边那个数组里的元素<strong>一个个倒进一个新数组</strong>。所以这一行拿到的是一份<strong>新的、可以随便改的副本</strong>，后面那一整条压缩流水线才能对它又切又洗，而不会污染原来那个挂在界面状态上的 <code>messages</code>。（Python 里的 <code>new = [*old]</code> 是一回事。）</p>
+
+  <pre><code>export function getMessagesAfterCompactBoundary&lt;T extends Message | NormalizedMessage&gt;(
+  messages: T[],
+  options?: { includeSnipped?: boolean },
+): T[] {
+  const boundaryIndex = findLastCompactBoundaryIndex(messages)
+  const sliced = boundaryIndex === -1 ? messages : messages.slice(boundaryIndex)
+  ...
+}</code></pre>
+  <span class="src">claudecode-src/src/utils/messages.ts:4643-4656</span>
+
+  <p><strong>先把函数签名里那堆符号拆开。</strong>它们全是给编译器看的<strong>类型标注</strong>，一点运行时行为都不影响——一个一个看，一次只看一个：</p>
+
+  <ul>
+    <li>那对尖括号 <code>&lt;T ...&gt;</code> 是<strong>泛型</strong>：这个函数<strong>不写死</strong>自己只处理哪一种消息，而是先给"待定的那个类型"起个代号叫 <code>T</code>。谁来调用、传进来的是什么类型，<code>T</code> 当场就变成什么类型。</li>
+    <li>竖线 <code>|</code> 读作"<strong>或</strong>"：<code>Message | NormalizedMessage</code> 就是"这两种类型里的任意一种"。</li>
+    <li><code>extends</code> 在这里<strong>不是继承</strong>，是给泛型加的<strong>约束</strong>：<code>T extends Message | NormalizedMessage</code> 读作"<code>T</code> 只能是这两种之一，别的类型不许传进来"。</li>
+    <li>参数写的是 <code>messages: T[]</code>（一个 <code>T</code> 的数组），返回值也写着 <code>T[]</code>。一进一出用的是<strong>同一个</strong> <code>T</code>，这就钉死了一件事：<strong>传进去什么类型的消息，切完出来还是什么类型</strong>，中途不会被悄悄换成别的。</li>
+    <li><code>options?</code> 后面那个<strong>问号</strong>，跟第二节 <code>isMeta?: boolean</code> 里那个是<strong>同一个东西</strong>——名字后面跟问号 = <strong>可有可无</strong>。只不过这次它跟在<strong>参数名</strong>后面，所以读作"<strong>这个参数可以不传</strong>"（不传就当没有这份 options）。里面的 <code>includeSnipped?: boolean</code> 又回到字段的位置，还是"可选字段"。</li>
+  </ul>
+
+  <p><strong>这段在干什么</strong>：从后往前找最近一个"压缩边界"标记，从那儿把数组切一刀，只取后半截。<em>（压缩边界就是第三节说的那个位置：一截老历史被改写成摘要之后，摘要落地的地方。）</em>边界之前的老历史<strong>仍然躺在本地数组和磁盘 JSONL 里</strong>——它们只是不再进入请求了。</p>
+
+  <p>这就把两个概念干净地分开了：</p>
+
+  <div class="tw">
+  <table>
+    <thead><tr><th>概念</th><th>是什么</th><th>会不会变小</th></tr></thead>
+    <tbody>
+      <tr><td><strong>本地 transcript</strong></td><td>会话从头到尾的全部事实，磁盘 JSONL + 内存数组</td><td>只增不减（能到 GB 级）</td></tr>
+      <tr><td><strong>活动上下文</strong>（active context）</td><td>最近一个 compact boundary 之后、且经过预算/压缩处理的那一截</td><td>会被压缩机制反复砍小</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p><strong>发给模型的永远只是后者。</strong>这也是为什么"compact 之后模型忘了细节，但你翻 JSONL 还能找到"——本地事实源没丢，只是模型看不见了。</p>
+
+  <h3><span class="tag tag-cx">Codex</span>：四层存储（这是本站第一次系统讲）</h3>
+
+  <p>Codex 把状态摊得更开，一共四层，各司其职。搞混它们是读 Codex 源码最容易犯的错。</p>
+
+  <figure>
+    <svg viewBox="0 0 760 330" role="img" aria-label="Codex 的四层状态存储">
+      <defs>
+        <marker id="q9m4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <rect class="box-cx" x="270" y="30" width="230" height="62" rx="6"/>
+      <text class="lbl-cx" x="385" y="55" text-anchor="middle">内存 · ContextManager</text>
+      <text class="cap" x="385" y="73" text-anchor="middle">items: Vec&lt;ResponseItem&gt;</text>
+      <text class="cap" x="385" y="87" text-anchor="middle">下一次 sampling 要看到的活动上下文</text>
+
+      <g class="arrow">
+        <path d="M300 94 L155 165" marker-end="url(#q9m4)"/>
+        <path d="M385 94 L385 165" marker-end="url(#q9m4)" stroke-width="2.4"/>
+        <path d="M470 94 L620 165" marker-end="url(#q9m4)"/>
+      </g>
+
+      <rect class="box" x="30" y="170" width="220" height="70" rx="6"/>
+      <text class="lbl" x="140" y="192" text-anchor="middle">SQLite · threads 表</text>
+      <text class="cap" x="140" y="211" text-anchor="middle">索引 / 元数据 / 分页 / 搜索</text>
+      <text class="cap" x="140" y="228" text-anchor="middle">存的是 rollout_path，不是消息</text>
+
+      <rect class="box-hi" x="275" y="170" width="220" height="70" rx="6"/>
+      <text class="lbl-hi" x="385" y="192" text-anchor="middle">rollout JSONL</text>
+      <text class="cap" x="385" y="211" text-anchor="middle">~/.codex/sessions/YYYY/MM/DD/</text>
+      <text class="cap" x="385" y="228" text-anchor="middle">rollout-&lt;ts&gt;-&lt;thread-uuid&gt;.jsonl</text>
+
+      <rect class="box" x="520" y="170" width="215" height="70" rx="6"/>
+      <text class="lbl" x="627" y="192" text-anchor="middle">~/.codex/history.jsonl</text>
+      <text class="cap" x="627" y="211" text-anchor="middle">只是"终端历史命令召回"</text>
+      <text class="cap" x="627" y="228" text-anchor="middle">不是 transcript</text>
+
+      <g class="arrow">
+        <path d="M250 218 L270 218" class="dashed" marker-end="url(#q9m4)"/>
+      </g>
+
+      <text class="lbl-hi" x="385" y="264" text-anchor="middle">← 事件真相源（thread 恢复靠它）</text>
+      <text class="cap" x="140" y="264" text-anchor="middle">rollout_path 指针 →</text>
+
+      <text class="cap" x="385" y="300" text-anchor="middle">粗箭头 = 真相源。SQLite 只是一张指路的索引表，它<tspan class="lbl-hi">不是</tspan>消息的唯一真相源。</text>
+    </svg>
+    <figcaption>Codex 四层状态。最常见的误解是"消息存在 SQLite 里"——不对，SQLite 里存的是<strong>指向 JSONL 的路径</strong>。</figcaption>
+  </figure>
+
+  <h4>1. 内存：<code>ContextManager</code>（顺手纠正一个流传的错名）</h4>
+
+  <p>当前 thread 的活动上下文在内存里，类型叫 <code>ContextManager</code>：</p>
+
+  <pre><code>/// Transcript of thread history
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ContextManager {
+    /// The oldest items are at the beginning of the vector.
+    items: Vec&lt;ResponseItem&gt;,
+    /// Bumped whenever history is rewritten, such as compaction or rollback.
+    history_version: u64,
+    token_info: Option&lt;TokenUsageInfo&gt;,
+    ...
+}</code></pre>
+  <span class="src">codex-src/codex-rs/core/src/context_manager/history.rs:36-57</span>
+
+  <p><strong>这段在干什么</strong>：定义一个装会话历史的结构体（<code>struct</code>，跟 C 里的结构体是一回事：把几个字段捆成一个类型）。它总共就三样东西——<code>items</code> 是<strong>按时间从旧到新排的条目数组</strong>，也就是历史本身；<code>history_version</code> 是一个整数版本号，<strong>每次历史被整段重写（压缩、回滚）就加一</strong>，别处靠它判断"我手里这份是不是已经过期了"；<code>token_info</code> 记着当前烧了多少 token，是"要么有、要么没有"的 <code>Option</code>。<em>（上面那行 <code>#[derive(...)]</code> 是让编译器自动生成几个常规能力，比如"能打印出来看"、"能复制一份"；<code>pub(crate)</code> 是可见性修饰，意思是"本模块内部可见，不对外暴露"。都跟本页逻辑无关，扫一眼跳过就行。）</em></p>
+
+  <div class="note">
+    <strong>纠正：不叫 <code>ConversationHistory</code>。</strong>网上不少分析（包括本站这一章所依据的原始对话记录）把这个类型写成 <code>ConversationHistory&lt;ResponseItem&gt;</code>。本地源码里它叫 <strong><code>ContextManager</code></strong>，里面是一个朴素的 <code>items: Vec&lt;ResponseItem&gt;</code>。<br><br>
+    <code>ConversationHistory</code> 这个名字<strong>确实存在</strong>，但它指的是另一样东西——是交给<strong>扩展/插件</strong>用的一份<strong>只读快照</strong>：一个纯粹用来"装着数据递出门"的结构体，本身不带任何逻辑，拿到的人只能看，改它也影响不到内核里的真身。（这类"只用于传数据、没有行为"的结构体，在后端设计里习惯叫 <strong>DTO</strong>，data transfer object，数据传输对象。）<code>codex_extension_api::ConversationHistory</code> 的构造方式是 <code>ConversationHistory::new(session.clone_history().await.into_raw_items())</code><span class="src">codex-rs/core/src/tools/handlers/extension_tools.rs:116</span>——注意那个 <code>clone_history()</code>：<strong>先复印，再递出去。</strong><br><br>
+    <strong>一个是内核的可变真身，一个是递给外人的只读复印件。</strong>别搞混。
+  </div>
+
+  <p>每次要采样，都从这里现造一份 <code>Vec&lt;ResponseItem&gt;</code>：</p>
+
+  <pre><code>// Construct the input that we will send to the model.
+let sampling_request_input: Vec&lt;ResponseItem&gt; = async {
+    sess.clone_history()
+        .await
+        .for_prompt(&amp;turn_context.model_info.input_modalities)
+}
+.instrument(trace_span!("run_turn.prepare_sampling_request_input"))
+.await;</code></pre>
+  <span class="src">codex-src/codex-rs/core/src/session/turn.rs:271-278</span>
+
+  <p><strong>末尾那两行别跳过，不然这段代码看着像是缺了一半。</strong>拆开看：</p>
+
+  <ul>
+    <li><code>async { ... }</code> 这个块<strong>本身不会执行任何东西</strong>。它只是<strong>造出一张"回头会有结果"的凭据</strong>——写完这一句，里面的 <code>clone_history()</code> 一次都还没跑。（TS 里的 <code>Promise</code> 是同一个思路：函数返回给你的不是结果，是一张将来能兑现结果的票。）</li>
+    <li>中间那行 <code>.instrument(trace_span!(...))</code> 跟本页逻辑<strong>毫无关系</strong>：它只是给这段活挂一个性能追踪的标签，好在日志里看到"准备输入这一步花了多久"。扫一眼跳过就行。</li>
+    <li><strong>最后那个 <code>.await</code> 才是真正把票兑现的动作</strong>：等这段活跑完，把里面算出来的东西取出来。所以等号左边拿到的确实是一个实打实的 <code>Vec&lt;ResponseItem&gt;</code>，而不是一张票。<strong>少了这个 <code>.await</code>，类型就对不上、编译不过</strong>——它不是可有可无的。</li>
+  </ul>
+
+  <p>（块里那个 <code>.await</code> 是另一回事：<code>clone_history()</code> 自己也是个慢活，得先等它把历史复印完，才好接着调 <code>for_prompt()</code>。）</p>
+
+  <p><code>for_prompt()</code> 的文档注释说清了它在出门前干的活：</p>
+
+  <pre><code>/// Returns the history prepared for sending to the model. This applies a proper
+/// normalization and drops un-suited items. When `input_modalities` does not
+/// include `InputModality::Image`, images are stripped from messages and tool
+/// outputs.
+pub(crate) fn for_prompt(mut self, input_modalities: &amp;[InputModality]) -&gt; Vec&lt;ResponseItem&gt; {
+    self.normalize_history(input_modalities);
+    self.items
+}</code></pre>
+  <span class="src">codex-src/codex-rs/core/src/context_manager/history.rs:137-144</span>
+
+  <p><strong>这段在干什么</strong>：正规化历史、丢掉不适合发出去的条目；如果当前模型不支持读图，就把消息和工具输出里的图片全部剥掉。这跟 ClaudeCode 出门前的那几道清洗（<code>normalizeMessagesForAPI</code> / <code>ensureToolResultPairing</code> / <code>stripExcessMediaItems</code><span class="src">claudecode-src/src/services/api/claude.ts:1266-1312</span>）是同一类脏活——<strong>两家都不会把内部历史原样发出去。</strong></p>
+
+  <h4>2. rollout JSONL：完整 thread 的事件真相源</h4>
+
+  <pre><code>//! Persist Codex session rollouts (.jsonl) so sessions can be replayed or inspected later.</code></pre>
+  <span class="src">codex-src/codex-rs/rollout/src/recorder.rs:1</span>
+
+  <p>路径是按日期分层的：</p>
+
+  <pre><code>// Resolve ~/.codex/sessions/YYYY/MM/DD path.
+let mut dir = config.codex_home().to_path_buf();
+dir.push(SESSIONS_SUBDIR);                          // "sessions"
+dir.push(timestamp.year().to_string());
+dir.push(format!("{:02}", u8::from(timestamp.month())));
+dir.push(format!("{:02}", timestamp.day()));
+...
+let filename = format!("rollout-{date_str}-{conversation_id}.jsonl");</code></pre>
+  <span class="src">codex-src/codex-rs/rollout/src/recorder.rs:1509-1526 · SESSIONS_SUBDIR 定义在 rollout/src/lib.rs:23</span>
+
+  <p>里面按发生顺序记录 session 元数据、用户消息、模型响应条目、function call、function output、token usage、compaction、turn 生命周期事件……<strong>要恢复一个完整 thread，靠的是它。</strong></p>
+
+  <h4>3. SQLite：线程索引，不是消息仓库</h4>
+
+  <p>这是最容易误解的一层。直接看建表语句的原文——它躺在一个<strong>迁移文件</strong>（migration）里。<em>迁移文件就是一段带编号、按顺序执行的 SQL：<code>0001</code> 建表、<code>0002</code> 加一列、<code>0003</code> 再加一张表……程序启动时挨个跑一遍，就能把一个旧版本的数据库结构升到当前版本。所以想知道"这张表设计成什么样"，读迁移文件就够了。</em></p>
+
+  <pre><code>CREATE TABLE threads (
+    id TEXT PRIMARY KEY,
+    rollout_path TEXT NOT NULL,      -- ← 关键：指向那个 JSONL 文件
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    model_provider TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    title TEXT NOT NULL,
+    sandbox_policy TEXT NOT NULL,
+    approval_mode TEXT NOT NULL,
+    tokens_used INTEGER NOT NULL DEFAULT 0,
+    has_user_event INTEGER NOT NULL DEFAULT 0,
+    archived INTEGER NOT NULL DEFAULT 0,
+    archived_at INTEGER,
+    git_sha TEXT,
+    git_branch TEXT,
+    git_origin_url TEXT
+);</code></pre>
+  <span class="src">codex-src/codex-rs/state/migrations/0001_threads.sql:1-18</span>
+
+  <p><strong>整张表里没有一个字段装消息。</strong>它装的是"这个 thread 叫什么、在哪个目录跑的、用的什么 provider、烧了多少 token、归档没有"，以及最重要的 <code>rollout_path</code>——<strong>一个指向 JSONL 文件的指针</strong>。</p>
+
+  <p>所以正确的心智模型是：</p>
+
+  <pre><code>SQLite（threads 表）
+  └── 元数据 / 索引 / 分页 / 搜索
+        └── rollout_path ──────► rollout JSONL（完整事件流）</code></pre>
+
+  <p>本地这个目录下现在有 <strong>40 个迁移文件</strong>（<code>0001_threads.sql</code> … <code>0040_threads_history_mode.sql</code>），后续迁移不断往 <code>threads</code> 上加列（<code>cli_version</code> / <code>first_user_message</code> / <code>agent_nickname</code> / <code>model_reasoning_effort</code> / <code>preview</code> / <code>recency_at</code> / <code>history_mode</code>…），也加了别的表（<code>thread_dynamic_tools</code> / <code>agent_jobs</code> / <code>thread_spawn_edges</code>…）。<strong>但没有一个是"消息表"。</strong>这条设计线从第一天就没变过。</p>
+
+  <div class="note">
+    <strong>证据边界。</strong>SQLite 的文件名带版本号（形如 <code>state_&lt;version&gt;.sqlite</code>），这属于<strong>实现细节</strong>，会随 Codex 升级变化，别把它当稳定契约。
+  </div>
+
+  <h4>4. <code>~/.codex/history.jsonl</code>：只是命令召回</h4>
+
+  <pre><code>//! Persistence layer for the global, append-only *message history* file.
+//!
+//! The history is stored at `~/.codex/history.jsonl` with **one JSON object per
+//! line** ... Each record has the following schema:
+//!
+//! {"session_id":"&lt;uuid&gt;","ts":&lt;unix_seconds&gt;,"text":"&lt;message&gt;"}</code></pre>
+  <span class="src">codex-src/codex-rs/message-history/src/lib.rs:1-9 · 文件名常量在 :46</span>
+
+  <p>三个字段：会话 id、时间戳、用户打的字。<strong>没有模型响应，没有工具调用链。</strong>它就是终端里按上箭头翻历史命令的那个东西，跟 transcript 完全是两码事。</p>
+
+  <p>这个文件的写入还有个讲究，值得展开——因为它要解决一个很实在的问题：<strong>可能有好几个 Codex 进程同时开着</strong>，都往这同一个文件追加行。要是两个进程各写了半行，内容就会互相穿插，落盘变成一行"你中有我"的坏 JSON。Codex 的对策分三步：</p>
+
+  <ul>
+    <li>整行内容<strong>先在内存里拼好</strong>，再用<strong>一次</strong>系统调用（<code>write(2)</code>）整段写出去——不分成好几次写。</li>
+    <li>文件以<strong>追加模式</strong>打开（<code>O_APPEND</code>：每次写之前，由内核自动把写入位置定位到当前文件末尾，多个进程之间不会互相覆盖）。</li>
+    <li>剩下的交给操作系统的一条保证。<strong>POSIX</strong> 是 Unix 类系统的行为标准（Linux、macOS 都遵守它），它规定：以追加模式打开的文件，<strong>单次写入只要不超过 <code>PIPE_BUF</code> 这个上限（Linux 上是 4096 字节），这次写就是原子的</strong>——要么整段进去，要么完全不进去，绝不会被别的进程的写从中间切开。</li>
+  </ul>
+
+  <p>合起来就是：<strong>一行一次写完、且这一行不太长，多进程并发追加就不会把行写串。</strong><span class="src">message-history/src/lib.rs:11-15</span></p>
+
+  <h2>五、那为什么不能只发 <code>conversation_id</code> + delta？</h2>
+
+  <p>现在可以正面回答开头那个疑问了。一个非常自然的设想是这样：</p>
+
+  <pre><code>{
+  "conversation_id": "abc123",
+  "append": [
+    { "role": "user", "content": "新的问题" }
+  ]
+}</code></pre>
+
+  <p>省带宽、省事、优雅。<strong>那为什么不这么干？</strong></p>
+
+  <h3>硬约束：协议就是无状态的</h3>
+
+  <p>这个方案要求 API 服务端为每个 <code>conversation_id</code> 保存一份<strong>可变的、权威的</strong>会话状态。而 Anthropic Messages API 在这一层<strong>就是无状态的</strong>——官方契约明确要求：多轮对话由客户端提供此前的全部历史，每次请求都包含模型需要看到的所有消息。</p>
+
+  <p>服务端根本没承诺"我替你记着 abc123 上次说到哪"。客户端说"接着上次说"，对面只会一脸茫然。</p>
+
+  <h3>但这不只是"没办法"，它换来了实打实的好处</h3>
+
+  <p>把请求做成<strong>自包含</strong>的，代价是流量，收益是一整套工程性质：</p>
+
+  <ul>
+    <li><strong>好重试。</strong>请求自包含 → 超时了原样再发一遍就行，不用先问服务端"你那边现在是什么状态"。</li>
+    <li><strong>不依赖 sticky session（粘性会话）。</strong>所谓 sticky session，是指"同一个会话的后续请求<strong>必须每次都被路由回同一台后端机器</strong>"——因为只有那台机器的内存里存着你的状态。一旦有了这个要求，那台机器就不能随便重启、不能随便下线，负载均衡也没法自由调度，机器一挂你的会话就跟着没了。而请求自包含就没有这个包袱：<strong>这一次打到哪台机器都无所谓</strong>，后端可以随便扩缩容、随便重启。（下一节 Codex 那个 <code>x-codex-turn-state</code> 令牌，正是一次<strong>刻意</strong>引入的粘性——代价立刻就显现了：它不许跨 turn 复用。）</li>
+    <li><strong>本地可编辑、可分叉、可恢复、可压缩。</strong>历史全在客户端手里，想删一段就删一段（这正是 <a href="../deep-dives/q11-context-recycling.html">q11</a> 那整套压缩机制得以存在的前提）。要是服务端捏着权威副本，你本地压缩完还得跟对面对账。</li>
+    <li><strong>可以切模型、切后端。</strong>同一份本地历史，今天发给 A 家，明天发给 B 家。</li>
+    <li><strong>一次失败不会让两边状态不一致。</strong>这是分布式系统里最贵的一类 bug——而无状态协议从根上消灭了它。</li>
+  </ul>
+
+  <p>换句话说：<strong>"每次重发全部历史"看起来笨，但它把一个分布式状态同步问题，降级成了一个单机问题。</strong>这笔交易在工程上非常划算。</p>
+
+  <h3>那流量和算力这两笔账，各自怎么算</h3>
+
+  <p>先把一个关键的词说清楚：<strong>prefill（预填充）</strong>。模型在吐出回答的第一个字之前，必须先把你发过去的<strong>整段上下文从头到尾读一遍、算一遍</strong>，把每个 token 变成它内部的中间结果——这个"读题"阶段就叫 prefill；之后一个字一个字往外蹦的阶段叫 decode（解码）。要命的地方在于：<strong>prefill 的计算量正比于你这次发过去的 token 总数。</strong>历史越长，模型每次开口之前要先重算的东西就越多。API 按 input token 收的那笔钱，收的主要就是这道工序。</p>
+
+  <p>把成本拆成两笔，一切就清楚了：</p>
+
+  <div class="tw">
+  <table>
+    <thead><tr><th></th><th>成本 A：上传字节数</th><th>成本 B：模型重算 token</th></tr></thead>
+    <tbody>
+      <tr><td>它有多贵</td><td>几十上百 KB 的 JSON，对现代网络<strong>基本不算事</strong></td><td>几万 token 的 prefill，<strong>又慢又烧钱</strong>，是账单主体</td></tr>
+      <tr><td>怎么优化</td><td>ClaudeCode <strong>基本没省</strong></td><td><strong>prompt cache</strong>：前缀一致就复用服务端已算好的中间结果</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>看清楚这张表，你就明白为什么大家不在意 A 了：<strong>真正的账根本不在带宽上，在算力上。</strong>而 B 已经被 prompt cache 优化掉了。</p>
+
+  <div class="key">
+    <span class="l">本节金句</span>
+    本节开头那个"session id + delta"的设想，其实<strong>被实现了</strong>——只不过它实现的是<strong>计算层面的增量，而不是网络传输层面的增量</strong>。客户端照旧把整段历史重发一遍，服务端认出"前面这一大截跟上次一模一样"，直接复用之前算好的结果，只认真处理新追加的那一小截。<br><br>
+    字节照发，<strong>但钱不重收</strong>。（这套机制到底有多复杂——分段缓存、TTL 锁定<em>（TTL = time-to-live，一份缓存在服务端能活多久，过期就没了）</em>、缓存断点、甚至一个专门的"缓存被打破了"诊断器——是 <a href="../deep-dives/q12-prompt-cache-engineering.html">q12</a> 的整章内容。）
+  </div>
+
+  <h2>六、但 Codex 真的做了网络增量</h2>
+
+  <p>上一节说"没人做网络增量"。这不完全对——<strong>Codex 做了</strong>，在 Responses 的 <strong>WebSocket</strong> 通道上。而它做的方式，恰恰说明了为什么这件事那么难。</p>
+
+  <div class="note">
+    <strong>这一节会连着冒出六个名词，是本页密度最高的一段。先给一张定位表——不用记住，读到哪一条犯迷糊，翻回来对一眼就行。</strong>
+    <div class="tw">
+    <table>
+      <thead><tr><th>名词</th><th>它是什么</th><th>谁给的</th><th>能活多久</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><strong>WebSocket</strong></td>
+          <td>一条<strong>握手一次、之后一直不断开</strong>的连接。它是整节的物理前提：没有它，"上一次请求"这个说法根本不成立。</td>
+          <td>客户端与服务端一起建立</td>
+          <td>一个 turn</td>
+        </tr>
+        <tr>
+          <td><code>ModelClientSession</code></td>
+          <td>Codex 内存里的一个<strong>对象</strong>，把三样东西装在一起拎着走：那条 WebSocket 连接、上一次请求的快照、下面那个粘性令牌。</td>
+          <td>Codex 每个 turn 新造一个</td>
+          <td>一个 turn，用完即弃</td>
+        </tr>
+        <tr>
+          <td><code>x-codex-turn-state</code></td>
+          <td>一个放在 <strong>HTTP 头</strong>里的令牌，作用是<strong>粘性路由</strong>：每次请求都带上它，才会一直打到<strong>同一台</strong>服务端机器（缓存和上一轮的状态在那台机器上）。</td>
+          <td>服务端在 turn 开始时发下来</td>
+          <td>一个 turn，<strong>严禁跨 turn 复用</strong></td>
+        </tr>
+        <tr>
+          <td><code>previous_response_id</code></td>
+          <td>请求体里的一个字段，指向<strong>上一次的响应</strong>。填了它，<code>input</code> 里就<strong>只发新增的那几条</strong>——<strong>这个才是"网络增量"本体</strong>，上面三个都是它的前提条件。</td>
+          <td>上一次响应自己带回来的 id</td>
+          <td>一个 turn 内、相邻两次 sampling 之间</td>
+        </tr>
+        <tr>
+          <td><code>prompt_cache_key</code></td>
+          <td>请求体里的一个字符串，是给服务端的<strong>路由提示</strong>："同一个 thread 的请求，请尽量往同一处送，缓存好命中。"<strong>它不让服务端替你存历史。</strong></td>
+          <td>Codex 填，填的就是 thread id</td>
+          <td>整个 thread</td>
+        </tr>
+        <tr>
+          <td><code>store</code></td>
+          <td>请求体里的一个<strong>布尔开关</strong>：要不要让服务端把这一轮的内容<strong>存档</strong>。Codex 除 Azure 端点外一律填 <code>false</code>。</td>
+          <td>Codex 填</td>
+          <td>每次请求各填各的</td>
+        </tr>
+      </tbody>
+    </table>
+    </div>
+    <strong>把六个串成一句话：</strong>在一条<strong>没断的 WebSocket</strong> 上（由一个只活一个 turn 的 <code>ModelClientSession</code> 拎着），靠 <code>x-codex-turn-state</code> <strong>钉住同一台机器</strong>，才敢用 <code>previous_response_id</code> <strong>只发新增条目</strong>。<strong>前四个是一条链，环环相扣。</strong>最后两个<strong>不在这条链上</strong>，是另外两条独立的线：<code>prompt_cache_key</code> 只是一句"请把我往同一处送"的软提示，<code>store</code> 干脆被关掉了。
+  </div>
+
+  <div class="note">
+    <strong>先说清 WebSocket 跟普通 HTTP 请求差在哪，否则这一整节的前提是悬空的。</strong><br><br>
+    <strong>普通 HTTP：一问一答，答完就断。</strong>连上、发请求、收响应、关连接。下一次请求走的是<strong>另一条全新的连接</strong>，跟上一条毫无瓜葛——服务端凭什么记得你上次发过什么？它连"上次"是谁都无从谈起。这就是为什么走 HTTP 这条路，每次只能把整段历史重发一遍。<br><br>
+    <strong>WebSocket：握手一次，连接开着不关。</strong>这条管子一直连着，双方可以随时往里塞消息。于是"上一次请求"这个概念，在<strong>同一条连接</strong>上是真实成立的：服务端手里还留着刚才那一轮的东西，客户端这才有资格说"接着上次那个 response 往下续，我只把新增的这两条给你"。<br><br>
+    一句话：<strong>增量之所以做得成，靠的不是聪明，是那条没断的连接。</strong>连接一断（比如用户按下回车、开启新的一个 turn），一切归零，退回全量。
+  </div>
+
+  <h3>基本思路：严格前缀延伸就发 delta</h3>
+
+  <p>Codex 为<strong>每一个用户 turn</strong> 创建一个 <code>ModelClientSession</code>，这个 session 内部会发生多次 sampling。如果第二次请求的 <code>input[]</code> 只是第一次的<strong>严格前缀延伸</strong>：</p>
+
+  <pre><code>上次的 input:  [A, B, C]
+这次的 input:  [A, B, C, D, E]      ← 前面完全一样，只是尾巴多了两条</code></pre>
+
+  <p>那就不用重发 <code>[A, B, C, D, E]</code>，改发：</p>
+
+  <pre><code>previous_response_id = 上一次的 response id
+input                = [D, E]                 ← 只发新增的</code></pre>
+
+  <p>这正是上一节开头那个设想的形状：<strong>一个标记 + 新产生的内容。</strong></p>
+
+  <h3>但触发条件苛刻得吓人</h3>
+
+  <p>先看它怎么判断"能不能续接"：</p>
+
+  <pre><code>// This is intentionally not a `PartialEq` implementation: request equality includes `input` and
+// `client_metadata`, while websocket reuse compares the input separately and ignores metadata.
+// Keep the destructuring exhaustive so new request fields require an explicit reuse decision.
+fn responses_request_properties_match(
+    previous: &amp;ResponsesApiRequest,
+    current:  &amp;ResponsesApiRequest,
+) -&gt; bool {
+    let ResponsesApiRequest {
+        model: previous_model,
+        instructions: previous_instructions,
+        input: _,                              // ← input 不比，它单独比
+        tools: previous_tools,
+        tool_choice: previous_tool_choice,
+        parallel_tool_calls: previous_parallel_tool_calls,
+        reasoning: previous_reasoning,
+        store: previous_store,
+        stream: previous_stream,
+        stream_options: _,
+        include: previous_include,
+        service_tier: previous_service_tier,
+        prompt_cache_key: previous_prompt_cache_key,
+        text: previous_text,
+        client_metadata: _,
+    } = previous;
+    ... // current 同样拆一遍
+
+    previous_model == current_model
+        &amp;&amp; previous_instructions == current_instructions
+        &amp;&amp; previous_tools == current_tools
+        &amp;&amp; previous_tool_choice == current_tool_choice
+        &amp;&amp; previous_parallel_tool_calls == current_parallel_tool_calls
+        &amp;&amp; previous_reasoning == current_reasoning
+        &amp;&amp; previous_store == current_store
+        &amp;&amp; previous_stream == current_stream
+        &amp;&amp; previous_include == current_include
+        &amp;&amp; previous_service_tier == current_service_tier
+        &amp;&amp; previous_prompt_cache_key == current_prompt_cache_key
+        &amp;&amp; previous_text == current_text
+}</code></pre>
+  <span class="src">codex-src/codex-rs/core/src/client.rs:303-358</span>
+
+  <p><strong>这段在干什么</strong>：把两个请求对象的字段一个个拆出来，逐个比。<strong>12 个属性全部相等</strong>才允许续接——模型、instructions、工具清单、tool_choice、是否并行调工具、reasoning 配置、store、stream、include、service_tier、prompt_cache_key、text。任何一个不同，立刻退回全量。</p>
+
+  <p><em>（第一行注释里的 <code>PartialEq</code>，指的是 Rust 里"这个类型支持用 <code>==</code> 号来比较"的那项能力。这里<strong>故意不给 <code>ResponsesApiRequest</code> 装上它</strong>，理由值得记一笔：<strong>"两个请求算不算相等"，在这个函数里有一套特殊定义</strong>——要的是"除了 <code>input</code> 和 <code>client_metadata</code> 之外全都一样"。把这种<strong>带前提的比较</strong>硬塞进 <code>==</code>，别处的人一写 <code>a == b</code> 就会拿到一个不是他以为的答案。<strong>宁可写成一个名字长长的普通函数，也不要让 <code>==</code> 带上一个只在某个场景才成立的含义。</strong>）</em></p>
+
+  <div class="note">
+    <strong>那三行注释是这一章最值得偷师的工程手法。</strong><br><br>
+    <code>let ResponsesApiRequest { model: ..., instructions: ..., ... } = previous;</code> 这个写法叫<strong>解构</strong>——把一个结构体的字段一次性全拆成局部变量。它<strong>不是</strong>为了少打几个字。<br><br>
+    关键在于：Rust 要求解构一个结构体时<strong>必须把每个字段都写出来</strong>（不想要的就显式写 <code>字段名: _</code> 丢掉）。于是<strong>以后任何人往 <code>ResponsesApiRequest</code> 里加一个新字段，这个函数会当场编译不过</strong>——他被迫回到这里，做出一个明确的决定：<em>这个新字段变了，还能不能复用上一次的 response？</em><br><br>
+    注释里那句 <code>Keep the destructuring exhaustive so new request fields require an explicit reuse decision.</code> 说的就是这件事。这是<strong>把一条本该写在文档里、迟早会被忘掉的规矩，硬编码成了编译器错误</strong>。<br><br>
+    为什么值得这么大费周章？因为这类 bug 的失败模式极其阴险：新加一个字段，忘了更新比对逻辑 → 属性其实变了，代码却以为没变 → 继续走 <code>previous_response_id</code> 续接 → <strong>服务端拿旧配置接着上次的状态往下算</strong>。不报错，不崩溃，只是<strong>行为悄悄地错了</strong>。这种 bug 你可能几个月都发现不了。
+  </div>
+
+  <h3>一个 md 里没有、只有读源码才看得到的细节</h3>
+
+  <p>属性对上了，还要比 <code>input</code> 本身。而"上一次的输入"这个基线，定义得比想象中微妙：</p>
+
+  <pre><code>/// Checks whether the current request is an incremental extension of the previous request.
+/// We only reuse an incremental input delta when non-input request fields are unchanged and
+/// `input` is a strict extension of the previous known input. Server-returned output items
+/// are treated as part of the baseline so we do not resend them.
+fn get_incremental_items(
+    &amp;self,
+    request: &amp;ResponsesApiRequest,
+    last_response: Option&lt;&amp;LastResponse&gt;,
+    allow_empty_delta: bool,
+) -&gt; Option&lt;Vec&lt;ResponseItem&gt;&gt; {
+    let previous_request = self.websocket_session.last_request.as_ref()?;
+    if !responses_request_properties_match(previous_request, request) {
+        trace!("incremental request failed, websocket reuse properties didn't match");
+        return None;
+    }
+
+    // To compare the inputs, we concatenate the previous request items with the response items,
+    // then compare that against the equivalent slice of request items, ignoring metadata. If
+    // they match, we can consider the remaining items the incremental request.
+    // 基线 = 上次发出去的 input + 服务端上次自己吐出来的条目
+    let mut previous_items = previous_request.input.clone();
+    if let Some(response) = last_response {
+        previous_items.extend_from_slice(&amp;response.items_added);   // ← 关键这一行
+    }
+    previous_items                                    // 基线：抹掉每条里的内部 metadata
+        .iter_mut()
+        .for_each(ResponseItem::clear_internal_chat_message_metadata_passthrough);
+
+    // 把这次的 input 从"基线长度"处切成两段：前一段拿去比对，后一段是候选增量
+    let Some((request_items_to_compare, incremental_items)) =
+        request.input.split_at_checked(previous_items.len())
+    else {
+        trace!("incremental request failed, incompatible request length");
+        return None;
+    };
+
+    let mut request_prefix = request_items_to_compare.to_vec();   // ← request_prefix 在这儿诞生
+    request_prefix                                    // 同样抹掉 metadata，才好逐条比
+        .iter_mut()
+        .for_each(ResponseItem::clear_internal_chat_message_metadata_passthrough);
+
+    if previous_items != request_prefix {
+        trace!("incremental request failed, items didn't match");
+        return None;
+    }
+    if !allow_empty_delta &amp;&amp; incremental_items.is_empty() {
+        return None;
+    }
+    Some(incremental_items.to_vec())
+}</code></pre>
+  <span class="src">codex-src/codex-rs/core/src/client.rs:1163-1210</span>
+
+  <div class="note">
+    <strong><code>request_items_to_compare</code> 和 <code>request_prefix</code> 是不是同一个东西？——是，但中间隔了一道手续，这道手续正是关键。</strong><br><br>
+    切出来的那一段叫 <code>request_items_to_compare</code>。<strong>它不能直接拿去比。</strong>因为每个 <code>ResponseItem</code> 上除了真正的内容，还挂着一些 harness 内部用的 <strong>metadata</strong>（记账信息，不影响模型看到什么）；这些字段两边天然会不一样，直接比必然比不过。<br><br>
+    所以代码<strong>复印一份、把 metadata 抹干净</strong>，这份洗过的副本才叫 <code>request_prefix</code>。<em>（代码里那两处 <code>.iter_mut().for_each(...)</code> 干的就是这道清洗：把数组里每一条都过一遍，就地把 metadata 抹掉。）</em><br><br>
+    <code>request_prefix = request_items_to_compare 的一份拷贝，去掉 metadata</code><br><br>
+    基线那边（<code>previous_items</code>）在上面几行做了<strong>完全一样的清洗</strong>。两边都洗过，才谈得上 <code>previous_items != request_prefix</code> 这一句比较。<strong>换个名字不是换了东西，是换了状态：洗之前叫 to_compare，洗之后叫 prefix。</strong>函数头上的注释里那句 <code>ignoring metadata</code>，说的就是这两道清洗。
+  </div>
+
+  <p><strong>再解释三处语法，不然这段读不通：</strong></p>
+
+  <ul>
+    <li>第一行行尾那个<strong>问号</strong>（<code>let previous_request = self.websocket_session.last_request.as_ref()?;</code>）是 Rust 的<strong>提前返回简写</strong>。<code>last_request</code> 是一个"可能有、可能没有"的值（<code>Option</code>），<code>?</code> 的意思是：<strong>有，就把里面的东西取出来接着往下走；没有，就立刻从当前函数返回"没有"</strong>（这个函数的返回类型是 <code>Option&lt;Vec&lt;ResponseItem&gt;&gt;</code>，所以返回的是 <code>None</code>）。翻成大白话：<em>连上一次的请求都没有，那就根本谈不上增量，当场放弃。</em>它和后面那几处显式的 <code>return None</code> 是一个意思——<strong>任何一步对不上，就退回全量重发。</strong><br><em>（提醒一句：这个问号<strong>跟第二节 TS 里"字段名后加问号 = 可选"没有任何关系</strong>，纯属两门语言的符号撞车。位置也不同：TS 那个跟在<strong>名字</strong>后面，Rust 这个跟在<strong>一次调用</strong>后面。）</em></li>
+    <li><strong>"一个赋值语句后面怎么还能跟一个 <code>else</code>？"</strong>——说的是这一句：
+      <pre><code>let Some((a, b)) = 某个可能失败的操作 else {
+    ...
+    return None;
+};</code></pre>
+      这个形状叫 <code>let ... else</code>，它是<strong>一句"带兜底的拆包"</strong>，一次干两件事，分开读就顺了：
+      <ul>
+        <li><strong>顺利的那条路：</strong>右边那个操作返回的是"<strong>可能有、可能没有</strong>"的 <code>Option</code>。要是<strong>有</strong>，就把里面装的东西<strong>拆出来</strong>，按左边写的名字取名（这里拆出一对值，分别叫 <code>a</code> 和 <code>b</code>），然后<strong>接着往下走</strong>——<code>a</code> 和 <code>b</code> 从这一行之后就是普通的局部变量，随便用。</li>
+        <li><strong>失败的那条路：</strong>要是<strong>没有</strong>（拆不出来），就<strong>跳进 <code>else</code> 块</strong>执行。这个 <code>else</code> 块有一条硬性规矩：<strong>它必须把人送走</strong>——<code>return</code>、<code>break</code>、<code>continue</code>、直接崩，随便哪种都行，<strong>就是不许落回下面那行</strong>。道理很朴素：既然没拆出来，<code>a</code> 和 <code>b</code> 就根本不存在，下面那行拿什么用？<strong>这条规矩是编译器强制的</strong>，写漏了直接编译不过。</li>
+      </ul>
+      所以整句读作："<strong>拆得出来就带着 <code>a</code>、<code>b</code> 继续；拆不出来就当场 <code>return None</code>。</strong>"它跟上面那个 <code>?</code> 是<strong>同一种精神的两个写法</strong>——只是 <code>?</code> 一声不吭地走人，<code>let ... else</code> 允许你在走之前先干点别的（这里是打一行 <code>trace!</code> 日志，交代清楚为什么放弃）。</li>
+
+    <li>那么那个"可能失败的操作"具体是什么？<code>request.input.split_at_checked(previous_items.len())</code>——"<strong>把这次的 <code>input</code> 数组从第 N 个元素处切成前后两段</strong>"，前一段拿去跟基线逐条比对，后一段就是候选的增量。<code>_checked</code> 这个后缀表示<strong>长度不够就切不出来</strong>（数组总共才 3 条，你让它在第 5 条处切，切个什么？），此时它返回"没有"，于是走 <code>else</code> 放弃。这道检查挡住的是"这次的 input 比上次还短"——那显然不是延伸，是历史被重写过了（比如刚 compact 完）。</li>
+  </ul>
+
+  <div class="key">
+    <span class="l">本页最有价值的源码发现</span>
+    看那句注释：<strong><code>Server-returned output items are treated as part of the baseline so we do not resend them.</code></strong><br><br>
+    基线不是"我上次发出去的东西"，而是 <strong>"我上次发出去的东西 <em>加上</em> 服务端上次自己吐出来的东西"</strong>：<br><br>
+    <code>previous_items = previous_request.input + last_response.items_added</code><br><br>
+    为什么？因为模型上一次生成的 <code>function_call</code>，<strong>服务端自己手里就有</strong>——它刚生成的，它当然知道。客户端把这条 <code>function_call</code> 追加进本地历史，是为了<strong>本地完整性</strong>；但要是把它当成"新增内容"再发回去，就是在给服务端讲它自己刚说过的话。<br><br>
+    所以真正的 delta 只剩下 <strong>harness 在本地新造出来的那些条目</strong>——主要就是 <code>function_call_output</code>（工具跑完的结果）。<br><br>
+    <strong>这才是"网络增量"的精确定义：只发服务端不可能知道的东西。</strong>模型自己产生的意图，它自己记得；只有<strong>意图作用于真实世界之后产生的效果</strong>，才必须由客户端告诉它。这正是<a href="../foundations/f1-what-is-agent-harness.html">前置1</a>那句"模型只产生意图、不产生效果"在网络协议层的倒影。
+  </div>
+
+  <h3>为什么跨 user turn 就断链</h3>
+
+  <p>同一个 turn 里可以一路 delta 下去，但用户一按回车提交 U2，链条就断了，回到全量。原因写在 <code>ModelClientSession</code> 的文档注释里：</p>
+
+  <pre><code>/// A turn-scoped streaming session created from a [`ModelClient`].
+///
+/// ...It also caches per-turn state:
+///
+/// - The last full request, so subsequent calls can reuse incremental websocket request payloads
+///   only when the current request is an incremental extension of the previous one.
+/// - The `x-codex-turn-state` sticky-routing token, which must be replayed for all requests within
+///   the same turn.
+///
+/// Create a fresh `ModelClientSession` for each Codex turn. Reusing it across turns would replay
+/// the previous turn's sticky-routing token into the next turn, which violates the client/server
+/// contract and can cause routing bugs.
+pub struct ModelClientSession {
+    client: ModelClient,
+    websocket_session: WebsocketSession,
+    /// Turn state for sticky routing.
+    turn_state: Arc&lt;OnceLock&lt;String&gt;&gt;,
+}</code></pre>
+  <span class="src">codex-src/codex-rs/core/src/client.rs:259-286</span>
+
+  <p><strong>这段在干什么</strong>：定义一个"只活一个 turn"的会话对象。<code>x-codex-turn-state</code> 是服务端在 turn 开始时发下来的一个<strong>粘性路由令牌</strong>——只要还在同一个 turn 里，每个请求都要把它原样带回去，这样才能一直打到同一台机器（那台机器上才有缓存）。但它<strong>不能跨 turn 使用</strong>，"会违反客户端/服务端契约，导致路由 bug"。</p>
+
+  <p><strong>顺手拆一下 <code>turn_state</code> 的类型 <code>Arc&lt;OnceLock&lt;String&gt;&gt;</code></strong>——它是由里到外套着的两层包装，分开看一点都不玄：</p>
+
+  <ul>
+    <li><code>OnceLock&lt;String&gt;</code> 是一个<strong>只能被填一次的格子</strong>，里面放一个字符串。第一次写进去之后就锁死了，之后谁来都只能读、不能改。正好对应这里的事实：turn 一开始服务端发下来一个令牌，此后整个 turn 都用它，不会中途换。</li>
+    <li>外面那层 <code>Arc&lt;...&gt;</code> 的作用是：让这<strong>一个</strong>格子<strong>被好几个地方同时持有</strong>——不是每人复印一份，而是大家指着同一份。它内部记着"眼下还有几个人在用我"，多一个人用就加一、用完一个就减一，<strong>减到没人用了，才真正把这块数据释放掉</strong>。这样谁都不用操心"我用完了能不能删、会不会还有别人正在读"。</li>
+  </ul>
+
+  <p>合起来就是：<strong>好几个并发任务，共享同一个、只写一次的令牌格子。</strong>（这种"记着有几个人在用、最后一个走的人负责关灯"的东西，通用叫法是<strong>引用计数的共享指针</strong>。）</p>
+
+  <p>于是 turn 一结束，这个 session 连同它的 WebSocket 连接、上次请求快照、粘性令牌，<strong>一起被扔掉</strong>。新 turn 建新 session，第一次 sampling 只能全量发。</p>
+
+  <figure>
+    <svg viewBox="0 0 760 290" role="img" aria-label="previous_response_id 增量链在同一个 turn 内延续，跨 turn 断裂">
+      <defs>
+        <marker id="q9m5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <text class="lbl-cx" x="185" y="20" text-anchor="middle">User Turn 1（用户提交 U1）· 一个 ModelClientSession</text>
+      <text class="lbl-cx" x="600" y="20" text-anchor="middle">User Turn 2（U2）· 新 session</text>
+
+      <rect class="box-cx" x="30" y="60" width="105" height="130" rx="4"/>
+      <text class="cap" x="82" y="90" text-anchor="middle">全量 input</text>
+      <text class="cap" x="82" y="108" text-anchor="middle">instructions</text>
+      <text class="cap" x="82" y="124" text-anchor="middle">+ 全部历史</text>
+      <text class="cap" x="82" y="140" text-anchor="middle">+ tools</text>
+      <text class="cap" x="82" y="208" text-anchor="middle">Sampling #1</text>
+
+      <rect class="box-hi" x="165" y="145" width="105" height="45" rx="4"/>
+      <text class="cap" x="217" y="172" text-anchor="middle">delta: [output]</text>
+      <text class="cap" x="217" y="208" text-anchor="middle">Sampling #2</text>
+
+      <rect class="box-hi" x="300" y="145" width="105" height="45" rx="4"/>
+      <text class="cap" x="352" y="172" text-anchor="middle">delta: [output]</text>
+      <text class="cap" x="352" y="208" text-anchor="middle">Sampling #3</text>
+
+      <g class="arrow">
+        <path d="M137 168 L162 168" marker-end="url(#q9m5)"/>
+        <path d="M272 168 L297 168" marker-end="url(#q9m5)"/>
+      </g>
+      <text class="cap" x="217" y="234" text-anchor="middle">previous_response_id</text>
+      <text class="cap" x="352" y="234" text-anchor="middle">previous_response_id</text>
+
+      <g class="arrow">
+        <path d="M440 35 L440 250" class="dashed"/>
+      </g>
+      <text class="lbl-hi" x="440" y="258" text-anchor="middle">链条断裂</text>
+
+      <rect class="box-cx" x="480" y="50" width="105" height="140" rx="4"/>
+      <text class="cap" x="532" y="82" text-anchor="middle">全量 input</text>
+      <text class="cap" x="532" y="100" text-anchor="middle">（又来一遍）</text>
+      <text class="cap" x="532" y="126" text-anchor="middle">instructions</text>
+      <text class="cap" x="532" y="142" text-anchor="middle">+ 全部历史</text>
+      <text class="cap" x="532" y="208" text-anchor="middle">Sampling #1</text>
+
+      <rect class="box-hi" x="615" y="145" width="105" height="45" rx="4"/>
+      <text class="cap" x="667" y="172" text-anchor="middle">delta: [output]</text>
+      <text class="cap" x="667" y="208" text-anchor="middle">Sampling #2</text>
+
+      <g class="arrow">
+        <path d="M587 168 L612 168" marker-end="url(#q9m5)"/>
+      </g>
+      <text class="cap" x="667" y="234" text-anchor="middle">previous_response_id</text>
+
+      <text class="cap" x="380" y="280" text-anchor="middle">断裂的原因不是技术做不到，是 x-codex-turn-state 粘性令牌不允许跨 turn 复用。</text>
+    </svg>
+    <figcaption><code>previous_response_id</code> 增量链。turn 内部越走越省，turn 边界上归零重来。矮的方块是 delta——里面通常只有一条 <code>function_call_output</code>。</figcaption>
+  </figure>
+
+  <h3>顺带两个精确事实——注意，这两个<em>不在</em>刚才那条增量链上</h3>
+
+  <p>下面两个字段最容易跟 <code>previous_response_id</code> 混成一坨，读之前先把界限划清楚，三件事互不依赖：</p>
+
+  <ul>
+    <li><code>previous_response_id</code> 管的是 <strong>"这次少发几条"</strong>（省的是<strong>要发出去的内容</strong>）。</li>
+    <li><code>prompt_cache_key</code> 管的是 <strong>"请把我送到同一台机器"</strong>（省的是<strong>服务端的算力</strong>，字节一个不少地照发）。</li>
+    <li><code>store</code> 管的是 <strong>"要不要在服务端留一份存档"</strong>（Codex 的答案是<strong>不要</strong>）。</li>
+  </ul>
+
+  <p><strong>（一）<code>prompt_cache_key</code> 就是 thread id：</strong></p>
+
+  <pre><code>fn prompt_cache_key(&amp;self) -&gt; String {
+    self.prompt_cache_key_override
+        .clone()
+        .unwrap_or_else(|| self.state.thread_id.to_string())
+}</code></pre>
+  <span class="src">codex-src/codex-rs/core/src/client.rs:469-473</span>
+
+  <p><strong>那两根竖线 <code>||</code> 不是"逻辑或"</strong>——这是本页最容易看岔的一个符号，先刹一脚。它是 Rust 写<strong>匿名函数</strong>的记号：两根竖线<strong>之间</strong>放参数列表（这里是空的，一个参数都不收），竖线<strong>后面</strong>跟函数体。所以 <code>|| self.state.thread_id.to_string()</code> 整个是<strong>一个没名字、不收参数、返回 thread id 字符串的小函数</strong>，不是在跟谁做"或"运算。</p>
+
+  <p>再看包着它的 <code>unwrap_or_else(f)</code>：<strong>前面那个"可能有、可能没有"的值（还是 <code>Option</code>）要是有，就直接用它；要是没有，才调用 <code>f</code> 现算一个顶上。</strong>合起来这个函数读作：<strong>配置里手工指定了 cache key 就用指定的那个，没指定就拿 thread id 当 cache key。</strong></p>
+
+  <p>它的作用是给服务端一个路由提示："同一个 thread 的请求，请尽量往同一处送，缓存才好命中。"注意它是<strong>缓存路由键</strong>，<strong>不是</strong>会话状态 id——它不让服务端替你存历史。</p>
+
+  <p><strong>（二）普通 OpenAI provider 下 <code>store = false</code>：</strong></p>
+
+  <pre><code>store: provider.is_azure_responses_endpoint(),</code></pre>
+  <span class="src">codex-src/codex-rs/core/src/client.rs:898</span>
+
+  <p><code>store</code> 是 Responses API 里的一个开关，它问的是：<strong>这一轮的请求和响应，要不要在服务端替你留一份存档？</strong>置 <code>true</code>，服务端就把这轮内容存下来，之后可以拿 response id 回头去引用它。而这一行的意思是：<strong>只有 Azure 端点才置 <code>true</code>，普通 OpenAI provider 一律 <code>false</code>。</strong></p>
+
+  <p>也就是说：<strong>Codex 明确不把服务端某个持久 conversation 对象当成 thread 的权威存储。</strong>本地 rollout + 内存 <code>ContextManager</code> 才是主状态。这跟 ClaudeCode 的哲学完全一致——<strong>历史的所有权必须留在客户端。</strong></p>
+
+  <p><em>（这跟本节前面那条 WebSocket 增量通道并不矛盾：那条通道靠的是<strong>连接一直没断</strong>，服务端手里还攥着刚才那一轮的东西；<strong>不是</strong>靠 <code>store</code> 把历史长期存档在服务端。连接一断，什么都不剩——这也正是它跨不过 turn 边界的原因。）</em></p>
+
+  <div class="key">
+    <span class="l">第六节收口：六个名词各归各位</span>
+    <strong>一条链，四个环：</strong><strong>WebSocket</strong> 提供那条不断开的连接（"上一次"才谈得上存在）→ <code>ModelClientSession</code> 是拎着这条连接的对象，<strong>只活一个 turn</strong> → <code>x-codex-turn-state</code> 保证 turn 内每次请求都落到<strong>同一台机器</strong> → <code>previous_response_id</code> 这才敢<strong>只发新增条目</strong>。<strong>链上任何一环断掉，立刻退回全量重发</strong>——用户按一次回车，就断在第二环上。<br><br>
+    <strong>另外两个不在链上：</strong><code>prompt_cache_key</code>（= thread id）只是给服务端的路由提示，省算力不省带宽；<code>store</code> 被明确置成 <code>false</code>，因为<strong>历史的所有权必须留在客户端</strong>。<br><br>
+    所以 Codex 的网络增量<strong>不是靠服务端替它记着历史</strong>——恰恰相反，它<strong>拒绝</strong>让服务端记。它靠的只是"这条连接还没断，你手里还攥着刚才那一轮"。
+  </div>
+
+  <h2>七、一个反直觉的陷阱：改了 CLAUDE.md，下一轮不一定生效</h2>
+
+  <p>你在写 U2 之前顺手改了 CLAUDE.md，然后发出 U2。<strong>模型看到的很可能还是旧版。</strong></p>
+
+  <p>罪魁祸首是一个 <code>memoize</code>。<strong>这个词得先定义，下面整节都压在它身上：memoize 就是"把一个函数的返回值缓存起来"</strong>——第一次调用，函数体老老实实执行一遍；<strong>从第二次开始，直接把第一次算出来的那个结果原样递回去，函数体压根不再运行。</strong>（中文常译作"记忆化"。）</p>
+
+  <pre><code>/**
+ * This context is prepended to each conversation, and cached for the duration of the conversation.
+ */
+export const getUserContext = memoize(
+  async (): Promise&lt;{ [k: string]: string }&gt; =&gt; {
+    ...
+    const claudeMd = shouldDisableClaudeMd
+      ? null
+      : getClaudeMds(filterInjectedMemoryFiles(await getMemoryFiles()))
+    ...
+    return {
+      ...(claudeMd &amp;&amp; { claudeMd }),
+      currentDate: `Today's date is ${getLocalISODate()}.`,
+    }
+  },
+)</code></pre>
+  <span class="src">claudecode-src/src/context.ts:153-190</span>
+
+  <p><strong>这段在干什么</strong>——先把里面那几个 TS 写法逐个拆掉，然后再看结论：</p>
+
+  <ul>
+    <li><code>() =&gt; { ... }</code> 是 JS/TS 里写函数的一种简写（箭头函数）：括号里是参数，这里是<strong>空的</strong>，说明它不收任何参数；箭头后面大括号里是函数体。所以 <code>memoize(...)</code> 括号里那一整坨，本质就是<strong>一个没有名字的函数</strong>。</li>
+    <li>开头的 <code>async</code> 标记它是<strong>异步函数</strong>：函数体里可以用 <code>await</code> 去等一件慢活干完（这里是 <code>await getMemoryFiles()</code>，跑去磁盘上把 CLAUDE.md 之类的文件读出来），等的期间不会把整个程序卡住。</li>
+    <li>正因为它是异步的，它<strong>没法当场把结果交给你</strong>，只能先交给你一张"回头会有结果"的凭据。这张凭据的类型就叫 <code>Promise&lt;T&gt;</code>，其中 <code>T</code> 是<strong>将来会兑现出来的那个值</strong>的类型。</li>
+    <li>这里的 <code>T</code> 是 <code>{ [k: string]: string }</code>，意思是"<strong>键是字符串、值也是字符串的一个字典</strong>"（相当于 Python 里的 <code>dict[str, str]</code>）。所以 <code>Promise&lt;{ [k: string]: string }&gt;</code> 整个读作："将来会兑现出一个字符串到字符串的字典。"字典里装了什么，看 <code>return</code> 就知道：<code>claudeMd</code>（项目指令的正文）和 <code>currentDate</code>（今天的日期）。</li>
+    <li><code>...(claudeMd &amp;&amp; { claudeMd })</code> 是"<strong>有才放，没有就不放</strong>"的惯用写法：<code>claudeMd</code> 要是读到了，就把它作为一个字段摊进这个字典；要是没读到（比如被配置关掉了），就什么都不摊，字典里干脆没有这个键。</li>
+  </ul>
+
+  <p><strong>真正的关键在最外面那一层：<code>memoize(...)</code> 把上面这整个函数包住了。</strong>套回刚才那句定义就是：<strong>第一次调用它，函数体真的执行、真的去读磁盘；从第二次开始，直接把第一次的结果原样递回来——磁盘上那个文件根本不会被再碰一次。</strong>那它缓存多久？源码注释写得明明白白：<code>cached for the duration of the conversation</code>——<strong>整个会话期间都缓存着</strong>。</p>
+
+  <p>所以真实时间线是：</p>
+
+  <pre><code>会话启动 → 读 CLAUDE.md（v1）→ 生成 userContext → memoize 缓存住
+
+Request 1:  CLAUDE.md v1 + U1
+                      ↓
+        你在磁盘上把它改成了 v2
+                      ↓
+Request 2:  CLAUDE.md v1 + U1 + A1 + U2      ← 还是 v1！</code></pre>
+
+  <h3>但要精确——注入是每轮都做的，只是内容被冻住了</h3>
+
+  <p>这里有个特别容易含混的地方，必须拆开讲。<strong>那条 CLAUDE.md 消息不是会话开头写死一次就完事的</strong>，它是<strong>每次发请求时现拼上去的</strong>：</p>
+
+  <pre><code>for await (const message of deps.callModel({
+    messages: prependUserContext(messagesForQuery, userContext),
+    ...
+}))</code></pre>
+  <span class="src">claudecode-src/src/query.ts:660</span>
+
+  <p><strong>这段在干什么</strong>：<code>for await (const message of ...)</code> 是一个"<strong>一边收、一边处理</strong>"的循环——<code>callModel</code> 不会一次性把完整回答塞给你，而是<strong>流式地一段段往外吐</strong>，这个循环每收到一段就处理一段（跟 Python 里拿 <code>for</code> 循环去遍历一个 <code>yield</code> 生成器是同一个意思，只不过每一段要等网络）。<br><br>
+  但这里的重点不在循环，在<strong>那个参数</strong>：真正发出去的 <code>messages</code> <strong>不是</strong> <code>messagesForQuery</code> 本身，而是 <code>prependUserContext(messagesForQuery, userContext)</code> 的返回值——<strong>发请求的这一刻，才现场往队头贴上 CLAUDE.md。</strong></p>
+
+  <pre><code>export function prependUserContext(
+  messages: Message[],
+  context: { [k: string]: string },
+): Message[] {
+  ...
+  return [
+    createUserMessage({
+      content: `&lt;system-reminder&gt;\nAs you answer the user's questions, you can use the following context:\n${...}`,
+      isMeta: true,
+    }),
+    ...messages,          // ← 把真正的历史接在它后面
+  ]
+}</code></pre>
+  <span class="src">claudecode-src/src/utils/api.ts:449-473</span>
+
+  <p><strong>这里正好能看见 <code>isMeta: true</code> 落地。</strong>这条队头消息的 <code>role</code> 是 <code>user</code>（协议里没有别的地方能放它），但它显然不是人说的话——于是打上 <code>isMeta: true</code>，界面渲染时跳过、模型照常看到（定义见第二节那个说明框：它是 harness 自己加的布尔字段，不是协议字段）。<strong>没有 <code>developer</code> role 的代价，就体现在这一行上。</strong></p>
+
+  <p>再看下一轮状态是怎么存的——注意 <strong><code>prependUserContext</code> 的产物<em>没有</em>被存进去</strong>：</p>
+
+  <pre><code>const next: State = {
+  messages: [...messagesForQuery, ...assistantMessages, ...toolResults],
+  ...
+}</code></pre>
+  <span class="src">claudecode-src/src/query.ts:1716</span>
+
+  <p>所以完整的机制是：</p>
+
+  <div class="tw">
+  <table>
+    <thead><tr><th></th><th>行为</th><th>后果</th></tr></thead>
+    <tbody>
+      <tr><td><strong>注入时机</strong></td><td>每次发请求时现场 prepend 一条 meta 消息（<code>query.ts:660</code>）</td><td>它<strong>不是</strong>永久写死在 transcript 里的第 0 条</td></tr>
+      <tr><td><strong>内容来源</strong></td><td>来自 <code>memoize</code> 过的 <code>getUserContext()</code>（<code>context.ts:155</code>）</td><td>内容在<strong>会话第一次读盘时就冻住了</strong></td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p><strong>每轮都重新贴一遍，但贴的是同一张旧纸。</strong>这就是这个陷阱的确切形状。</p>
+
+  <h3>那怎么才能真的刷新？</h3>
+
+  <p>去看谁清了这个缓存，就知道有哪些可靠路径。本地源码里正好有两处：</p>
+
+  <p><strong>路径一：清空会话缓存</strong>（<code>/clear</code>、恢复会话时走这条）</p>
+
+  <pre><code>export function clearSessionCaches(...): void {
+  // Clear context caches
+  getUserContext.cache.clear?.()
+  getSystemContext.cache.clear?.()
+  getGitStatus.cache.clear?.()
+  ...
+}</code></pre>
+  <span class="src">claudecode-src/src/commands/clear/caches.ts:49-54</span>
+
+  <div class="note">
+    <strong><code>clear?.()</code> 里这个问号，<em>不是</em>前面那个"可选字段"的问号。</strong>它俩长得像，含义完全无关，这里必须刹一脚。<br><br>
+    看清楚位置：<strong>这个问号夹在"方法名"和"那对调用括号"中间</strong>——<code>clear</code> <code>?.</code> <code>()</code>。整个 <code>?.()</code> 是一个符号，叫<strong>可选调用</strong>，意思是：<strong>先看 <code>clear</code> 这个函数到底存不存在——存在就调用它；不存在（是 <code>undefined</code>）就整句话什么都不做，安静跳过。</strong><br><br>
+    要是写成普通的 <code>clear()</code>，一旦 <code>clear</code> 不存在，程序就会当场抛错崩掉。加了 <code>?.</code>，就等于自带一句"没有就算了"。这里之所以要这么写，是因为 <code>memoize</code> 出来的函数<strong>不保证一定挂着 <code>.cache.clear</code> 这个方法</strong>——有就清，没有就当无事发生。<br><br>
+    一句话对照：<strong><code>isMeta?: boolean</code> 是在描述"这个<em>字段</em>可以没有"；<code>clear?.()</code> 是在执行"这个<em>函数</em>要是没有，就别调了"。</strong>前者是类型标注，一行代码都不产生；后者是实打实的运行时动作。
+  </div>
+
+  <p><strong>路径二：compact 之后</strong>——这一处的注释信息量极大：</p>
+
+  <pre><code>if (isMainThreadCompact) {
+    // getUserContext is a memoized outer layer wrapping getClaudeMds() →
+    // getMemoryFiles(). If only the inner getMemoryFiles cache is cleared,
+    // the next turn hits the getUserContext cache and never reaches
+    // getMemoryFiles(), so the armed InstructionsLoaded hook never fires.
+    // Manual /compact already clears this explicitly at its call sites;
+    // auto-compact and reactive-compact did not — this centralizes the
+    // clear so all compaction paths behave consistently.
+    getUserContext.cache.clear?.()
+    resetGetMemoryFilesCache('compact')
+    ...
+}</code></pre>
+  <span class="src">claudecode-src/src/services/compact/postCompactCleanup.ts:51-60</span>
+
+  <p>这段注释同时告诉了我们三件事：</p>
+
+  <ul>
+    <li><strong>缓存是两层套娃的</strong>：外层 <code>getUserContext</code> 包着内层 <code>getMemoryFiles</code>。只清内层没用——外层一命中就直接返回了，根本走不到内层。<strong>这是 memoize 嵌套的经典坑</strong>：清缓存必须从最外层清起，否则等于没清。</li>
+    <li><strong>手动 <code>/compact</code> 早就在各自的调用点清了</strong>，但 auto-compact 和 reactive-compact <strong>之前漏了</strong>——这条注释记录的正是一次 bug 修复：把清理动作收拢到一处，让所有 compact 路径行为一致。</li>
+    <li>所以现在的事实是：<strong>不只手动 <code>/compact</code>，自动 compact 也会让 CLAUDE.md 重新读盘。</strong></li>
+  </ul>
+
+  <p>结论——想让新版 CLAUDE.md 真的生效，可靠的做法是：<strong>重启会话</strong>、<strong><code>/clear</code></strong>，或者<strong>触发一次 compact</strong>。</p>
+
+  <div class="note">
+    <strong>一个特例，很多人会在这里想岔。</strong><br><br>
+    如果是 <strong>Claude 自己用 Edit 工具改了 CLAUDE.md</strong>，那么这次 Edit 的 <code>tool_use</code> 和 <code>tool_result</code> 都躺在消息历史里，模型<strong>"知道"这个文件被改过</strong>、甚至知道改成了什么。<br><br>
+    但这<strong>不等于</strong> memoize 的 <code>userContext.claudeMd</code> 被刷新了。前者是"历史里有一条记录说文件变了"，后者是"注入到 messages[0] 的那份项目指令正文换了"。<strong>两条完全独立的通道。</strong>模型可能一边在第 0 条消息里读着旧规矩，一边在第 30 条消息里看着自己刚把规矩改了。
+  </div>
+
+  <div class="note">
+    <strong>另一个证据边界。</strong>常见说法称"auto memory 的 MEMORY.md 默认只加载前 200 行 / 25KB"。<strong>本地这份快照里没有找到这两个数字。</strong>能查到的是一个<strong>推荐上限</strong>常量：<br>
+    <pre><code>// Recommended max character count for a memory file
+export const MAX_MEMORY_CHARACTER_COUNT = 40000
+
+export function getLargeMemoryFiles(files: MemoryFileInfo[]): MemoryFileInfo[] {
+  return files.filter(f =&gt; f.content.length &gt; MAX_MEMORY_CHARACTER_COUNT)
+}</code></pre>
+    <span class="src">claudecode-src/src/utils/claudemd.ts:91-92 · 1132-1134</span>
+    看清楚它的用法：<code>getLargeMemoryFiles()</code> 只是<strong>把超标的文件挑出来</strong>（用于提示），<strong>并不截断</strong>。所以在这份快照里，能确证的只有"CLAUDE.md 是完整加载的、超大文件会被标记出来"，"默认只读前 200 行"<strong>无法证实</strong>。
+  </div>
+
+  <h3>黑色幽默：这个 bug 顺手保护了你的缓存</h3>
+
+  <p>回到本页第二节讲的缓存前缀链。CLAUDE.md 落在 <code>messages[0]</code>——<strong>整条消息链的最前面</strong>。</p>
+
+  <p>假设 memoize 不存在，你改一次 CLAUDE.md 就立刻生效，会发生什么？</p>
+
+  <pre><code>tools      ✓ 没变，命中
+system     ✓ 没变，命中
+messages[0]  CLAUDE.md v1 → v2   ✗ 从这里开始全废
+messages[1]  U1                  ✗ 跟着废（尽管它一个字都没改）
+messages[2]  A1                  ✗ 跟着废
+...
+</code></pre>
+
+  <p>严格前缀匹配的残酷之处就在这里：<strong>不是"改了哪条废哪条"，而是"改了哪条，它之后的全废"。</strong>动一个最靠前的字节，后面几万 token 的缓存全部作废。</p>
+
+  <p>（精确说法：旧缓存不会被立刻删除，它还在服务端躺着，只是<strong>新请求用不上它</strong>；服务端从第一个不同点开始重算，并为新前缀建立新缓存。所以正确的表述是<strong>"最长可匹配前缀缩短了"</strong>，不是"缓存被清空了"。）</p>
+
+  <p>于是那个 memoize——不管它当初是不是有意的——<strong>顺手把你的缓存前缀钉死了</strong>：会话中途 CLAUDE.md 怎么改，请求里那一段都纹丝不动。一个看起来像 bug 的行为，恰好符合"频繁变化的内容绝不能放在前缀里"这条戒律。<strong>（这笔账怎么算，全在 <a href="../deep-dives/q12-prompt-cache-engineering.html">q12</a>。）</strong></p>
+
+  <h2>八、合起来：一次请求的完整装配流水线</h2>
+
+  <p>现在把所有零件装回去。<code>query.ts</code> 里真实的顺序是这样的：</p>
+
+  <pre><code>getMessagesAfterCompactBoundary(messages)     // :365  从本地全量历史里切出"活动上下文"
+  → applyToolResultBudget(...)                // :379  单条工具结果超预算 → 卸载到磁盘 / 替换正文
+  → snipCompactIfNeeded(...)                  // :400  feature: HISTORY_SNIP
+  → deps.microcompact(...)                    // :411  清掉旧 tool_result 的正文
+  → context collapse 投影 / commit             // :428  "Runs BEFORE autocompact"（这一步下面单独解释）
+  → autocompact                                       整段历史重写成摘要
+
+  → prependUserContext(messagesForQuery, ...)  // :660  贴上 CLAUDE.md（memoize 过的那份）
+  → normalizeMessagesForAPI(...)               // claude.ts:1266  削成 API 认识的形状
+  → ensureToolResultPairing(...)               // claude.ts:1301  补齐孤儿 tool_use
+  → stripAdvisorBlocks / stripExcessMediaItems // claude.ts:1305-1312
+  → addCacheBreakpoints(...)                          打缓存标记
+  → 发出去</code></pre>
+  <span class="src">claudecode-src/src/query.ts:365-430 / :660 · src/services/api/claude.ts:1266-1319</span>
+
+  <p>其中那一整条压缩链（<code>applyToolResultBudget</code> → <code>snip</code> → <code>microcompact</code> → <code>collapse</code> → <code>autocompact</code>）是 <a href="../deep-dives/q11-context-recycling.html">q11 · 上下文五级回收</a> 的整章内容，本页只需要知道它<strong>夹在"切出活动上下文"和"贴 CLAUDE.md"之间</strong>。<strong>这五道就是第三节说的"压缩分好几档轻重"</strong>：从上到下一道比一道狠，最后那道 <code>autocompact</code> 正是最重的一档——<strong>把整段历史交给模型重写成一个摘要</strong>。</p>
+
+  <h3>那行 <code>context collapse 投影 / commit</code> 到底在干什么</h3>
+
+  <p>流水线里就它俩词最不透明，这里说清——因为它恰好是本页"本地全量 vs 发出去的那一截"这个主题的<strong>最漂亮的一个例子</strong>。</p>
+
+  <p><strong>collapse（折叠）</strong>本身很好懂：把历史里一段陈年旧账<strong>换成一条摘要</strong>，让它占的 token 少一大截。真正讲究的是它<strong>怎么落地</strong>——原文注释一句话给完了：</p>
+
+  <pre><code>// Project the collapsed context view and maybe commit more collapses.
+// Runs BEFORE autocompact so that if collapse gets us under the
+// autocompact threshold, autocompact is a no-op and we keep granular
+// context instead of a single summary.
+//
+// Nothing is yielded — the collapsed view is a read-time projection
+// over the REPL's full history. Summary messages live in the collapse
+// store, not the REPL array.</code></pre>
+  <span class="src">claudecode-src/src/query.ts:428-436 · applyCollapsesIfNeeded 在 :441，结果落到 messagesForQuery 在 :446</span>
+
+  <p>拆成两个词：</p>
+
+  <ul>
+    <li><strong>commit（提交一次折叠）</strong>：真的去<strong>生成一条摘要</strong>，并把它记进一个<strong>专门的折叠仓库</strong>（collapse store）。注意这个仓库<strong>跟界面上那个完整历史数组是分开的</strong>——摘要<strong>不会</strong>被写进 <code>messages[]</code> 顶掉原来的消息。原始消息一条没少，还在原地躺着。</li>
+    <li><strong>投影（projection）</strong>：既然摘要在另一个仓库里，那模型怎么看到折叠后的效果？——<strong>每次发请求的时候现算一份"折叠后的视图"</strong>：拿完整历史，对照折叠仓库，把已经被折叠掉的那几段<strong>在这一份副本里</strong>换成摘要，然后把这份副本发出去。原始数组<strong>一个字节都没动</strong>。注释里 <code>read-time projection</code>（读的时候才生成的视图）说的就是这件事。</li>
+  </ul>
+
+  <p>所以"折叠"<strong>不是一次破坏性的删除，而是一层每轮现算的视图</strong>——正是第四节那张表的老结论：<strong>本地 transcript 是事实源，只增不减；发出去的那一截是每轮重新推导出来的。</strong>折叠只作用于后者。</p>
+
+  <p>至于注释里那句 <code>Runs BEFORE autocompact</code>，讲的是<strong>顺序为什么这么排</strong>：先折叠一遍，如果折完体积已经降到 autocompact 的阈值以下，那 autocompact 这一步就<strong>什么都不用干了</strong>——于是你保住的是一份"局部换成摘要、其余细节还在"的上下文，而不是被整段碾成<strong>一个</strong>大摘要。<strong>先动刀轻的，能不动刀重的就不动。</strong>（折叠的完整机制、跟 microcompact / autocompact 的分工，全在 <a href="../deep-dives/q11-context-recycling.html">q11 · 上下文五级回收</a>。）</p>
+
+  <h3>倒数第二步的 <code>addCacheBreakpoints</code>：所谓"打缓存标记"，具体打的是什么</h3>
+
+  <p>这一步前面一直用"打缓存标记"这种笼统说法带过，这里把具体写法交代清楚——<strong>因为缓存不是自动全开的，客户端必须主动指出"缓存到这里为止"。</strong>做法是在某个内容块上挂一个叫 <code>cache_control</code> 的字段：</p>
+
+  <pre><code>export function getCacheControl(...): {
+  type: 'ephemeral'
+  ttl?: '1h'
+  scope?: CacheScope
+} {
+  return {
+    type: 'ephemeral',
+    ...
+  }
+}</code></pre>
+  <span class="src">claudecode-src/src/services/api/claude.ts:358-370</span>
+
+  <p><strong>这个字段就是一个"缓存断点"（breakpoint）。</strong>服务端看到它，就把<strong>从整份请求的最开头一路到这个标记为止</strong>的那一整段前缀存下来；下次请求只要这段前缀逐字节一样，就能直接复用（也就是第五节讲的"字节照发，但钱不重收"）。<strong>一次请求里能挂的断点数量是有限的</strong>，所以"往哪儿挂"本身就是一门手艺。</p>
+
+  <p>这个返回值里三个字段各说一件事，逐个交代清楚，别把它们当装饰：</p>
+
+  <div class="tw">
+  <table>
+    <thead><tr><th>字段</th><th>它在回答什么问题</th><th>具体是什么</th></tr></thead>
+    <tbody>
+      <tr>
+        <td><code>type: 'ephemeral'</code></td>
+        <td>这是<strong>哪一类</strong>缓存？</td>
+        <td>ephemeral = <strong>短命的</strong>。它是在挑明这份缓存的<strong>性质</strong>：它<strong>不是持久存储</strong>——你不能给它起名字，不能主动删它，也不能指望它一直在；<strong>躺一会儿没人用，服务端就自己把它扔了。</strong>目前源码里这个字段<strong>只有这一个取值</strong>，所以它更像是协议给未来别的缓存类型留的一个位置。</td>
+      </tr>
+      <tr>
+        <td><code>ttl?: '1h'</code></td>
+        <td>这份缓存能<strong>活多久</strong>？</td>
+        <td>TTL = time-to-live。<strong>不传就是默认档，传了就升到 1 小时。</strong>默认档是多久？统计 token 用量的地方漏了底——那里的字段分成 <code>ephemeral_5m_input_tokens</code> 和 <code>ephemeral_1h_input_tokens</code> 两栏<span class="src">claudecode-src/src/services/api/claude.ts:2958-2963</span>，可见<strong>默认那档是 5 分钟</strong>。所以"档次"真正体现在这里：<strong>5 分钟一档、1 小时一档</strong>，活得越久越贵。</td>
+      </tr>
+      <tr>
+        <td><code>scope?: CacheScope</code></td>
+        <td>这份缓存<strong>谁能用</strong>？</td>
+        <td><code>type CacheScope = 'global' | 'org'</code><span class="src">claudecode-src/src/utils/api.ts:80</span>——共享范围。默认只有你自己这条会话能命中；标成更大的范围，就可以跨会话、跨人复用同一份已经算好的前缀（比如那段人人都一样的 system prompt）。</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>所以 <code>type: 'ephemeral'</code> 这一行传达的信息其实很实在：<strong>你挂的不是一份存档，是一份随时会过期的临时结果。</strong>它活不活得到你下一次请求，取决于你隔了多久再开口——这也正是为什么 <code>ttl</code> 值得单独调，以及为什么"缓存到底有没有命中"需要一个专门的诊断器。</p>
+
+  <p>ClaudeCode 的选择是：<strong>消息层面只挂一个</strong>，就挂在<strong>最后一条消息</strong>上——</p>
+
+  <pre><code>const markerIndex = skipCacheWrite ? messages.length - 2 : messages.length - 1</code></pre>
+  <span class="src">claudecode-src/src/services/api/claude.ts:3063-3090</span>
+
+  <p>挂在最后一条，意味着<strong>把"从 tools 一直到本轮全部历史"这一整条前缀整个存进缓存</strong>，下一轮请求只要在它后面追加新内容，前面这一大截就全命中。（为什么只挂一个而不是多挂几个、<code>ttl</code> 怎么选、缓存被打破了怎么诊断——那是 <a href="../deep-dives/q12-prompt-cache-engineering.html">q12</a> 的整章内容。本页只要求认得 <code>cache_control</code> 这个名字，知道它是<strong>显式挂上去的一个断点</strong>就够了。）</p>
+
+  <p><code>ensureToolResultPairing</code> 值得单独提一句，因为它是<strong>最容易在半夜炸掉的地方</strong>：Anthropic 协议硬性规定，assistant 消息里出现过的每一个 <code>tool_use</code>，紧接着的 user 消息里<strong>必须</strong>有相同 <code>tool_use_id</code> 的 <code>tool_result</code>，少一个，服务端<strong>直接返回 HTTP 400</strong>——就是那个"你这个请求本身不合法，我根本不打算处理"的状态码，整个请求当场失败。而用户随时可能 Ctrl-C——工具还没跑完，历史里就留下一个<strong>孤儿 <code>tool_use</code></strong>（有调用、没结果）。<strong>用户一个 Ctrl-C，你的下一个请求就 400</strong>，这个函数专门收拾这种残局。</p>
+
+  <h3>整个状态机，两条公式</h3>
+
+  <pre><code>localTranscript = compactedHistory
+                + humanMessages
+                + assistantMessages
+                + toolResults
+                + attachments                     ← 只增不减，磁盘上能到 GB 级
+
+request         = currentSystemBlocks
+                + prependedProjectContext         ← 每轮现贴，内容却是 memoize 冻住的
+                + normalize(localTranscript)      ← 切、压、洗之后的那一截
+                + currentToolSchemas
+                + cacheMarkers                    ← 每次重造，一次性</code></pre>
+
+  <p>当模型又吐出一个 <code>tool_use</code>：</p>
+
+  <pre><code>localTranscript += assistantToolUse
+executeToolLocally()                   // ← 效果在这里发生，模型碰不到
+localTranscript += userToolResult
+重新构造完整 request                    // ← 注意：重新构造，不是打补丁
+再次调用 API</code></pre>
+
+  <p><strong>"重新构造，不是打补丁"</strong>——这七个字是本页的技术内核。request 是一个<strong>每轮从 localTranscript 现推导出来的纯函数结果</strong>，不是一个被增量修改的长寿对象。正因为它是现推导的，harness 才敢在中间任意插入压缩、清洗、重排、注入。<strong>无状态协议逼出了无状态构造，无状态构造反过来给了 harness 完全的自由。</strong></p>
+
+  <h2>九、全景对照</h2>
+
+  <div class="tw">
+  <table>
+    <thead><tr><th>维度</th><th><span class="tag tag-cc">ClaudeCode</span></th><th><span class="tag tag-cx">Codex</span></th></tr></thead>
+    <tbody>
+      <tr><td>API</td><td>Anthropic Messages</td><td>OpenAI Responses</td></tr>
+      <tr><td>顶层系统指令</td><td><code>system[]</code>（可分块，逐块挂缓存标记）</td><td><code>instructions: String</code>（一整个字符串）</td></tr>
+      <tr><td>历史</td><td><code>messages[]</code>（二级：message → content block）</td><td><code>input: Vec&lt;ResponseItem&gt;</code>（扁平：条目即一等公民）</td></tr>
+      <tr><td>工具调用</td><td>assistant 消息里的 <code>tool_use</code> block</td><td><code>FunctionCall</code> 条目（独立 item）</td></tr>
+      <tr><td>工具结果</td><td>user 消息里的 <code>tool_result</code> block</td><td><code>FunctionCallOutput</code> 条目（独立 item）</td></tr>
+      <tr><td>配对字段</td><td><code>tool_use_id</code></td><td><code>call_id</code></td></tr>
+      <tr><td>内存活动历史</td><td>React state 的 <code>messages</code> 数组<span class="src">REPL.tsx:1214</span></td><td><code>ContextManager { items: Vec&lt;ResponseItem&gt; }</code><span class="src">context_manager/history.rs:37</span></td></tr>
+      <tr><td>磁盘真相源</td><td><code>~/.claude/projects/&lt;path&gt;/&lt;session-id&gt;.jsonl</code></td><td><code>~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl</code></td></tr>
+      <tr><td>本地 SQL</td><td>当前公开源码里没看到消息用 SQL 存</td><td>SQLite <code>threads</code> 表，存 <code>rollout_path</code>（索引，非消息仓库）</td></tr>
+      <tr><td>用户输入历史</td><td>就在 transcript 里</td><td>另有 <code>~/.codex/history.jsonl</code>（只是命令召回）</td></tr>
+      <tr><td>网络调用</td><td>每次发完整 active messages</td><td>HTTP 全量；同一 turn 内 WebSocket 可发 delta</td></tr>
+      <tr><td>服务端续接</td><td>只靠 prompt cache（计算增量）</td><td>prompt cache <strong>+</strong> turn 内 <code>previous_response_id</code>（真·网络增量）</td></tr>
+      <tr><td>服务端存历史？</td><td>不存（协议无状态）</td><td><code>store = false</code>（仅 Azure 端点例外）<span class="src">client.rs:898</span></td></tr>
+      <tr><td>怎么让缓存命中</td><td>在内容块上挂 <code>cache_control</code> 显式断点（"缓存到这里为止"，见第八节）<span class="src">claude.ts:358-370 · 3063-3090</span></td><td>给服务端一个路由键 <code>prompt_cache_key = thread_id</code>（"同一 thread 请往同一处送"）<span class="src">client.rs:469-473</span></td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>看完这张表，一个大结论浮出来：<strong>两家的分歧几乎全部来自协议，而不是品味。</strong>Anthropic 的二级消息结构逼出了"工具结果假扮 user 消息"；Responses 的扁平条目流让 <code>function_call_output</code> 可以独立存在，也正因为条目独立，<strong>"只发新条目"这件事才在协议层面成立</strong>——Codex 那条 <code>previous_response_id</code> 增量通道，本质上是<strong>被它的数据模型允许出来的</strong>，不是它比谁更聪明。</p>
+
+  <h2>可以内化什么</h2>
+
+  <ul>
+    <li><strong>"模型记得"永远是幻觉，历史的所有权在客户端。</strong>这不是一个实现细节，而是整个 harness 架构的地基。正因为服务端不持有权威副本，你才敢在本地随便压缩、编辑、分叉、重放。<strong>你自己写 agent，第一天就该把这条刻在脑门上：会话状态是你的，不是 API 的。</strong></li>
+
+    <li><strong>把"本地 transcript"和"活动上下文"两个概念分开，一辈子受用。</strong>前者只增不减、能到 GB 级、是事实源；后者每轮重算、被反复砍小、是发出去的那一截。绝大多数关于"上下文/压缩/缓存"的困惑，根子都是把这两个东西混成一个。</li>
+
+    <li><strong>问"有几块"之前，先问"你在看哪一层"。</strong>协议容器（3 个）、内容语义（七八类）、缓存前缀链（一条），三种切法都对，混着说必然打架。<code>tool_result</code> 不是第四个顶层字段，它是 <code>messages[] → user → content block</code>——这类"层级搞错"的错误，比"记错常量"危险得多。</li>
+
+    <li><strong>上下文变胖的主力是工具循环，不是用户话多。</strong>用户按一次回车，harness 背后可能打了 5 次 API。所以"限制轮数"这种配置项，你得先搞清它限的是哪一种轮（ClaudeCode 的 <code>maxTurns</code> 限的是<strong>小</strong>轮）；所有压缩机制的靶子，也几乎全是<strong>工具结果</strong>。</li>
+
+    <li><strong>"每次重发全部"不是笨，是把分布式问题降级成单机问题。</strong>代价是流量，收益是：好重试、不必粘住同一台后端机器（无 sticky session）、可本地编辑、可切后端、不会状态不一致。<strong>而流量根本不是主要成本——算力才是</strong>：真正贵的是每一轮把整段历史重新 prefill 一遍，那笔账 prompt cache 已经替你付了。下次再有人说"这设计好浪费"，先问他浪费的是哪一种资源。</li>
+
+    <li><strong>真正的"网络增量"是只发对方不可能知道的东西。</strong>Codex 那句 <code>Server-returned output items are treated as part of the baseline so we do not resend them</code> 是本页最锋利的一刀：模型自己生成的 <code>function_call</code>，服务端自己记得，重发它毫无意义；只有 <code>function_call_output</code>——<strong>意图作用于真实世界之后产生的效果</strong>——才是客户端独有的信息。这跟"模型只产生意图、不产生效果"是同一句话的两个面。</li>
+
+    <li><strong>用编译器守护那些"迟早会被忘掉的规矩"。</strong><code>responses_request_properties_match</code> 用穷尽解构，逼得任何人加一个新请求字段都必须显式回答"它变了还能不能复用"。这类 bug 的失败模式是<strong>静默的行为错误</strong>，不是崩溃——正是最该用类型系统钉死的那一类。<strong>这个手法你换到任何语言、任何项目里都成立：能让编译器问的问题，就别指望人记得问。</strong></li>
+
+    <li><strong>缓存的粗暴之处：改前面一个字节，后面全废。</strong>严格前缀匹配意味着"最长可匹配前缀缩短"，不是"哪条改了废哪条"。所以内容必须<strong>按变化频率排序</strong>——越稳定越靠前。CLAUDE.md 被赶出 <code>system</code>（它天天变）是这一条推论；<strong>MCP</strong> 工具要延迟加载（defer loading）也是。<em>MCP（Model Context Protocol）是一套开放协议，让 harness 可以挂载由外部程序提供的工具——数据库、浏览器、公司内部系统，谁都能写一个挂上来。</em>问题在于：每挂一个 MCP server，它的工具声明就得塞进 <code>tools[]</code>，而 <code>tools[]</code> 正好排在整条前缀链的<strong>最前头</strong>。挂得越多，前缀越胖；哪个 server 一升级改了工具描述，它后面几万 token 的缓存跟着一起废。所谓 defer loading，就是"真用到那个工具时才把它的声明放进请求"——本质上是在<strong>保护前缀</strong>。<strong>而本页那个看起来像 bug 的 memoize，恰好也把最靠前的那一段钉死了。</strong></li>
+  </ul>
+
+  <p>再往下：<strong>"这份重发的东西胀到装不下了怎么办"</strong>是 <a href="../deep-dives/q11-context-recycling.html">q11 · 上下文五级回收</a>；<strong>"重发这么多为什么还不算太亏"</strong>是 <a href="../deep-dives/q12-prompt-cache-engineering.html">q12 · prompt cache 工程</a>；<strong>"小轮次内部，工具到底什么时候被启动"</strong>是 <a href="../deep-dives/q10-streaming-tool-calls.html">q10 · 流式工具调用</a>。这一页只管一件事：<strong>这份东西是怎么一轮一轮攒起来的。</strong></p>
+
+  <div class="rel">
+    <h4>相关</h4>
+    <ul>
+    <li><a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 怎么被调用</a></li>
+    <li><a href="../deep-dives/q1-context-assembly.html">Q1 · 上下文怎么塞进 LLM</a></li>
+    <li><a href="../deep-dives/q11-context-recycling.html">Q11 · 上下文五级回收</a></li>
+    <li><a href="../concepts/05-context-state.html">05 · State &amp; Context</a></li>
+    </ul>
+  </div>
+
+  <div class="foot">
+    源码分析基于 <a href="https://github.com/Rito-w/ClaudeCode">Rito-w/ClaudeCode</a>（非官方 source-map 还原快照）与 <a href="https://github.com/openai/codex">openai/codex</a>。所有论断可指到 文件:行号。
+  </div>
+
+</div>
+</body>
+</html>

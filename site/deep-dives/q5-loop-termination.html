@@ -1,0 +1,1059 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent-loop 如何判断结束？ · WTFisHarness</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<div class="wrap">
+
+  <nav class="nav">
+    <a href="../index.html" class="home">WTFisHarness</a>
+    <a href="../index.html#foundations">前置知识</a>
+    <a href="../index.html#concepts">九大组件</a>
+    <a href="../index.html#deep">专项深挖</a>
+    <a href="../graph.html">关系图</a>
+    <span class="spacer"></span>
+    <a href="https://github.com/Rito-w/ClaudeCode">ClaudeCode</a>
+    <a href="https://github.com/openai/codex">Codex</a>
+  </nav>
+
+  <div class="crumb"><a href="../index.html#deep">专项深挖</a> / q5 · loop-termination</div>
+
+  <h1>agent-loop 如何判断结束？</h1>
+  <p class="lede">你让一个 AI 助手改一个 bug：它读文件、改代码、跑测试、看报错、再改……然后在某个时刻停下来，把控制权还给你，说「好了」。问题是——<strong>它怎么知道自己「干完了」？</strong>是模型自己说「我完成了」，还是程序在某处判定「不用再转了」？转了太多圈会不会有人强制刹车？钱花超了、你按了 Ctrl+C，又分别从哪儿退出？下面把 <span class="tag tag-cc">ClaudeCode</span> 和 <span class="tag tag-cx">Codex</span> 两个真实项目的源码逐条摊开，对照着看它们各自怎么回答这个问题。</p>
+
+  <h2>零、先把这个圈转一遍</h2>
+
+  <p>直接进源码之前，我们先把上面那个改 bug 的场景<strong>慢动作</strong>放一遍。这一节不出现任何代码，目的只有一个：让「一轮」这个词变成一幅具体的画面。<strong>已经熟悉 agent 主循环的话，可以直接跳到第一节。</strong></p>
+
+  <p>你在终端里敲下一句：「<em>test_parser 挂了，帮我看看</em>」，然后回车。接下来发生的事，可能和你想的不太一样——</p>
+
+  <p><strong>第一步，程序（而不是模型）攒了一个请求发出去。</strong>它把你这句话、之前的对话记录、还有一份「你可以使用的工具清单」（能读文件的 <code>Read</code>、能跑命令的 <code>Bash</code>、能改文件的 <code>Edit</code>……）打成一个包，发给模型的 HTTP 接口。注意这份工具清单只是<em>说明书</em>：它告诉模型「有这些工具、每个工具要填什么参数」，仅此而已。</p>
+
+  <p><strong>第二步，模型回话了，但它没干活。</strong>这是整件事里最反直觉、也最关键的一点：<strong>模型是一个只会「想」和「说」的东西，它没有手。</strong>它读不了你的文件，也执行不了任何命令。它能做的，是在回复里说一句：「<em>我要用 Read 这个工具，参数是 tests/test_parser.py</em>」。这句结构化的「我想调用某工具」的请求，在协议里就叫 <strong><code>tool_use</code></strong>。它是一个<em>意图</em>，不是一个<em>动作</em>。</p>
+
+  <p><strong>第三步，真正动手的是程序。</strong>套在模型外面的这层程序——本站叫它 <strong>harness</strong>（马具、挽具：给一匹只会跑的马套上缰绳和车，它才拉得动东西）——看见这个 <code>tool_use</code>，才真的去调操作系统把那个文件读出来。读完，它把文件内容包成一条 <strong><code>tool_result</code></strong>（工具执行结果），连同之前所有对话，<em>再发一次</em>请求给模型。</p>
+
+  <p><strong>第四步，模型接着想。</strong>它现在「看见」了文件内容，于是可能说：「<em>我要用 Bash 跑一下 pytest</em>」——又一个 <code>tool_use</code>。程序又去跑、又把结果塞回去……如此往复。</p>
+
+  <p>看出来了吗：<strong>「调一次模型 → 把它要的工具跑一遍 → 把结果塞回去」这么一个完整往返，就是本页说的「一轮」。</strong>所谓 <strong>agent loop（agent 主循环）</strong>，就是程序不停地转这个圈。而本页要问的问题只有一个：<strong>什么时候不转了？</strong></p>
+
+  <p>先剧透答案的骨架，你带着它读后面会轻松很多：<strong>模型这一轮如果还在请求调工具，就说明活没干完，再转一圈；哪一轮它不再请求任何工具、只是纯粹跟你说话了（「我看了下，是 tokenizer 少处理了一个转义符，已经修好并跑通测试了」），那就是它在收尾。</strong>整件事就这么朴素——「有没有 <code>tool_use</code>」这一个信号，撑起了两个项目的整个终止判断。</p>
+
+  <div class="note">
+    <strong>「一轮」这个词，有个坑先提前打个预防针。</strong>本页统一把上面那个完整往返叫「<strong>一轮</strong>」（英文 turn），它对应 ClaudeCode 源码里 <code>turnCount</code> 每次 +1 的那一次迭代——这是本页的<em>计量单位</em>，请记住它。
+    <p><strong>但是：Codex 的源码把 turn 这个词用在了完全不同的粒度上。</strong>它那个叫 <code>run_turn</code> 的函数，内部包着一整个 <code>loop</code>，会转很多很多「轮」——换句话说，Codex 源码里的一个 "turn" ≈ 本页说的<em>一整个循环</em>（你一次提问所引发的全部工作），而不是一轮往返。这不是谁写错了，只是两个项目对同一个词的取值不同。<strong>读到第三节看见 <code>run_turn</code> 时请把这句话捡回来</strong>，我到时候会再提醒你一次。</p>
+  </div>
+
+  <div class="note">
+    <strong>下面这张表是<em>查阅用</em>的，不用现在背，更不用现在读完。</strong>它把本页会用到的词一次性摊在这儿，方便你读到一半卡住时倒回来查一眼。每个词在正文里第一次出现时，我都会就地再解释一遍——<strong>所以你完全可以现在跳过这张表，直接往下读。</strong>
+  </div>
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>词</th><th>一句话是什么</th><th>展开讲在哪</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>agent</strong></td><td>能自己一步步干活、而不是只回答一句话的 AI</td><td><a href="../foundations/f1-what-is-agent-harness.html">前置1</a></td></tr>
+        <tr><td><strong>harness</strong></td><td>套在模型外面、让它真能读文件跑命令的那层程序（本页拆的就是它）。核心思想：<strong>模型只产生<em>意图</em>、不产生<em>效果</em></strong></td><td><a href="../foundations/f1-what-is-agent-harness.html">前置1</a></td></tr>
+        <tr><td><code>tool_use</code></td><td>模型回复里那句「我想调用某工具」的<em>请求</em>。它自己执行不了，只能提请求</td><td><a href="../foundations/f2-how-llm-is-called.html">前置2</a></td></tr>
+        <tr><td><code>tool_result</code></td><td>harness 真的把工具跑完之后，塞回给模型的那条<em>结果</em></td><td><a href="../foundations/f2-how-llm-is-called.html">前置2</a></td></tr>
+        <tr><td><strong>一轮 / turn</strong></td><td>本页的计量单位：「调一次模型 → 跑一遍工具 → 把结果塞回去」一个完整往返。<em>注意 Codex 源码用这个词的粒度不同，见上面那个预防针</em></td><td>本节</td></tr>
+        <tr><td><code>token</code></td><td>模型眼里的「字」——文本被切成的小块，模型按块计价、按块计数</td><td><a href="../foundations/f2-how-llm-is-called.html">前置2</a></td></tr>
+        <tr><td><code>context window</code></td><td>一次请求最多能塞进模型的 token 上限（比如 27.2 万）。塞爆了服务器直接拒收</td><td><a href="../foundations/f2-how-llm-is-called.html">前置2</a></td></tr>
+        <tr><td><code>stop_reason</code></td><td>模型<em>这一次生成</em>为什么停下来的标记（说完了 / 撞到长度上限 / ……）。<strong>本页的一个主要发现是：两个项目都<em>不</em>拿它当终止判据</strong></td><td><a href="../foundations/f2-how-llm-is-called.html">前置2</a></td></tr>
+        <tr><td><code>system</code>/<code>user</code>/<code>assistant</code></td><td>消息数组里每条消息的角色标签。<code>system</code> = 开场定规矩的话；<code>user</code> = 用户侧说的（<code>tool_result</code> 也伪装成这个角色塞回去）；<strong><code>assistant</code> = 模型自己说的话</strong>。本页反复出现的「assistant 消息」= 模型这一轮吐出的那条回复</td><td><a href="../foundations/f2-how-llm-is-called.html">前置2</a></td></tr>
+        <tr><td><strong>压缩 / compact</strong></td><td>对话历史太长快塞爆 context window 时，让模型把它总结成一段短摘要，用摘要顶掉原文</td><td><a href="q4-compaction-prompt.html">q4</a></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>还有 TypeScript / Rust 的语法。<strong>本页不预设这两门语言的基础</strong>：每段代码后面都跟一小段「<strong>这段语法怎么读</strong>」，把不常见的写法就地点一句（<code>async function*</code>、<code>Result</code>、<code>Option</code>、<code>Arc</code>、<code>match</code>、<code>?</code>、闭包 <code>|x|</code>……）。<strong>不需要提前学，读到哪解释到哪。</strong>想系统对照可以另开一页 <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · TS / Rust 语法速览</a> 放旁边。</p>
+
+  <div class="key">
+    <span class="l">直接回答</span>
+    <strong>两个项目都不看 <code>stop_reason == "end_turn"</code>。</strong>它们判断「要不要再干一轮」用的是同一个信号——<strong>模型这一轮有没有发起工具调用</strong>（也就是刚讲的 <code>tool_use</code>）：还在请求调工具，就说明活没干完，再转一圈；这一轮只是在跟你说话、没请求任何工具，就准备收尾。两边连循环里那个控制变量都不约而同地叫 <code>needsFollowUp</code> / <code>needs_follow_up</code>（字面意思「还需不需要跟进」）。
+    <p>真正的差别不在「怎么判断干完了」，而在<strong>「怎么防止它跑飞」</strong>——毕竟一个不停转圈、每转一圈都花钱的程序，万一陷进死循环，烧的是真金白银。<span class="tag tag-cc">ClaudeCode</span> 为此装了一整套刹车；<span class="tag tag-cx">Codex</span> 几乎什么都不装，把宝押在「自动压缩总能把上下文压回安全线」这一件事上。这些刹车具体长什么样、各自卡在哪一行触发，下面二、三两节逐个拆开。</p>
+  </div>
+
+  <div class="note">
+    <strong>先把「防跑飞机制」分个类，三个词，后面一直用。</strong>本页会反复说到各种「不让它一直转下去」的手段。它们其实分三种，性质很不一样，混在一起看容易糊涂：
+    <ul>
+      <li><strong>硬闸</strong>——<em>到点就强制停</em>，不管模型自己想不想继续。借用 <a href="../foundations/f1-what-is-agent-harness.html">前置1</a> 那道「闸门」的比喻：闸 = 到了阈值就把水断掉的阀门。比如「最多转 30 轮」「最多花 5 美元」。特点是<strong>确定性</strong>：到点必停，不商量。</li>
+      <li><strong>软劝</strong>——<em>递句话劝它自己停</em>。往对话里塞一条消息（「预算快用完了，收着点」），至于停不停，模型说了算。特点是<strong>不确定</strong>：模型可以不听。</li>
+      <li><strong>自救 / 兜底</strong>——<em>不停，但设法把危险状态消掉</em>。典型就是「压缩」：上下文快塞满了，不是停下来报错，而是把历史压短、接着跑。特点是<strong>它根本不是刹车，是续命</strong>。</li>
+    </ul>
+    这三样统称<strong>「护栏」</strong>（guardrail）——泛指一切「防止 agent 跑飞」的机制。所以后文说「Codex 只留压缩这一根护栏」，意思是：<strong>它一道硬闸都没设，唯一的防跑飞手段是第三类那个「自救」。</strong>这句话读起来有点惊悚，但它就是事实，3.4 会拿源码注释坐实。
+    <p>另外还有一个本页高频词，一并定义了：<strong>「抢救」</strong>。它指的是下面这个<strong>三步动作</strong>——本来是要报错退出的，结果被硬拗成了继续：</p>
+    <ol>
+      <li>出事了（比如拼好的请求太长，被服务器拒收）。<strong>按理说，这时候该报错、该退出。</strong></li>
+      <li>但 harness 不退出。它先<strong>自动补救一把</strong>：换个参数把请求重发一遍 / 把对话历史压短 / 塞一条消息让模型接着写。</li>
+      <li>补救完，<strong>回到循环里重试一次</strong>。这次要还是不行，才真的退出。</li>
+    </ol>
+    <p>按上面的三分类，抢救属于第三类（自救）。你会看到 ClaudeCode 有整整一套抢救路径；而 Codex 在同样的位置<em>一次都不抢救</em>，直接把错误抛上去——这是两者最大的气质差异之一。</p>
+  </div>
+
+  <h2>一、两个项目共同的核心判据：needsFollowUp</h2>
+
+  <p>先把结论画清楚，再进细节。两个项目的主循环骨架是一致的：调一次模型 → 看这一轮的输出里<strong>有没有工具调用</strong> → 有就执行工具、把结果回填、再转一圈；没有就落入「该不该收尾」的判定。注意 <code>stop_reason</code> 从头到尾<strong>不参与</strong>循环控制。</p>
+
+  <figure>
+    <svg viewBox="0 0 720 330" role="img" aria-label="needsFollowUp 判据流程">
+      <defs>
+        <marker id="ar1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+      <g class="arrow">
+        <path d="M360 62 L360 112" marker-end="url(#ar1)"/>
+        <path d="M300 158 L160 158 L160 204" marker-end="url(#ar1)"/>
+        <path d="M420 158 L560 158 L560 204" marker-end="url(#ar1)"/>
+        <path d="M560 264 L560 290" marker-end="url(#ar1)"/>
+        <path class="dashed" d="M32 234 L16 234 L16 41 L260 41" marker-end="url(#ar1)"/>
+      </g>
+
+      <rect class="box-hi" x="260" y="20" width="200" height="42" rx="6"/>
+      <text class="lbl-hi" x="360" y="46" text-anchor="middle">调模型 · 消费 stream</text>
+
+      <rect class="box" x="246" y="112" width="228" height="46" rx="6"/>
+      <text class="lbl" x="360" y="140" text-anchor="middle">assistant 含 tool_use / tool call？</text>
+
+      <text class="cap" x="234" y="150" text-anchor="middle">有</text>
+      <text class="cap" x="486" y="150" text-anchor="middle">无</text>
+
+      <rect class="box" x="32" y="204" width="256" height="60" rx="6"/>
+      <text class="lbl" x="160" y="228" text-anchor="middle">有 → needsFollowUp = true</text>
+      <text class="lbl" x="160" y="248" text-anchor="middle">执行工具 → 回填 tool_result</text>
+
+      <rect class="box" x="432" y="204" width="256" height="60" rx="6"/>
+      <text class="lbl" x="560" y="228" text-anchor="middle">无 → !needsFollowUp</text>
+      <text class="lbl" x="560" y="248" text-anchor="middle">收尾前还有一道拦截检查</text>
+
+      <rect class="box-hi" x="432" y="290" width="256" height="34" rx="6"/>
+      <text class="lbl-hi" x="560" y="312" text-anchor="middle">退出主循环 → 给出退出原因</text>
+
+      <text class="cap" x="24" y="300" text-anchor="start">回填后 → 下一轮循环</text>
+    </svg>
+    <figcaption>两个项目共同的核心判据：模型这一轮有没有请求调用工具</figcaption>
+  </figure>
+
+  <p><strong>图里最后那道「收尾前还有一道拦截检查」是什么意思？</strong>这里先只给个轮廓，细节后面兑现：<strong>模型这一轮不再请求调工具，不等于程序马上就停。</strong>两个项目在真正退出之前，都还留了几道关卡，任何一道都可能把 agent 按回循环里再干一轮——比如「用户自己挂的一个外部脚本发话说『别停，还有活没干』」，又比如「这次任务花掉的 token 才刚过半，判定还早着呢，递句话推它接着干」。这些关卡各是什么、卡在哪一行触发，分别在 <strong>2.6、2.7 和 3.2</strong> 逐个展开。<strong>读到这儿，只要记住「没有 <code>tool_use</code> 之后还要再过一道检查，才算真的收尾」就够了。</strong></p>
+
+  <div class="note">
+    <strong>为什么不看 <code>stop_reason</code>？</strong>因为 <code>stop_reason == "end_turn"</code> 只说明「模型这次生成自然结束了」，并不说明「任务干完了」——模型请求调工具的时候，那次生成同样是正常结束的（只不过末尾挂着一个 <code>tool_use</code>）。真正区分「还要接着干」和「可以收工」的，是这一轮里<strong>有没有工具调用</strong>这件事本身。这其实正好呼应第零节讲的那道「闸门」：模型只吐得出「我想调用某工具」的意图，还没产生任何效果——只要它这轮还在吐意图，就说明活没干完。所以两边不约而同地拿「有没有 <code>tool_use</code>」当判据，而 <code>stop_reason</code> 只作为最终结果里的一个上报字段。
+  </div>
+
+  <h2>二、ClaudeCode 怎么做 <span class="tag tag-cc">ClaudeCode</span></h2>
+
+  <h3>2.1 主循环骨架：query() 与 queryLoop()</h3>
+  <p>主循环在 <code>src/query.ts</code> 的 <code>queryLoop()</code> 里，核心就是一个 <code>while (true)</code>。对外导出的 <code>query()</code> 只在外面包一层，用 <code>yield*</code> 把 <code>queryLoop</code> 的产出原样转发出去，最后返回一个 <code>Terminal</code> 值——<strong><code>Terminal</code> 是这个项目自己定义的一个小对象，就一个作用：告诉外面「这次循环为什么结束」</strong>，等下 2.3 会看到它的 <code>reason</code> 字段一共能取 11 种值。</p>
+  <pre><code>// src/query.ts:219
+export async function* query(
+  params: QueryParams,
+): AsyncGenerator&lt;
+  | StreamEvent          // ← 一路上会「吐」出去的东西：流式事件
+  | RequestStartEvent    //    请求开始事件
+  | Message              //    一条条消息
+  | TombstoneMessage
+  | ToolUseSummaryMessage,
+  Terminal               // ← 最后 return 的东西：退出原因
+&gt; {
+  const consumedCommandUuids: string[] = []
+  const terminal = yield* queryLoop(params, consumedCommandUuids)   // ← 拿到退出原因
+  for (const uuid of consumedCommandUuids) notifyCommandLifecycle(uuid, 'completed')
+  return terminal
+}</code></pre>
+  <span class="src">src/query.ts:219 · queryLoop @241 · while(true) @307</span>
+  <p><strong>这段语法怎么读：</strong><code>async function*</code>（函数名前带 <code>*</code>）是一种<strong>能中途暂停的函数</strong>：它跑到一半可以「吐」出一个值先交给外面，自己停在原地；下次外面再来要值，它就从暂停的那一行接着往下跑。一句话——一个「每被要一次就吐一个值、而且自己记得上次跑到哪」的东西，这类函数就叫<strong>生成器</strong>（generator）。普通函数干不了这事（一 <code>return</code> 就彻底结束、局部变量全没了）。<strong>Python 里用 <code>yield</code> 写出来的那种函数，就是同一个东西。</strong>（<strong>本页从头到尾只用「生成器」这一个叫法</strong>，看见它就是指这类能中途暂停、被要一次吐一个值的函数。）这里的 <code>query()</code> 靠它一路把模型消息吐给外层消费，最后再 <code>return</code> 一个退出原因收尾。<code>yield*</code> 是把「另一个生成器」（<code>queryLoop</code>）吐的东西整段转发出去，自己不加工。（想细看生成器：<a href="../foundations/f3-reading-ts-rust-for-cpp.html#gen">前置3 · 生成器那一节</a>。）</p>
+  <p>返回类型 <code>AsyncGenerator&lt;A, B&gt;</code> 里的尖括号是<strong>泛型</strong>——把类型当参数传进去，跟 C++ 模板是一个思路。两个类型参数分别是「<strong>一路上吐出来的值</strong>是什么类型」和「<strong>最后 return 的值</strong>是什么类型」。上面第一个参数写得很长，是因为它用 <code>|</code> 把好几个类型「或」在一起——<strong><code>A | B | C</code> 是 TS 的<em>联合类型</em>：这个位置的值可能是 A、可能是 B、也可能是 C，用之前得先分清是哪一种</strong>（每行开头那个竖线只是排版对齐用的，没有额外含义）。翻译过来就是：这个产出器一路上会吐出「流式事件 / 请求开始事件 / 消息 / ……」中的任意一种，而<strong>最后</strong>会 return 一个 <code>Terminal</code>。</p>
+
+  <div class="note">
+    <strong>顺便补一个后面到处都是的概念：异步（<code>async</code> / <code>await</code> / <code>Promise</code>）到底在等什么？</strong>这里花一分钟把直觉建起来，后面能少卡好几次。
+    <p>agent 干的事，绝大部分时间都花在<strong>等</strong>上：等模型的 HTTP 响应（几秒到几十秒）、等一个子进程跑完 <code>pytest</code>、等磁盘读完一个文件。这些等待期间，CPU 其实闲着。</p>
+    <p><strong><code>Promise&lt;T&gt;</code>（TS）/ <code>Future</code>（Rust）就是「一件已经发出去、但结果还没回来的事」的一张<em>取货凭条</em></strong>：事还在路上，凭条先给你，将来凭它取结果。<strong><code>await</code> 的意思是「在这行停下，等这件事回来，拿到结果再从原地接着往下走」。</strong>关键在于：<code>await</code> 挂起的是<em>这个函数</em>，<strong>不是整个线程</strong>——JS 只有一根主线程，<code>await</code> 期间它跑去处理别的事件了（刷新界面、接收别的网络包），结果一到，再回来从暂停处继续执行这个函数。所以它跟「阻塞等待」（线程原地堵死，什么也干不了）不是一回事：<strong>函数停了，线程没停。</strong></p>
+    <p>你只需要记住这个心智模型：<strong>凡是看见 <code>await</code>，就在心里念「在这儿等一下，结果回来了再接着念下一行」</strong>——控制流读起来跟同步代码一模一样，这正是 <code>async/await</code> 这套语法存在的意义。Rust 的 <code>.await</code> 完全同理，只是写在后面。</p>
+  </div>
+
+  <p>循环要跨每一轮带着走的可变状态，全打包在一个叫 <code>State</code> 的结构里。每轮开头把它「解构」出来用，需要 <code>continue</code> 进下一轮时就整体重建一个新的 <code>State</code>。<code>turnCount</code> 是轮数计数，从 1 开始：</p>
+  <pre><code>// src/query.ts:204
+type State = {
+  messages: Message[]
+  toolUseContext: ToolUseContext
+  autoCompactTracking: AutoCompactTrackingState | undefined
+  maxOutputTokensRecoveryCount: number          // 输出被截断后已"续写"了几次（2.5 细讲）
+  hasAttemptedReactiveCompact: boolean          // 这轮是否已试过"压缩历史"来自救（2.4 细讲）
+  maxOutputTokensOverride: number | undefined   // 临时把输出上限抬高的值（2.5）
+  pendingToolUseSummary: Promise&lt;ToolUseSummaryMessage | null&gt; | undefined
+  stopHookActive: boolean | undefined           // 防 Stop hook 无限阻断的守卫（2.7）
+  turnCount: number                 // ← 轮数计数，从 1 开始（@276）
+  transition: Continue | undefined  // 上一轮为什么 continue（仅用于测试断言）
+}</code></pre>
+  <span class="src">src/query.ts:204</span>
+  <p><strong>这段语法怎么读：</strong><code>State</code> 就是一个 <code>struct</code>，只不过它存的是「一堆本该散落在循环体里的局部变量」。<code>number | undefined</code> 又是刚说的联合类型：<strong>这个字段要么装着一个数字，要么处在「压根没赋值」的空状态</strong>——所以用它之前得先分清是哪一种，不能直接拿去做算术。<code>undefined</code> 就是 JS 用来表示「这个槽位空着、没人往里放过东西」的那个值。<code>Message[]</code> 就是一个 <code>Message</code> 的动态数组（<code>std::vector&lt;Message&gt;</code>）。<code>Promise&lt;T&gt;</code> 就是刚讲的那张「取货凭条」。</p>
+
+  <div class="note">
+    <strong>先说好一个记号约定，免得下面看串。</strong>TypeScript 和 Rust 里，三个点 <code>...</code> 本身<em>是一个真语法</em>（叫「展开 / spread」，下一段就讲）。为了不让它和「此处我略去了一段」的省略号混淆，本页统一规定：
+    <ul>
+      <li>代码里出现<strong>裸的 <code>...</code> 后面紧跟一个名字</strong>（比如 <code>...state</code>、<code>...messages</code>）——那就是<strong>真的 spread 语法</strong>，是源码原文。</li>
+      <li>凡是<strong>我为了排版而省略的内容</strong>，一律写成注释形式：<code>/* …其余字段照旧… */</code>（TS）或 <code>// …省略…</code>（Rust）。<strong>绝不用裸的 <code>...</code> 表示「等等」。</strong></li>
+      <li>唯一的例外是 Rust 模式匹配里的<strong>两个点 <code>..</code></strong>（比如 <code>Completed { end_turn, .. }</code>）——那也是 Rust 的真语法，意思是「剩下的字段我不关心」，3.3 节会专门讲。</li>
+    </ul>
+  </div>
+
+  <div class="note">
+    <strong>关于「重建 State」这件事，先把两种写法都摆出来</strong>——因为后面每一条 <code>continue</code> 路径都在做同一件事：造一个新的 <code>State</code> 顶掉旧的。
+    <pre><code>// 写法一（TS 常见简写，本页解释时会用到）：spread 展开
+state = { ...state, turnCount: turnCount + 1 }
+//         ^^^^^^^ 这三个点是「展开」语法：把 state 的所有字段先原样铺进这个新对象，
+//                 再用后面写出来的 turnCount 覆盖掉同名的那个。
+//         C++ 类比：State next = state;  next.turnCount = turnCount + 1;  state = next;
+
+// 写法二（CC 源码里实际用的）：把每个字段都显式写全
+const next: State = {
+  messages: messagesForQuery,
+  toolUseContext,                        // ← 这叫「同名简写」，等价于 toolUseContext: toolUseContext
+  autoCompactTracking: tracking,
+  maxOutputTokensRecoveryCount,          // ← 同上，字段名和变量名一样就可以只写一次
+  hasAttemptedReactiveCompact,
+  maxOutputTokensOverride: undefined,
+  pendingToolUseSummary: undefined,
+  stopHookActive: undefined,
+  turnCount,
+  transition: { reason: 'some_reason' },
+}
+state = next</code></pre>
+    <strong>CC 的源码用的是写法二</strong>——每轮把 <code>State</code> 的十个字段一个不落地重写一遍。啰嗦，但好处很实在：<strong>每条 <code>continue</code> 路径都必须<em>明确表态</em>「这个字段我要不要清零」</strong>，不会出现「忘了重置某个标志，结果它悄悄跨轮活了下来」这种 bug。（2.7 里你会看到一条源码注释，正是在解释「哪个字段绝对不能在这里清零，否则会死循环」——真踩过坑。）无论哪种写法，本质都是「拷一份结构体、改几个成员、整体换上去」，也就是 TS 圈子说的「不可变状态」。<strong>下面代码块里凡是出现 <code>...xxx</code>，都是写法一里那个真的 spread；我省略的地方一律写成 <code>/* … */</code> 注释。</strong>
+  </div>
+
+  <h3>2.2 needsFollowUp：全循环只有一处把它置 true</h3>
+  <p><code>needsFollowUp</code> 是个布尔标志，每轮初始化为 <code>false</code>（<code>@558</code>）。循环在消费模型返回的流式事件时，会挨条检查吐回来的消息。<strong>只有当模型这条 <em>assistant 消息</em>（回顾一下：<code>assistant</code> 是「模型自己说的话」那个角色）里含 <code>tool_use</code> 块时，<code>needsFollowUp</code> 才被置 true</strong>——全循环里只此一处：</p>
+  <pre><code>// src/query.ts:826-835（消费模型流事件时）
+if (message.type === 'assistant') {          // ← 只看模型自己说的那条消息
+  assistantMessages.push(message)
+  const msgToolUseBlocks = message.message.content.filter(
+    content =&gt; content.type === 'tool_use',
+  ) as ToolUseBlock[]
+  if (msgToolUseBlocks.length &gt; 0) {
+    toolUseBlocks.push(...msgToolUseBlocks)   // ← 真 spread：把这批块摊开、逐个 push 进去
+    needsFollowUp = true                      // ← 唯一置 true 的地方
+  }
+}</code></pre>
+  <span class="src">src/query.ts:826-835</span>
+  <p><strong>先说数据形状：</strong>模型的一条回复（<code>message.message.content</code>）<strong>不是一个字符串，而是一个「内容块数组」</strong>：里面可能有文本块（模型在说话），也可能有 <code>tool_use</code> 块（模型在请求调工具），两者可以混在同一条回复里（「<em>我先看看这个文件</em>」+ 一个 <code>tool_use</code>，这很常见）。所以「这轮有没有工具调用」就变成了「这个数组里有没有 <code>type === 'tool_use'</code> 的元素」。</p>
+  <p><code>.filter(content =&gt; ...)</code> 的意思是「<strong>把数组里满足条件的元素挑出来，组成一个新数组</strong>」——完全等价于手写一个 <code>for</code> 循环遍历原数组、条件成立就把那个元素追加进一个新数组（Python 的列表推导式干的也是这件事）。里面那个 <code>content =&gt; content.type === 'tool_use'</code> 是<strong>箭头函数</strong>：一个临时的、没有名字的小函数，<strong>箭头左边是参数、右边是返回值</strong>，整句读作「给我一个 <code>content</code>，我告诉你它的 <code>type</code> 是不是 <code>'tool_use'</code>」。<code>===</code> 是严格相等（不做隐式类型转换，用它就对了）。末尾的 <code>as ToolUseBlock[]</code> 是 TS 的「类型断言」——只是告诉编译器「这批东西的类型就是它」，<em>不改运行时数据</em>，跟 <code>static_cast</code> 摆在同一个位置。<code>push(...msgToolUseBlocks)</code> 里的三个点又是 spread：把这个数组摊平成一串参数传给 <code>push</code>，效果就是<strong>把挑出来的这批块一个个追加到 <code>toolUseBlocks</code> 末尾</strong>。</p>
+  <p>逻辑很朴素：<strong>只要挑出来的数组非空，就说明模型请求了工具，<code>needsFollowUp = true</code>。</strong></p>
+  <p>流消费完之后，那句 <code>if (!needsFollowUp)</code>（<code>@1062</code>）以下的一整块，就是「模型这轮不想再调工具了 → 走收尾流程」的逻辑。<strong>从头到尾没有检查 <code>stop_reason</code>。</strong>代码里的 <code>lastStopReason</code>（模型上次生成为什么停）只在最终结果里上报一下（<code>QueryEngine.ts:858/988</code>），不参与任何判断。</p>
+
+  <h3>2.3 全部 11 种退出原因（Terminal.reason）</h3>
+  <p><code>query.ts</code> 里每一处 <code>return { reason: '某某' }</code>，就对应循环的一个出口。下面是逐行 grep 出来的全部 11 处。</p>
+
+  <div class="note">
+    <strong>看表之前，先把表里会出现的几个陌生词讲了</strong>（后面还会反复用到）：
+    <ul>
+      <li><strong>HTTP 状态码</strong>：调模型就是发一个 HTTP 请求，服务器回一个三位数的状态码表示结果。本页会撞见四个——
+        <br><strong>413</strong>（请求体过大）：拼好的 prompt 超过了模型的 <code>context window</code> 上限，服务器直接拒收。（<code>context window</code> 忘了是什么？<a href="../foundations/f2-how-llm-is-called.html">前置2</a> 里有。）
+        <br><strong>429</strong>（<strong>限流</strong>，rate limit）：你在单位时间里发的请求 / 烧的 token 太多，超过了账号的配额速率，服务器让你「歇会儿再来」。这跟你写不写得对没关系，纯粹是「太密集了」。
+        <br><strong>401 / 403</strong>（<strong>鉴权失败</strong>，auth failure）：API key 无效、过期、或者这个 key 没权限用这个模型。请求根本没被受理。
+        <br><strong>400</strong>（请求格式非法）：比如发过去的消息里有一个 <code>tool_use</code> 却找不到配对的 <code>tool_result</code>——这个坑 2.8 会再遇到。
+        <br><strong>共同点：429 和 401/403 这类「API error」，意味着模型<em>压根没生成任何内容</em></strong>，回来的不是一条模型回复，而是一条错误。记住这一点，等下 <code>@1264</code> 那行才讲得通。</li>
+      <li><strong>hook（钩子）</strong>：用户在配置文件里挂的外部脚本，harness 会在特定时机把它调起来，让它有机会插一嘴。<strong>Stop hook</strong> 挂在「agent 想收工」这个时机——脚本可以回一句「别停，还有活没干」把 agent 按回循环里。<strong>PostToolUse hook</strong> 挂在「一个工具刚跑完」之后，它也能喊停。</li>
+      <li><strong>context collapse（上下文折叠）/ reactive compact（反应式压缩）</strong>：撞到 413 之后的两级<strong>抢救</strong>（回顾开头的定义：本该报错退出，但先自动补救一把再重试）。前者是把历史里的大块内容「折起来」暂存、腾出空间；后者是真的把历史丢给模型总结成一段短摘要再重试。<strong>两级都救不回来，才落到 <code>prompt_too_long</code> 退出。</strong>（压缩本身是另一个专题，展开在 <a href="q4-compaction-prompt.html">q4</a>，这里只需知道它是兜底手段。）</li>
+    </ul>
+  </div>
+
+  <p><strong>这张表怎么读——别一行一行硬啃。</strong>11 个出口里，真正体现设计思想的只有开头三行（表里标了 ★）：<strong>正常收尾</strong>、<strong>轮数硬闸</strong>、<strong>API 出错时故意跳过 hook</strong>。剩下 8 行是「抢救失败」和「异常兜底」的完整收录——它们存在的意义是让你相信「出口就这些了，没有藏着的」，<strong>扫一眼知道有这么回事就行，不必记</strong>。我按「这是哪一类出口」把它们分了组：</p>
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>分类</th><th>行号</th><th>reason</th><th>触发条件</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>★ 正常</td><td><strong>1357</strong></td><td><strong><code>completed</code></strong></td><td><strong>正常收尾</strong>：无 tool_use、Stop hook 没拦、token budget 判定该停。<em>这是唯一「一切顺利」的出口。</em></td></tr>
+        <tr><td>★ 硬闸</td><td>1711</td><td><code>max_turns</code></td><td><code>turnCount + 1 &gt; maxTurns</code>，转够圈数强制停（2.8 讲；默认不设，也就是默认无上限）</td></tr>
+        <tr><td>★ 反直觉</td><td>1264</td><td><code>completed</code></td><td>最后一条消息是 <strong>API error</strong>（限流 429 / 鉴权失败 401 / prompt 过长……）——模型压根没产出有效回复，于是<strong>故意跳过 Stop hook</strong> 直接标记完成。<em>下面单独解释为什么。</em></td></tr>
+        <tr><td>用户 / hook 干预</td><td>1051</td><td><code>aborted_streaming</code></td><td>模型正在流式返回时用户中断（收到 abort 信号）</td></tr>
+        <tr><td>用户 / hook 干预</td><td>1515</td><td><code>aborted_tools</code></td><td>工具执行阶段用户中断</td></tr>
+        <tr><td>用户 / hook 干预</td><td>1279</td><td><code>stop_hook_prevented</code></td><td>用户配的 Stop hook 返回了 <code>preventContinuation</code>（硬停）</td></tr>
+        <tr><td>用户 / hook 干预</td><td>1520</td><td><code>hook_stopped</code></td><td>某个 PostToolUse hook 发出了 <code>hook_stopped_continuation</code></td></tr>
+        <tr><td>抢救失败</td><td>646</td><td><code>blocking_limit</code></td><td>发请求<em>前</em>预检就发现 token 数已到硬上限（发出去必 413），干脆不发这次 API</td></tr>
+        <tr><td>抢救失败</td><td>1175</td><td><code>prompt_too_long</code> / <code>image_error</code></td><td>被暂扣的 413 / 图片错误，collapse 与 reactive-compact 两级抢救都失败</td></tr>
+        <tr><td>抢救失败</td><td>1182</td><td><code>prompt_too_long</code></td><td>context collapse 暂扣了 413，但没能恢复</td></tr>
+        <tr><td>异常兜底</td><td>977</td><td><code>image_error</code></td><td>抛出 <code>ImageSizeError</code> / <code>ImageResizeError</code>（图片太大 / 缩放失败）</td></tr>
+        <tr><td>异常兜底</td><td>996</td><td><code>model_error</code></td><td>其它任何 API / 运行时异常（兜底 catch）</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>正常「跑完」是第一行那个 <code>completed</code>（<code>@1357</code>），三个前置条件缺一不可：<code>!needsFollowUp</code>、Stop hook 没 block、token budget 判定该停。</p>
+  <p><strong>而 <code>@1264</code> 那行值得单独讲</strong>，因为它反直觉：模型这轮明明<em>报错</em>了，CC 却把结果标成 <code>completed</code>（完成），还<em>故意绕开</em>了用户配的 Stop hook。为什么？源码注释直接把理由写在了那儿：</p>
+  <pre><code>// src/query.ts:1258-1264
+// Skip stop hooks when the last message is an API error (rate limit,
+// prompt-too-long, auth failure, etc.). The model never produced a
+// real response — hooks evaluating it create a death spiral:
+// error → hook blocking → retry → error → …
+if (lastMessage?.isApiErrorMessage) {
+  void executeStopFailureHooks(lastMessage, toolUseContext)
+  return { reason: 'completed' }
+}</code></pre>
+  <span class="src">src/query.ts:1258-1264</span>
+  <p>（注释大意：<strong>当最后一条消息是 API 报错时——限流、prompt 太长、鉴权失败之类——跳过 Stop hook。模型根本没产出真正的回复，让 hook 去评判它会造成死亡螺旋：报错 → hook 说别停 → 重试 → 又报错 → ……</strong>）</p>
+  <p><strong>这段语法怎么读：</strong><code>lastMessage?.isApiErrorMessage</code> 里的 <code>?.</code> 是「可选链」——如果 <code>lastMessage</code> 是空的，整个表达式直接求值成 <code>undefined</code>（假值），<em>不会</em>解空指针崩掉；相当于 C++ 里先判一句 <code>if (p &amp;&amp; p-&gt;isApiErrorMessage)</code>。前面的 <code>void</code> 也不是 C++ 那个 <code>void</code>：它在 JS 里是个运算符，写在一个异步调用前面，意思是<strong>「这个异步任务我发起了，但我不等它（不 await），返回值我也不要」</strong>——一句「点火即忘」（fire-and-forget）的显式声明，免得 lint 报「你有个 Promise 没 await」。</p>
+  <p>想明白这段就懂了 CC 的一个品味：<strong>「模型说完话了但没干活」和「模型压根没说上话」是两回事。</strong>后者不该走「问问 hook 要不要继续」的流程——因为下一轮多半还是同样的错，hook 每次都说「别停」，你就在原地烧 API 调用。所以宁可标成 <code>completed</code> 把控制权交回用户。</p>
+
+  <h3>2.4 全部 7 条「继续」路径</h3>
+  <p>有出口就有「不出口」。下面这 7 处是 <code>while(true)</code> <em>不</em>退出、重建 <code>State</code> 后 <code>continue</code> 进下一轮的路径。<strong>看懂这张表，你就看懂了 CC 的设计品味：能抢救的失败一律转成「再转一圈」，而不是直接抛错给用户。</strong></p>
+  <p><strong>怎么读：</strong>最后一行（<code>next_turn</code>）是<em>正常主路径</em>——模型要调工具，跑完工具再转一圈，agent 99% 的时间都走这条。<strong>上面那 6 行全是「本来该失败、但被硬拗成继续」的抢救路径</strong>（「抢救」的定义见开头那个分类框），每一条对应一种意外。请特别留意最右那列——<strong>每一条自动继续的路径，都配了一个「最多几次」的守卫</strong>，这是全表最值得内化的一点：没有守卫的自动重试就是死循环。（表里的 <code>transition</code> 只是给每条路径起个名字，方便测试断言「刚才确实走了这条路」，不参与运行时逻辑。）</p>
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>行号</th><th>transition</th><th>含义</th><th>防死循环的守卫</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>1115</td><td><code>collapse_drain_retry</code></td><td>413 → 把 context-collapse 暂存的内容排空后重试</td><td>只做一次</td></tr>
+        <tr><td>1165</td><td><code>reactive_compact_retry</code></td><td>413 / 图片错误 → 反应式压缩历史后重试</td><td><code>hasAttemptedReactiveCompact</code>，最多一次</td></tr>
+        <tr><td>1220</td><td><code>max_output_tokens_escalate</code></td><td>输出撞到 8k 默认上限 → <strong>同一请求把上限抬到 64k</strong> 重试</td><td><code>ESCALATED_MAX_TOKENS = 64_000</code><br><span class="src">utils/context.ts:25</span></td></tr>
+        <tr><td>1251</td><td><code>max_output_tokens_recovery</code></td><td>输出被截断 → 注入一条「直接续写」的 meta 消息重试</td><td><code>MAX_OUTPUT_TOKENS_RECOVERY_LIMIT = 3</code><br><span class="src">query.ts:164</span></td></tr>
+        <tr><td>1305</td><td><code>stop_hook_blocking</code></td><td>Stop hook 返回了 blockingErrors → 把错误喂回模型，继续</td><td><code>stopHookActive = true</code></td></tr>
+        <tr><td>1340</td><td><code>token_budget_continuation</code></td><td>还没花到预算的 90% → 注入一句 nudge 推它继续</td><td>见 2.6</td></tr>
+        <tr><td><strong>1727</strong></td><td><strong><code>next_turn</code></strong></td><td><strong>正常主路径</strong>：有 tool_use → 执行工具 → 带着 tool_result 进下一轮</td><td><code>maxTurns</code>（若设了）</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>两个还没解释的词：<strong>meta 消息</strong>（<code>isMeta: true</code>）是塞进对话历史给模型看、但<em>不显示给用户</em>的内部消息——harness 拿它来「悄悄跟模型说句话」；<strong>nudge</strong>（轻推）就是这么一条消息，内容大意是「预算还够，接着干」。按开头的分类，这两样都属于<strong>「软劝」</strong>：话递到了，听不听是模型的事。</p>
+
+  <h3>2.5 输出被截断的两级恢复（确切常量）</h3>
+  <p>展开上表里最有意思的一条。<strong>场景先说清楚</strong>：模型每次生成，除了输入有 <code>context window</code> 上限，<em>输出</em>也有一个长度上限（<code>max_output_tokens</code>，CC 默认约 8k token）。撞到这个上限，模型会被<strong>硬生生截断</strong>——话说了一半就没了，最后那个函数写到 <code>if (x) {</code> 就断了。这时候你要么放弃、要么想办法让它接着写。CC 选后者，而且分两级抢救。</p>
+  <p>下面是源码原文（只删了一段英文注释）。<strong>它用的是 2.1 里说的「写法二」：每条路径都把 <code>State</code> 十个字段完整重列一遍</strong>——所以你能一眼看出「这一轮到底改了什么、什么被清零了」：</p>
+  <pre><code>// src/query.ts:1188-1256
+if (isWithheldMaxOutputTokens(lastMessage)) {
+
+  // ─── 第一级：8k 默认 → 同一请求升到 64k 重试（受 tengu_otk_slot_v1 开关控制）
+  const capEnabled = getFeatureValue_CACHED_MAY_BE_STALE('tengu_otk_slot_v1', false)
+  if (
+    capEnabled &amp;&amp;
+    maxOutputTokensOverride === undefined &amp;&amp;              // 这轮还没升过配
+    !process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS            // 且用户没手动设过环境变量
+  ) {
+    logEvent('tengu_max_tokens_escalate', { escalatedTo: ESCALATED_MAX_TOKENS })  // 64000
+    const next: State = {
+      messages: messagesForQuery,                        // 消息原样不动
+      toolUseContext,
+      autoCompactTracking: tracking,
+      maxOutputTokensRecoveryCount,                      // 续写次数不动
+      hasAttemptedReactiveCompact,
+      maxOutputTokensOverride: ESCALATED_MAX_TOKENS,     // ★ 这轮唯一的改动：把上限抬到 64k
+      pendingToolUseSummary: undefined,
+      stopHookActive: undefined,
+      turnCount,
+      transition: { reason: 'max_output_tokens_escalate' },
+    }
+    state = next
+    continue
+  }
+
+  // ─── 第二级：注入「续写」meta 消息，最多 MAX_OUTPUT_TOKENS_RECOVERY_LIMIT(=3) 次
+  if (maxOutputTokensRecoveryCount &lt; MAX_OUTPUT_TOKENS_RECOVERY_LIMIT) {
+    const recoveryMessage = createUserMessage({
+      content: RESUME_PROMPT,      // 原文见下方
+      isMeta: true,                // meta：给模型看，不显示给用户
+    })
+
+    const next: State = {
+      messages: [
+        ...messagesForQuery,       // ← 真 spread：把原有消息摊开
+        ...assistantMessages,      // ← 再摊开这一轮模型已经说出口的（半截）话
+        recoveryMessage,           // ← 末尾追加那条「接着写」的 meta 消息
+      ],
+      toolUseContext,
+      autoCompactTracking: tracking,
+      maxOutputTokensRecoveryCount: maxOutputTokensRecoveryCount + 1,   // ★ 续写次数 +1
+      hasAttemptedReactiveCompact,
+      maxOutputTokensOverride: undefined,
+      pendingToolUseSummary: undefined,
+      stopHookActive: undefined,
+      turnCount,
+      transition: {
+        reason: 'max_output_tokens_recovery',
+        attempt: maxOutputTokensRecoveryCount + 1,
+      },
+    }
+    state = next
+    continue
+  }
+
+  // ─── 3 次都耗尽 → 不救了，把之前暂扣的真实错误吐出去，落到 completed
+  yield lastMessage
+}</code></pre>
+  <span class="src">src/query.ts:1188-1256 · ESCALATED_MAX_TOKENS=64_000 @utils/context.ts:25 · RECOVERY_LIMIT=3 @query.ts:164</span>
+  <p><strong>逐个陌生写法点一句：</strong></p>
+  <ul>
+    <li><code>isWithheldMaxOutputTokens(lastMessage)</code>——判断「上一条消息是不是因为撞到输出上限、被<em>暂时扣下</em>的」。<em>withheld</em> = 先扣着不往外发（先别急着告诉用户「出错了」），等抢救失败了再说。</li>
+    <li><code>maxOutputTokensOverride === undefined</code>——<code>undefined</code> 是 JS 的「没赋值」空态（一个空着的槽位，谁也没往里放东西），所以这句是「这一轮还<em>没有</em>升过配」。</li>
+    <li><code>!process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS</code>——<code>process.env.XXX</code> 就是读环境变量，等同 <code>getenv("XXX")</code>；前面加 <code>!</code> 是「用户<em>没有</em>手动设这个环境变量时」（用户既然亲手设了上限，程序就别自作主张改它）。<em>（一个没设过的环境变量读出来是 <code>undefined</code>，在 <code>if</code> 里算「假」——JS 的真假规则 2.8 会一次性讲全。）</em></li>
+    <li><code>const next: State = {…}</code> 里那些光秃秃的字段名（<code>toolUseContext,</code>、<code>turnCount,</code>）——这是 2.1 讲过的<strong>同名简写</strong>，等价于 <code>toolUseContext: toolUseContext</code>，意思是「这个字段原样带到下一轮」。</li>
+    <li><code>[...messagesForQuery, ...assistantMessages, recoveryMessage]</code>——数组里的 spread：把两个数组的元素依次摊进一个新数组、再在末尾追加一个元素。写成 C++ 就是 <code>std::vector&lt;Message&gt; v = a; v.insert(v.end(), b.begin(), b.end()); v.push_back(m);</code>。</li>
+    <li>常量 <code>64_000</code> 里的下划线纯粹是给人看的千分位，值就是 64000（TS 和 Rust 都支持这么写）。</li>
+  </ul>
+  <p><strong>整段逻辑读出来：</strong>第一次撞上限，就把<em>这一次请求</em>的输出上限从 8k 悄悄抬到 64k 重试（注意 <code>messages</code> 一个字都没动，纯粹是换个参数重发）；如果已经抬过了还截断，就往对话里塞一条「接着写、别道歉别重述」的 meta 消息让它续写，最多塞 3 次（靠 <code>maxOutputTokensRecoveryCount</code> 计数）；3 次都不行，才把当初暂扣的真实错误吐出去、落到 <code>completed</code> 收场。第二级注入的那条续写提示，原文是：</p>
+  <pre><code>Output token limit hit. Resume directly — no apology, no recap of what you
+were doing. Pick up mid-thought if that is where the cut happened. Break
+remaining work into smaller pieces.</code></pre>
+  <p>（大意：撞到输出上限了，直接接着写，别道歉别复述，从断掉的地方续上，把剩下的活拆小点。）</p>
+
+  <h3>2.6 Token budget：够了就见好就收</h3>
+  <p>还有一个<strong>「软劝」</strong>判定，叫 TOKEN_BUDGET。<strong>它想解决的问题是：</strong>agent 有时会陷入一种低产出的磨蹭状态——还在转圈、还在调工具，但每轮吐出来的东西越来越少、越来越没意义（人类版本叫「原地打转」）。与其让它烧着 token 磨到天荒地老，不如设个预算，眼看快花完、或者发现它「越干越没产出」，就判定该收工了。</p>
+  <p>下面是这个函数的<strong>完整函数体</strong>（只有结尾那个统计字段的对象我用 <code>/* … */</code> 折了一下，其余一行没删）。它维护一个跨轮的小账本 <code>BudgetTracker</code>，所以我把账本的定义也一并贴上——不然那几个 <code>tracker.xxx</code> 你会不知道从哪儿冒出来的：</p>
+  <pre><code>// src/query/tokenBudget.ts:3-4
+const COMPLETION_THRESHOLD = 0.9      // 花到预算的 90% 就视为「够了」
+const DIMINISHING_THRESHOLD = 500     // 每次增量 &lt; 500 token 视为「边际递减」
+
+// 跨轮的小账本（@6）——它被循环一直带着走，每次检查都读它、也改它
+export type BudgetTracker = {
+  continuationCount: number       // 已经自动「续跑」了几次
+  lastDeltaTokens: number         // 上一次检查时，那次的增量是多少
+  lastGlobalTurnTokens: number    // 上一次检查时，累计花了多少（用来算这次的增量）
+  startedAt: number
+}
+
+// checkTokenBudget @45
+export function checkTokenBudget(
+  tracker: BudgetTracker,
+  agentId: string | undefined,
+  budget: number | null,
+  globalTurnTokens: number,      // ← 到此刻为止，这个任务累计烧掉的 token
+): TokenBudgetDecision {
+  if (agentId || budget === null || budget &lt;= 0) {
+    return { action: 'stop', completionEvent: null }    // ← 子代理 / 没配预算：直接停，不玩续跑
+  }
+
+  // ↓↓↓ 三个局部变量，就在这儿算出来的（下面 isDiminishing 用的就是它们）
+  const turnTokens = globalTurnTokens                                          // 换个名字而已
+  const pct = Math.round((turnTokens / budget) * 100)                          // 花了预算的百分之几
+  const deltaSinceLastCheck = globalTurnTokens - tracker.lastGlobalTurnTokens  // 上次检查到现在，又烧了多少
+
+  const isDiminishing =
+    tracker.continuationCount &gt;= 3 &amp;&amp;                   // 已经自动续跑了 ≥3 次
+    deltaSinceLastCheck &lt; DIMINISHING_THRESHOLD &amp;&amp;      // 这次增量 &lt; 500 token
+    tracker.lastDeltaTokens &lt; DIMINISHING_THRESHOLD     // 上次增量也 &lt; 500 token
+
+  if (!isDiminishing &amp;&amp; turnTokens &lt; budget * COMPLETION_THRESHOLD) {
+    tracker.continuationCount++                        // ★ 续跑次数 +1
+    tracker.lastDeltaTokens = deltaSinceLastCheck      // ★ 把「这次的增量」存成「上次的增量」
+    tracker.lastGlobalTurnTokens = globalTurnTokens    // ★ 记下当前累计值，供下次算增量
+    return {
+      action: 'continue',
+      nudgeMessage: getBudgetContinuationMessage(pct, turnTokens, budget),   // 推它一把
+      continuationCount: tracker.continuationCount,
+      pct,
+      turnTokens,
+      budget,
+    }
+  }
+
+  if (isDiminishing || tracker.continuationCount &gt; 0) {
+    return {
+      action: 'stop',
+      completionEvent: { /* …统计字段：pct / turnTokens / diminishingReturns / durationMs… */ },
+    }
+  }
+
+  return { action: 'stop', completionEvent: null }     // → 落到 completed
+}</code></pre>
+  <span class="src">src/query/tokenBudget.ts:3-4 · BudgetTracker @6 · checkTokenBudget @45 · 子代理直接 stop @51 · 循环里消费它 @query.ts:1316</span>
+  <p><strong>这段语法怎么读：</strong>比较运算符 <code>&gt;=</code> <code>&amp;&amp;</code> <code>&lt;</code> 跟常见语言一模一样，没有陷阱。<code>tracker</code> 这个参数<strong>是被<em>就地改写</em>的</strong>——TS 里对象参数传的是引用（相当于 C++ 的 <code>BudgetTracker&amp;</code>），所以 <code>tracker.continuationCount++</code> 改的是调用方那个账本，改动会跨轮留下来，下一轮再进来时读到的就是新值。<strong>「已经续跑了 ≥3 次」这个守卫能生效，全靠这三行 <code>tracker.xxx = ...</code> 的副作用。</strong></p>
+  <p>剩下几处 TS 味：返回的 <code>{ action: 'continue', nudgeMessage: ... }</code> 是一个匿名结构体（TS 叫「对象字面量」），字段 <code>action</code> 只会取 <code>'continue'</code> 或 <code>'stop'</code> 两个字符串之一——<strong>用字符串当枚举</strong>是 TS 的常见做法，别被吓到，读的时候当 <code>enum { Continue, Stop }</code> 就行。<code>budget: number | null</code> 又是联合类型（<code>null</code> 是另一种「空」，跟 <code>undefined</code> 是表兄弟，这里表示「没配预算」）。<code>Math.round</code> 就是四舍五入。</p>
+  <p><strong>规则读出来是：</strong>还没花到预算的 90%，而且没有陷入「边际递减」（已续跑 ≥3 次、且连着两次增量都不到 500 token）→ 注入一句 nudge 让它继续；否则判定 stop、落到 <code>completed</code>。</p>
+  <p>顺带一提第一个 <code>if</code>：<strong>子代理</strong>（<code>agentId</code> 非空——也就是主 agent 派出去干某个子任务的那个嵌套 agent）<strong>直接 stop，不玩这套续跑</strong>（<code>tokenBudget.ts:51</code>）。想想也合理：子代理是被派去干一件明确的小事的，干完就该回来交差，没有「预算还没花完，再接再厉」这一说。</p>
+
+  <h3>2.7 Stop hook：用户可以把 agent 按回循环里</h3>
+  <p>前面表里出现过好几次的 Stop hook（回顾：用户自己配的外部脚本，在「agent 想收工」的时机被调起来，有权说「别停」），代码长这样。它在 <code>!needsFollowUp</code> 分支里被调起（<code>@1267</code>），返回一个带两个字段的结果——一个说「彻底别继续了」，一个说「你还有这些问题没解决」：</p>
+  <pre><code>// src/query.ts:1267-1306
+const stopHookResult = yield* handleStopHooks(/* …一堆上下文参数… */, stopHookActive)
+
+// 分支一：hook 说「就到这儿」→ 硬停，直接退出循环
+if (stopHookResult.preventContinuation) {
+  return { reason: 'stop_hook_prevented' }      // @1279
+}
+
+// 分支二：hook 提了一堆「你还没搞定」的意见 → 喂回模型，再转一圈
+if (stopHookResult.blockingErrors.length &gt; 0) {
+  const next: State = {
+    messages: [
+      ...messagesForQuery,
+      ...assistantMessages,
+      ...stopHookResult.blockingErrors,   // ← 真 spread：hook 的意见当成新消息追加进对话
+    ],
+    toolUseContext,
+    autoCompactTracking: tracking,
+    maxOutputTokensRecoveryCount: 0,      // 续写计数清零（这是全新的一轮尝试）
+    // Preserve the reactive compact guard — if compact already ran and
+    // couldn't recover from prompt-too-long, retrying after a stop-hook
+    // blocking error will produce the same result. Resetting to false
+    // here caused an infinite loop: compact → still too long → error →
+    // stop hook blocking → compact → … burning thousands of API calls.
+    hasAttemptedReactiveCompact,          // ★ 注意：这个偏偏【不】清零
+    maxOutputTokensOverride: undefined,
+    pendingToolUseSummary: undefined,
+    stopHookActive: true,                 // ★ 守卫：标记「这一轮是被 hook 按回来的」
+    turnCount,
+    transition: { reason: 'stop_hook_blocking' },
+  }
+  state = next
+  continue                                // @1305 再转一圈
+}</code></pre>
+  <span class="src">src/query.ts:1267-1306</span>
+  <p><strong>这段语法怎么读：</strong>没有新东西了——<code>[...a, ...b, ...c]</code> 就是把三个数组的元素依次摊进一个新数组（相当于拼出一个新 <code>vector</code>）；<code>yield*</code> 是 2.1 说过的「转发另一个产出器」。语义是：<strong>hook 提的意见被当成新的消息追加到对话里，让模型下一轮看见「你还有这些问题没解决」。</strong></p>
+  <p>但那段保留下来的英文注释<strong>非常值得读</strong>，它是这一整节的价值所在（大意翻译）：</p>
+  <div class="note">
+    <strong>「保留 reactive compact 那个守卫标志——</strong>如果压缩已经跑过、而且没能把 prompt-too-long 救回来，那么在 stop-hook 报错之后再重试一遍，结果只会一模一样。<strong>把它重置成 false，曾经造成过一个死循环：压缩 → 还是太长 → 报错 → stop hook 说别停 → 又压缩 → ……活活烧掉几千次 API 调用。」</strong>
+    <p>翻译成人话：<strong>「这轮已经试过的抢救手段，不能因为换了条继续路径就当作没试过。」</strong>这是踩过坑之后留下的一行守卫——而且踩的是真金白银的坑（几千次 API 调用）。所以你会看到这个 <code>const next: State = {…}</code> 里，<code>maxOutputTokensRecoveryCount</code> 被明确清零，<code>hasAttemptedReactiveCompact</code> 却明确<em>不</em>清零：<strong>每个字段该不该跨轮存活，都是想过的。</strong>这就是 2.1 里说的「写法二虽然啰嗦、但逼你对每个字段表态」的实战价值。</p>
+  </div>
+  <p>回到两条分支：<code>preventContinuation</code> = <strong>硬停</strong>，直接退出循环；<code>blockingErrors</code> 非空 = <strong>「别停，这些问题你还没搞定」</strong>，把这些反馈当消息喂回模型，<code>continue</code> 再转一圈。<code>stopHookActive = true</code> 这个守卫同样关键：它标记「这一轮是被 hook 按回来的」，传给下一轮的 <code>handleStopHooks</code>，防止 hook 无限次地把 agent 按回循环、卡死在原地。</p>
+
+  <h3>2.8 三道客户端硬闸：maxTurns / USD 预算 / 中断</h3>
+  <p>上面讲的多是「软劝」（递句话劝模型停）和「抢救」。CC 还有几道真正的<strong>硬闸</strong>——<strong>不管模型想不想继续，到点就停</strong>。它们分布在两层：循环内部的 <code>maxTurns</code>（最大轮数），以及<em>上一层</em>会话层 <code>QueryEngine.submitMessage</code> 里的 USD 预算和结构化输出重试。</p>
+  <div class="note">
+    <strong><code>QueryEngine</code> 是什么？</strong>它是包在 <code>query.ts</code> 外面的那一层「会话管理器」——<code>query()</code> 只管跑一次任务的循环，而 <code>QueryEngine.submitMessage</code> 管的是「一整个会话」：它逐条消费 <code>query()</code> 吐出来的消息，边转发边做全局检查（花了多少钱、转了多少轮），最后拼出一份结果对象。它的宏观位置见 <a href="../foundations/f4-two-architectures.html">前置4 · 两个项目的架构地图</a>。
+  </div>
+
+  <div class="note">
+    <strong>「结构化输出」和 schema——给你看一眼真东西。</strong>平时模型回你的是「想怎么说就怎么说」的自由文本；但有些场合要它<strong>按固定格式</strong>吐结果，好让程序直接解析。这种「必须长成某个形状」的输出就叫<strong>结构化输出</strong>（structured output），而那份「形状说明书」就叫 <strong>schema</strong>。
+    <p>说明书不是抽象概念，它就是一段 JSON。比如你要模型返回「这次改动的标题 + 涉及哪些文件」，schema 长这样：</p>
+    <pre><code>{
+  "type": "object",
+  "properties": {
+    "title": { "type": "string" },
+    "files": { "type": "array", "items": { "type": "string" } }
+  },
+  "required": ["title", "files"]
+}</code></pre>
+    <p>翻译：这是个对象，有 <code>title</code>（字符串）和 <code>files</code>（字符串数组）两个字段，<em>都必须有</em>。把这份 schema 连同问题一起发出去，模型就得吐出形如 <code>{"title": "fix escape in tokenizer", "files": ["src/lexer.cpp"]}</code> 的东西。<strong>打个类比：schema 就是一份 <code>struct</code> 定义 + 一张「哪些字段必填」的清单，只不过它是运行时用 JSON 写出来的，用途是<em>校验</em>模型吐回来的数据。</strong></p>
+    <p>关键在于：模型是<em>概率性</em>地生成文本，它<strong>偶尔就是会吐出不合格式的东西</strong>（少个字段、多个逗号）。程序拿到后按 schema 一校验，对不上就打回重来。<strong>而重试必须有上限</strong>——不然模型如果反复吐错，你就在原地烧钱。这就是下面那道闸 <code>MAX_STRUCTURED_OUTPUT_RETRIES</code>（默认 5）。<em>（工具的参数其实也是用同一套 schema 机制描述的——模型怎么知道 <code>Read</code> 要填什么参数？就是靠一份 schema。这条线索展开在 <a href="q2-tool-schema-wire.html">q2 · 工具 schema 是怎么上线的</a>。）</em></p>
+  </div>
+
+  <figure>
+    <svg viewBox="0 0 720 300" role="img" aria-label="ClaudeCode 客户端硬闸">
+      <rect class="box" x="16" y="16" width="688" height="268" rx="8"/>
+      <text class="lbl" x="32" y="40" text-anchor="start">QueryEngine.submitMessage — 逐条消费 query() 吐出的每条消息，边转发边查</text>
+
+      <rect class="box-cc" x="36" y="58" width="400" height="210" rx="6"/>
+      <text class="lbl-cc" x="52" y="80" text-anchor="start">query.ts queryLoop · while (true)</text>
+
+      <rect class="box" x="54" y="98" width="364" height="42" rx="5"/>
+      <text class="lbl" x="236" y="124" text-anchor="middle">!needsFollowUp → completed  @1357</text>
+
+      <rect class="box" x="54" y="150" width="364" height="42" rx="5"/>
+      <text class="lbl" x="236" y="176" text-anchor="middle">turnCount+1 &gt; maxTurns → max_turns  @1711</text>
+
+      <rect class="box" x="54" y="202" width="364" height="42" rx="5"/>
+      <text class="lbl" x="236" y="228" text-anchor="middle">abort → aborted_streaming / aborted_tools</text>
+
+      <rect class="box-hi" x="460" y="98" width="228" height="70" rx="6"/>
+      <text class="lbl-hi" x="574" y="120" text-anchor="middle">USD 预算闸</text>
+      <text class="lbl-hi" x="574" y="139" text-anchor="middle">getTotalCost() ≥ maxBudgetUsd</text>
+      <text class="lbl-hi" x="574" y="158" text-anchor="middle">→ error_max_budget_usd</text>
+
+      <rect class="box-hi" x="460" y="180" width="228" height="70" rx="6"/>
+      <text class="lbl-hi" x="574" y="202" text-anchor="middle">结构化输出重试</text>
+      <text class="lbl-hi" x="574" y="221" text-anchor="middle">≤ MAX_STRUCTURED_</text>
+      <text class="lbl-hi" x="574" y="240" text-anchor="middle">OUTPUT_RETRIES (5)</text>
+    </svg>
+    <figcaption>ClaudeCode：循环内 3 个出口，会话层再叠 2 道客户端硬闸</figcaption>
+  </figure>
+
+  <p><strong>① maxTurns（最大轮数）。</strong>默认<em>无上限</em>——<code>QueryParams.maxTurns?: number</code> 里的 <code>?</code> 表示<strong>这个字段可以不填</strong>，不填时它就是「没有这个值」（也就是 <code>undefined</code>）；交互式界面和普通模式都不给它赋值。CLI 只有一个 <code>--max-turns</code> 开关，而且<strong>只在 <code>--print</code>（一次性非交互输出）模式下生效</strong>，帮助文本里还是隐藏的。循环里到点强制退出：</p>
+  <pre><code>// src/query.ts:1704-1712
+const nextTurnCount = turnCount + 1
+if (maxTurns &amp;&amp; nextTurnCount &gt; maxTurns) {
+  yield createAttachmentMessage({ type: 'max_turns_reached', maxTurns, turnCount: nextTurnCount })
+  return { reason: 'max_turns', turnCount: nextTurnCount }
+}</code></pre>
+  <span class="src">src/query.ts:1704-1712 · abort 路径也补检一次 @1507-1514</span>
+  <p><strong>这段语法怎么读：</strong>关键是 <code>if (maxTurns &amp;&amp; ...)</code> 这半句。<code>maxTurns</code> 是个数字，怎么能直接当条件用？因为 JS 的 <code>&amp;&amp;</code> 会「短路」，而且它会把<em>任何</em>值都当成真或假来看——<code>maxTurns</code> 没设时它是 <code>undefined</code>，算<strong>假</strong>，整个条件直接为假。<strong>这就是「默认无上限」的实现方式：不设值，这个 <code>if</code> 永远不触发。</strong>（<code>createAttachmentMessage</code> 只是造一条附加消息，好让界面上能显示「已达最大轮数」。）</p>
+
+  <div class="note">
+    <strong>顺手把 JS/TS 的「真假规则」（truthy / falsy）一次说全</strong>——这套规则本页出现了好几次（<code>if (maxTurns && …)</code>、<code>if (agentId || …)</code>、<code>!process.env.XXX</code>），比其它语言宽松得多，值得单独记一下。
+    <p><strong>JS 里放进 <code>if</code> 的值只有 6 类算「假」（falsy），除此之外<em>一切</em>都算真：</strong></p>
+    <div class="tw">
+      <table>
+        <thead><tr><th>假值（falsy）</th><th>说明</th></tr></thead>
+        <tbody>
+          <tr><td><code>false</code></td><td>布尔假本身</td></tr>
+          <tr><td><code>0</code>（含 <code>-0</code>、<code>0n</code>）</td><td>数字零。<strong>坑点：一个合法的计数值 0 会被当成「没有」</strong></td></tr>
+          <tr><td><code>""</code></td><td>空字符串。<strong>坑点：空串和「没这个值」在 <code>if</code> 里长得一样</strong></td></tr>
+          <tr><td><code>null</code></td><td>「明确地空」（有人把它设成了空）</td></tr>
+          <tr><td><code>undefined</code></td><td>「压根没赋值」（变量存在但没给值 / 字段不存在 / 环境变量没设）</td></tr>
+          <tr><td><code>NaN</code></td><td>非数（比如 <code>0/0</code> 的结果）</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p><strong>其余全是真值</strong>——包括这几个容易看走眼的：字符串 <code>"0"</code>（真！非空字符串就是真）、字符串 <code>"false"</code>（真！）、空数组 <code>[]</code>（真！）、空对象 <code>{}</code>（真！）。所以判断数组空不空，必须写 <code>arr.length &gt; 0</code>，不能写 <code>if (arr)</code>——2.2 里 CC 就是老老实实写的 <code>msgToolUseBlocks.length &gt; 0</code>。</p>
+    <p><strong>和 C++ 对照着记：</strong>C++ 的 <code>if</code> 也接受非布尔（<code>0</code> / 空指针为假，非零为真），JS 只是把这个思路推得更远——多了 <code>""</code>、<code>null</code>、<code>undefined</code>、<code>NaN</code> 这几种假值。另外 JS 的 <code>&amp;&amp;</code> / <code>||</code> <strong>返回的不是布尔，而是「决定结果的那个操作数本身」</strong>（<code>a || b</code>：<code>a</code> 为真就返回 <code>a</code>，否则返回 <code>b</code>）——用在 <code>if</code> 里效果一样。这样 2.6 里 <code>if (agentId || budget === null || budget &lt;= 0)</code> 那句就讲得通了：一个字符串 <code>agentId</code> 能和几个布尔混着写，是因为<strong><code>agentId</code> 非空字符串 = 真，也就是「这是个子代理」。</strong></p>
+  </div>
+
+  <p>顺带印证一下「无上限只针对主对话」：各个内部子例程反而都<em>写死了</em>自己的上限——子代理 <code>forkSubagent.ts:65 maxTurns: 200</code>、<code>DreamTask MAX_TURNS = 30</code>、<code>extractMemories maxTurns: 5</code>、<code>sideQuestion maxTurns: 1</code>、压缩 <code>compact maxTurns: 1</code>。<strong>越是「一次性、目标明确」的子任务，上限掐得越死。</strong></p>
+
+  <p><strong>② USD 预算闸</strong>不在 <code>query.ts</code> 里，而在上一层的 <code>QueryEngine.submitMessage</code>。它用 <code>for-await</code> 逐条消费 <code>query()</code> 吐出的每条消息，<strong>每条之后都查一次累计花费</strong>：</p>
+  <pre><code>// src/QueryEngine.ts:972-1002
+if (maxBudgetUsd !== undefined &amp;&amp; getTotalCost() &gt;= maxBudgetUsd) {
+  yield {
+    type: 'result',
+    subtype: 'error_max_budget_usd',
+    is_error: true,
+    total_cost_usd: getTotalCost(),
+    errors: [`Reached maximum budget ($${maxBudgetUsd})`],
+  }
+  return
+}</code></pre>
+  <span class="src">src/QueryEngine.ts:972-1002 · max_turns → error_max_turns @842-873 · MAX_STRUCTURED_OUTPUT_RETRIES 默认 5 @1011-1015</span>
+  <p><strong>这段语法怎么读：</strong><code>for-await</code> 就是「异步版的 for 循环」——逐条从一个异步序列（就是 <code>query()</code> 这个产出器）里拉值，暂时拉不到就挂起等着（这就是 2.1 那个异步小节讲的「等」）。<code>getTotalCost()</code> 返回到目前为止花掉的美元。<code>errors</code> 那一行里用反引号包起来的是「模板字符串」，<code>${...}</code> 是把变量的值内插进这句话里（<strong>注意这个 <code>${}</code> 跟 spread 的 <code>...</code> 没有任何关系</strong>），效果就是格式化拼出一句 <code>Reached maximum budget ($5)</code>，外面再套一层单元素数组。</p>
+  <p>注意它 <code>yield</code> 出去的对象带一个 <code>subtype: 'error_max_budget_usd'</code>——<strong>这就是后面对照表里说的「富枚举退出原因直接对应 SDK 结果类型」</strong>：调用方（比如一个跑在 CI 里的脚本）能靠这个字段程序化地判断「哦，是超预算停的」，而不是去解析人话。同一层还有轮数上限的对应结果 <code>error_max_turns</code>（<code>@842-873</code>），以及刚才讲的结构化输出重试上限 <code>MAX_STRUCTURED_OUTPUT_RETRIES</code>（默认 5，<code>@1011-1015</code>），道理都一样。</p>
+
+  <p><strong>③ 用户中断</strong>统一走 <code>toolUseContext.abortController.signal</code>。<code>AbortController</code> / <code>signal</code> 是 JS 标准的取消机制：<strong>一个共享的「已经要求取消了」的标志位</strong>——<code>AbortController</code> 是那个开关，<code>signal</code> 是发给各处的只读句柄，一处按下开关，所有拿着 <code>signal</code> 的地方都能查到。循环里有两个检查点——模型流式返回之后、工具执行之后：</p>
+  <pre><code>// 流式阶段之后（src/query.ts:1015）
+if (toolUseContext.abortController.signal.aborted) {
+  // 先补齐缺失的 tool_result（否则 tool_use 没配对，下次请求会被 API 判 400）
+  if (toolUseContext.abortController.signal.reason !== 'interrupt') {
+    yield createUserInterruptionMessage({ toolUse: false })   // 普通 Ctrl+C 才发中断提示
+  }
+  return { reason: 'aborted_streaming' }   // @1051
+}</code></pre>
+  <span class="src">src/query.ts:1015 · 工具执行阶段同款检查 @1485 → aborted_tools @1515</span>
+  <p><strong>这段语法怎么读：</strong><code>signal.aborted</code> 是布尔量「有没有被取消」；<code>signal.reason</code> 携带「为什么取消」。这里区分了两种取消：<code>reason === 'interrupt'</code> 是「用户是<em>提交打断</em>的——后面紧跟着他排队的新消息」，那就不必再发一句「你被打断了」的提示；否则是普通 Ctrl+C，发一条 <code>UserInterruptionMessage</code> 告诉界面「被你打断了」。</p>
+  <p>关键在最后那行——它没有 <code>throw</code>，而是干干净净地 <code>return { reason: 'aborted_streaming' }</code>。也就是说 <strong>CC 把中断做成了一个「正常的退出原因」</strong>，返回前还会把缺失的 <code>tool_result</code> 补齐。为什么非补不可？回想第零节讲的那个往返协议（细节在 <a href="../foundations/f2-how-llm-is-called.html">前置2</a>）：模型发了一个 <code>tool_use</code>，下次请求里就<strong>必须</strong>有一条配对的 <code>tool_result</code>，否则整个消息数组是非法的，API 直接回 400（请求格式非法）。中断偏偏发生在「工具还没跑完」的当口，正好会留下这种<strong>孤儿 <code>tool_use</code></strong>——所以退出前得给它补一条「这个工具被用户取消了」的 <code>tool_result</code>，让这段对话历史仍然是<em>可以继续用</em>的（你按了 Ctrl+C 之后还想接着聊，靠的就是这个）。<strong>记住这个「优雅」，等下和 Codex 的「硬 abort」形成鲜明对照。</strong></p>
+
+  <h2>三、Codex 怎么做 <span class="tag tag-cx">Codex</span></h2>
+
+  <div class="note">
+    <strong>换到 Codex 之前，先说清楚接下来什么变了、什么没变</strong>——这样你读下面的 Rust 就有个锚：
+    <ul>
+      <li><strong>没变的：</strong>主判据还是同一个——「模型这轮有没有请求调工具」。变量名甚至也叫 <code>needs_follow_up</code>。所以 3.2 你会有强烈的既视感，那是对的。</li>
+      <li><strong>变了的三件事：</strong>① 循环从 CC 的<strong>一层</strong>变成了<strong>三层套娃</strong>（3.1）；② 多了一个 CC 没有的信号——<strong>服务端可以说「这轮还没完，你接着干」</strong>（3.3）；③ CC 那一堆客户端硬闸，Codex <strong>几乎一道都不设</strong>——没有 max_turns、没有 USD 闸，唯一的护栏是「自动压缩」这一根（3.4、3.5）。</li>
+      <li><strong>语言差异：</strong>Rust 味会比上面浓一些。<strong>所以这一节换个顺序：先把符号认全，再看代码</strong>——紧接着下面就是一张速查表，八个符号，花两分钟扫完，后面每段 Rust 就不用「先晕一下、再回头看懂」了。（想系统地补，可以另开 <a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · TS / Rust 语法速览</a> 放旁边。）</li>
+      <li><strong>顺带一个词：</strong>Codex 的代码拆成了一大堆 <strong>crate</strong>。<strong>一个 crate 就是一个能单独编译出来的库</strong>（编译产物大致相当于一个 <code>.a</code> / <code>.so</code>）——Rust 就是以 crate 为单位编译和复用代码的。<strong>本节看的全在 <code>core</code> 这一个 crate 里</strong>，宏观地图在 <a href="../foundations/f4-two-architectures.html">前置4 · 两个项目的架构地图</a>。</li>
+    </ul>
+  </div>
+
+  <div class="note">
+    <strong>Rust 符号速查（本节全部代码用到的就这些，先扫一眼再往下读）。</strong>后面每段代码下面仍然会就地再讲一次，<strong>所以这张表看不懂也没关系，混个眼熟就行</strong>——目的是让你第一眼看见代码时不至于完全陌生。
+  </div>
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>符号</th><th>一句话怎么读</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>Result&lt;T, E&gt;</code><br><code>Ok(v)</code> / <code>Err(e)</code></td><td>一个「<strong>要么装着成功结果、要么装着错误</strong>」的返回值。成功写作 <code>Ok(值)</code>，失败写作 <code>Err(错误)</code>。<strong>调用方拿到它必须先分清是哪一种，不能直接当结果用。</strong></td></tr>
+        <tr><td><code>?</code></td><td>写在一个可能出错的调用后面：<strong>出错了就地把这个错误原样 <code>return</code> 出去；没出错就把里面的值取出来接着用。</strong>省掉一大堆「判一下错、错了就往上抛」的样板代码。</td></tr>
+        <tr><td><code>Option&lt;T&gt;</code><br><code>Some(x)</code> / <code>None</code></td><td>「<strong>可能有一个 T，也可能什么都没有</strong>」。有值写作 <code>Some(x)</code>，没值写作 <code>None</code>；同样，取值前必须先分清是哪一种。</td></tr>
+        <tr><td><code>match</code></td><td>一个<strong>能顺手把数据取出来的 <code>switch</code></strong>：它不光比对「是哪个分支」，还能把那个分支里<em>装着的值</em>直接解构成局部变量给你用。</td></tr>
+        <tr><td><code>Arc&lt;T&gt;</code></td><td><strong>带引用计数的共享指针</strong>：多个地方可以同时持有同一份数据，最后一个用完了才释放。<code>Arc::clone(&amp;x)</code> 只是把计数 +1，<strong>不是深拷贝</strong>。</td></tr>
+        <tr><td><code>|x| …</code></td><td><strong>匿名的小函数</strong>（闭包）。<strong>两根竖线之间夹的是参数名</strong>，后面跟的是函数体。</td></tr>
+        <tr><td><code>.await</code></td><td>「<strong>在这儿停一下，等这件事回来，拿到结果再从原地往下走</strong>」——就是 2.1 那个异步小节讲的东西，Rust 只是把它写在后面。</td></tr>
+        <tr><td><code>mut</code> / <code>名字!(…)</code></td><td><code>mut</code> = 「<strong>这个变量允许被改</strong>」（Rust 默认变量不可改，要改必须显式写出来，正好跟 C++ 的 <code>const</code> 反过来）。名字后面带 <code>!</code> 的<strong>是宏，不是函数</strong>（比如日志宏 <code>info!</code>）。</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>3.1 三层嵌套循环</h3>
+  <p>和 CC 的单层 <code>while(true)</code> 不同，Codex 的 agent loop 是<strong>三层套娃</strong>，由外到内：</p>
+  <ol>
+    <li><strong>提交泵 <code>submission_loop</code></strong>（<code>core/src/session/handlers.rs:714</code>）：反复从一个 channel（<strong>一个线程安全的消息队列</strong>：一头往里塞、一头往外取，队列空了取的那一头就在那儿等着）里收「操作」。这些操作是一个叫 <code>Op</code> 的枚举：<code>Op::UserInput</code>（用户发话了，起一个新任务）、<code>Op::Interrupt</code>（用户按了 Ctrl+C）、<code>Op::Shutdown</code>（退出程序）。<strong>只有 <code>Op::Shutdown</code> 能让这一层退出</strong>——它活得跟进程一样久。</li>
+    <li><strong>任务循环 <code>RegularTask::run</code></strong>（<code>core/src/tasks/regular.rs:73</code>）：一个「任务」= 用户的一次提问。它跑一次 <code>run_turn</code>；如果这期间用户又插了话（叫 <em>steer</em>——半路给 agent 掰个方向），就再跑一个 <code>run_turn</code> 把新话消费掉。</li>
+    <li><strong>★ turn 循环 <code>run_turn</code></strong>（<code>core/src/session/turn.rs:226</code>）：<strong>这才是真正的 agent 主循环</strong>——调模型 → 跑工具 → 再调模型。<strong>它对应的就是 CC 那个 <code>while(true)</code>。</strong>下面重点看它。</li>
+  </ol>
+
+  <div class="note">
+    <strong>说好的预防针，兑现一下：<code>run_turn</code> 里的 "turn" 跟本页说的「一轮」<em>不是</em>一个粒度。</strong>
+    <ul>
+      <li><strong>本页的「一轮」</strong>（第零节定义的）= 「调一次模型 → 跑一遍工具 → 结果塞回去」一个往返，对应 CC 里 <code>turnCount</code> 每次 +1 的那一次迭代。</li>
+      <li><strong>Codex 源码里的 "turn"</strong>（<code>run_turn</code> 这个函数名）= <strong>一整个 <code>loop</code></strong>，也就是「你这次提问所引发的全部工作」——它内部会转很多很多本页意义上的「轮」。<strong>换句话说：<code>run_turn</code> ≈ CC 的整个 <code>while(true)</code>，不是 CC 的一轮迭代。</strong></li>
+      <li>那 Codex 管「一次往返」叫什么？叫 <strong>sampling request</strong>（采样请求）——<code>loop</code> 的每次迭代发出一次 sampling request，你在源码里会看到 <code>SamplingRequestResult</code> 这个类型（3.2 就会碰上）。</li>
+    </ul>
+    <strong>所以，读到 <code>run_turn</code> 时请在心里换算一次：源码的 turn = 本页的「整个循环」；源码的 sampling request = 本页的「一轮」。</strong>这只是两个项目的用词习惯不同，不是你记错了。本页正文继续用第零节那个「一轮」的定义。
+  </div>
+
+  <figure>
+    <svg viewBox="0 0 720 330" role="img" aria-label="Codex 三层循环">
+      <rect class="box-cx" x="16" y="16" width="688" height="298" rx="8"/>
+      <text class="lbl-cx" x="32" y="40" text-anchor="start">① submission_loop · 收 Op，只有 Op::Shutdown 才退出</text>
+
+      <rect class="box-cx" x="40" y="58" width="640" height="240" rx="7"/>
+      <text class="lbl-cx" x="56" y="82" text-anchor="start">② RegularTask::run loop · steer：用户半路插话 → 再跑一个 run_turn</text>
+
+      <rect class="box-cx" x="64" y="100" width="440" height="186" rx="6"/>
+      <text class="lbl-cx" x="80" y="124" text-anchor="start">③ run_turn 里的 loop · 真正的 agent 主循环</text>
+
+      <rect class="box" x="84" y="140" width="400" height="38" rx="5"/>
+      <text class="lbl" x="284" y="164" text-anchor="middle">有 tool call → needs_follow_up → continue</text>
+
+      <rect class="box" x="84" y="186" width="400" height="38" rx="5"/>
+      <text class="lbl" x="284" y="210" text-anchor="middle">!needs_follow_up → Stop hook → break</text>
+
+      <rect class="box-hi" x="84" y="232" width="400" height="38" rx="5"/>
+      <text class="lbl-hi" x="284" y="256" text-anchor="middle">token 上限 → run_auto_compact → continue</text>
+
+      <rect class="box" x="524" y="140" width="140" height="54" rx="5"/>
+      <text class="lbl" x="594" y="164" text-anchor="middle">无 max_turns</text>
+      <text class="lbl" x="594" y="182" text-anchor="middle">无 USD 闸</text>
+
+      <rect class="box-cx" x="524" y="204" width="140" height="66" rx="5"/>
+      <text class="lbl-cx" x="594" y="228" text-anchor="middle">尊重服务端</text>
+      <text class="lbl-cx" x="594" y="246" text-anchor="middle">end_turn:false</text>
+      <text class="lbl-cx" x="594" y="264" text-anchor="middle">→ 强制继续</text>
+    </svg>
+    <figcaption>Codex：三层嵌套循环，无轮数上限，靠 auto_compact 兜底防失控</figcaption>
+  </figure>
+
+  <p>先看中间那层（任务循环），它决定「用户这一次提问什么时候算答完」：</p>
+  <pre><code>// core/src/tasks/regular.rs:73-89
+loop {
+    let last_agent_message = run_turn(
+        Arc::clone(&amp;sess),
+        Arc::clone(&amp;ctx),
+        /* …另外几个上下文参数省略… */
+        next_input,
+        prewarmed_client_session.take(),
+        cancellation_token.child_token(),
+    )
+    .await?;                               // ← 这个 ? 让 TurnAborted 之类的错误直接冒泡出去
+
+    if !sess.input_queue.has_pending_input(&amp;sess.active_turn).await {
+        return Ok(last_agent_message);     // 用户没再插话 → 任务结束
+    }
+    next_input = Vec::new();               // 有排队的输入 → 再跑一个 run_turn 消费它
+}</code></pre>
+  <span class="src">core/src/tasks/regular.rs:73-89 · run_turn 的 loop @core/src/session/turn.rs:226</span>
+  <p><strong>这段有五个 Rust 特有的写法，一次讲清，后面就不重复了：</strong></p>
+  <ul>
+    <li><code>Arc&lt;T&gt;</code> / <code>Arc::clone(&amp;sess)</code>——<code>Arc&lt;T&gt;</code> 是一个<strong>带引用计数的共享指针</strong>：多个地方可以同时持有同一份数据，每多一个持有者计数 +1，最后一个用完了才真的释放。所以 <code>Arc::clone</code> 只是<strong>把计数 +1</strong>，<em>不是</em>深拷贝对象。<code>sess</code> 是这次会话（Session），到处都要用，所以共享。</li>
+    <li><code>.await</code>——挂起，等一个异步结果回来（就是 2.1 那个异步小节讲的东西，只不过 Rust 把它写在后面）。</li>
+    <li><code>?</code>（<code>.await?</code> 末尾那个）——Rust 的<strong>错误传播运算符</strong>：如果 <code>run_turn</code> 返回的是 <code>Err(...)</code>，就地把这个 <code>Err</code> 原样 <code>return</code> 出去；是 <code>Ok(v)</code> 才把 <code>v</code> 取出来接着用。等价于手写 <code>if (r.is_err()) return r.error(); auto v = r.value();</code>。<strong>记住这个 <code>?</code>——等下 Codex 的用户中断就是一个 <code>Err</code>，全靠它一路往上冒泡。</strong></li>
+    <li><code>Ok(...)</code> / <code>Err(...)</code>——它俩是 <code>Result&lt;T, E&gt;</code> 的两个分支。<strong><code>Result&lt;T, E&gt;</code> 是一个「要么装着成功结果、要么装着错误」的返回值</strong>：调用方拿到它<em>必须先检查是哪一种</em>，不能直接当结果用——这正是上面那个 <code>?</code> 在替你做的事。</li>
+    <li><code>cancellation_token.child_token()</code>——派生一个「子取消令牌」：父令牌一取消，所有子令牌跟着取消。3.6 会用到。</li>
+  </ul>
+  <p>逻辑本身很简单：跑一个 <code>run_turn</code>；跑完看看用户输入队列（<code>input_queue</code>）里还有没有排队的话，没有就 <code>return Ok(...)</code> 结束这个任务，有就再跑一个 <code>run_turn</code> 把它消费掉。</p>
+
+  <h3>3.2 needs_follow_up 从哪来</h3>
+  <p>和 CC 一样，判据是「模型这一条输出到底是不是一次工具调用」。判断发生在处理模型输出流的 <code>handle_output_item_done()</code> 里——它把模型吐出的每个「输出项」丢给 <code>ToolRouter::build_tool_call</code>（<strong>ToolRouter = 工具路由器，负责把模型吐的调用请求认出来、并对上具体的工具实现</strong>），看能不能解析成一次工具调用。</p>
+  <p><strong>先把 <code>output</code> 这个变量交代清楚</strong>（下面的代码通篇在给它的字段赋值，不先说明白会看得莫名其妙）：它是这个函数的<strong>返回值结构体</strong>，函数一进来就先造一个「全空」的出来，然后一路往里填，最后返回：</p>
+  <pre><code>// core/src/stream_events_utils.rs:227 —— 这个函数的返回值类型
+pub(crate) struct OutputItemResult {
+    pub last_agent_message: Option&lt;String&gt;,           // 模型这条输出里的正文（如果有）
+    pub needs_follow_up: bool,                        // ★ 就是我们要找的那个标志
+    pub tool_future: Option&lt;InFlightFuture&lt;'static&gt;&gt;, // 待执行的工具调用（如果有）
+}
+
+// @319 函数签名，@324 造一个空的出来，下面逐步往里填
+pub(crate) async fn handle_output_item_done(
+    ctx: &amp;mut HandleOutputCtx,
+    item: ResponseItem,                       // ← 模型吐出来的一个「输出项」
+    previously_active_item: Option&lt;TurnItem&gt;,
+) -&gt; Result&lt;OutputItemResult&gt; {
+    let mut output = OutputItemResult::default();     // ← output 就是从这儿来的
+    // …下面那个 match 就是在填它…</code></pre>
+  <span class="src">core/src/stream_events_utils.rs:227 · handle_output_item_done @319-324</span>
+  <p><strong>这段语法怎么读：</strong><code>struct</code> 跟 C++ 一样，<code>pub</code> 是「公有」。<code>Option&lt;T&gt;</code> 就是速查表里那个<strong>「可能有一个 T，也可能什么都没有」</strong>——有值时写作 <code>Some(x)</code>，没值时写作 <code>None</code>，取值前必须先分清是哪一种。<code>OutputItemResult::default()</code> 是 Rust 的 <code>Default</code> 惯例——<strong>给每个字段填「零值」：<code>bool</code> 给 <code>false</code>、<code>Option</code> 给 <code>None</code></strong>，就是 C++ 里 <code>OutputItemResult output{};</code> 那个值初始化。<code>let mut</code> 里的 <code>mut</code> 是「这个变量可以改」（速查表最后一行）。<code>&amp;mut HandleOutputCtx</code> 就是 <code>HandleOutputCtx&amp;</code>（可写引用）。</p>
+
+  <p>清楚了 <code>output</code> 是什么，就可以看下面这段了。<strong>但先别急着看代码——先把它在干的事记住。</strong>它把模型吐出来的这一项丢给 <code>ToolRouter::build_tool_call</code> 去解析，而解析的结果<strong>只可能是下面四种</strong>，代码干的事就是把这四种<strong>一种一种地摆出来、各给一个处理</strong>：</p>
+  <ol>
+    <li><strong>解析出来了，而且确实是一次工具调用</strong> → 安排人去执行它，并且<strong>把 <code>needs_follow_up</code> 置 true</strong>（活没干完，还得再转一圈）。代码里这一支写作 <code>Ok(Some(call))</code>。</li>
+    <li><strong>解析出来了，但它不是工具调用</strong>（模型就是在普通说话）→ 什么都不用干，<code>needs_follow_up</code> 保持 <code>false</code>。<strong>这就是「可以收尾了」的信号源头。</strong>代码里写作 <code>Ok(None)</code>。</li>
+    <li><strong>解析失败了，但这个失败得讲给模型听</strong>（比如这次调用被权限策略拒了，总得把「为什么拒你」回给它）→ 那模型还得再说一轮话，所以<em>也</em>要 <code>needs_follow_up = true</code>。代码里写作 <code>Err(RespondToModel(…))</code>。</li>
+    <li><strong>解析失败了，而且是致命错误</strong> → 不玩了，直接把错误往上抛。代码里写作 <code>Err(Fatal(…))</code>。</li>
+  </ol>
+  <p>所以代码里会出现<strong>「成功还是失败」和「有值还是没值」两层套在一起的分支</strong>——<code>Ok(Some(…))</code> / <code>Ok(None)</code> / <code>Err(…)</code>。<strong>它就是上面这四条的一一对应；带着这四条去看，那堆括号就不唬人了：</strong></p>
+  <pre><code>// core/src/stream_events_utils.rs:327-357  handle_output_item_done()
+match ToolRouter::build_tool_call(item.clone()) {
+    Ok(Some(call)) =&gt; {                         // 模型发起了 tool call
+        let tool_future =
+            Box::pin(ctx.tool_runtime.clone().handle_tool_call(call, cancellation_token));
+        output.needs_follow_up = true;          // ← :356 有 tool call = 要 follow up
+        output.tool_future = Some(tool_future);
+    }
+    Ok(None) =&gt; { /* 无 tool call：收成一条 turn item，不动 needs_follow_up */ }
+    Err(FunctionCallError::RespondToModel(message)) =&gt; { output.needs_follow_up = true; } // :412
+    Err(FunctionCallError::Fatal(message)) =&gt; return Err(CodexErr::Fatal(message)),
+}</code></pre>
+  <span class="src">core/src/stream_events_utils.rs:327-357, :412</span>
+  <div class="note">
+    <strong>这段 <code>match</code> 是全页最「Rust」的地方，值得逐块拆：</strong><code>match</code> 就是一个能<em>解构</em>的 <code>switch</code>——它不光比对「是哪个分支」，还能顺手把分支里装的数据取出来。<code>build_tool_call(...)</code> 的返回类型是 <code>Result&lt;Option&lt;Call&gt;&gt;</code>，套了两层：外层 <code>Result</code>（成功 / 错误）里面装着一个 <code>Option</code>（有值 / 没值）。两层各两种，于是刚好四种情况：
+    <ul>
+      <li><code>Ok(Some(call))</code>：解析成功、而且真的是一次工具调用 → 用 <code>Box::pin(...)</code> 把「这次待执行的工具调用」变成一个 future（就是 2.1 讲的那张「事情已经发出去、结果还在路上」的取货凭条）存进 <code>output.tool_future</code>，并置 <code>output.needs_follow_up = true</code>。<code>ctx.tool_runtime.clone()</code> 里的 <code>tool_runtime</code> 是「工具执行运行时」（真正去跑工具的那个东西），它底层是 <code>Arc</code>，所以 <code>.clone()</code> 只是引用计数 +1、不深拷贝。<strong>（<code>Box::pin</code> 到底在干什么、为什么非 pin 不可，紧接着下面单独讲。）</strong></li>
+      <li><code>Ok(None)</code>：解析成功、但不是工具调用（模型就是在普通说话）→ 把它收成一条 <em>turn item</em>（这一轮的一条记录，会写进历史），<strong>不动 <code>needs_follow_up</code></strong>（保持 <code>default()</code> 给的 <code>false</code>）。<strong>这就是「模型不想再调工具了」的信号源头。</strong></li>
+      <li><code>Err(FunctionCallError::RespondToModel(msg))</code>：这次工具调用被策略拒了（比如权限不允许），但要把「为什么拒你」这句话回给模型 → 那模型还得再说一轮话，所以<em>也</em>算要 follow up。</li>
+      <li><code>Err(FunctionCallError::Fatal(msg))</code>：致命错误 → <code>return Err(...)</code> 直接结束函数，往上冒泡。</li>
+    </ul>
+    <code>FunctionCallError::RespondToModel(msg)</code> 这种 <code>枚举::变体(数据)</code> 的写法，是一个<strong>「每个枚举值还能自己夹带一份数据」的枚举</strong>。C++ 的 <code>enum</code> 说到底就是个整数，只能表示「是哪一种」；Rust 的枚举则是<strong>把「是哪一种」和「这一种自己随身带的那份数据」打包在一起</strong>——比如 <code>RespondToModel</code> 这个变体，就随身带着一句要回给模型的话 <code>msg</code>；而 <code>Fatal</code> 变体带的是另一份数据。<strong>拿手写的办法模拟一下就清楚了：</strong>你得先定义一个整数 <code>kind</code> 记「是哪一种」，再给每一种各准备一个字段存它的数据，然后<em>自己</em>保证「<code>kind</code> 是 A 的时候只准去读 A 那个字段」。Rust 把这一整套内建进了语言，并且由编译器替你保证读不错——<code>match</code> 出哪个变体，你手上就只拿得到哪个变体的数据。
+  </div>
+
+  <div class="note">
+    <strong>插一句 <code>Box::pin</code>：为什么一个「待执行的任务」非得钉死在原地？</strong>这个词上面一带而过，但只说「保证不会被挪窝」等于没说——它到底在解决什么真实问题？
+    <p><strong><code>Box&lt;T&gt;</code> 很简单：把对象放到堆上，由<em>一个</em>指针独占持有；指针没了，对象就自动释放。</strong>就是「<code>new</code> 出来一个对象，只让一个指针拿着它，用完自动 <code>delete</code>」。</p>
+    <p><strong><code>pin</code>（钉住）是额外加的一句保证：这个对象一旦落在某个地址上，就<em>不许再被搬到别的地址去</em>。</strong>为什么会需要这么一句保证？因为 <code>.await</code> 会把一个函数编译成一台「<strong>能中途暂停、之后从原地接着跑</strong>」的状态机（这正是 2.1 说的「函数停了、线程没停」的实现方式）。这台状态机<strong>把函数的局部变量都存在自己肚子里</strong>，而这些局部变量之间是可以互相取地址的——某个局部变量完全可能是「指向另一个局部变量的引用」。于是这台状态机里就出现了<strong>指向它自己内部的指针</strong>。</p>
+    <p>问题就在这儿：<strong>这种对象一旦被整体搬到新地址，那些内部指针还指着旧地址，全成了野指针。</strong>所以 Rust 立了条规矩：任何要被真正跑起来的 future，必须先 pin 住——<strong>钉在一个固定地址上，从此不许搬家</strong>，内部那些自指的指针才一直有效。<code>Box::pin(...)</code> 就是把「放到堆上」和「钉住」这两件事一起做了。</p>
+  </div>
+  <div class="note">
+    <strong>「为什么正好写了四个分支？是作者勤快，还是有规矩？」——是规矩，而且是硬规矩。</strong>
+    <p><strong>Rust 编译器强制 <code>match</code> 必须<em>穷尽</em>所有可能的情况</strong>（exhaustiveness）：漏掉任何一种，<strong>直接编译不过</strong>，不是警告，是报错。这跟 C++ 的 <code>switch</code> 很不一样——C++ 里漏一个 <code>enum</code> 值顶多给你个 warning（还得开着 <code>-Wswitch</code>），运行时就悄悄掉进 default 了。</p>
+    <p>所以上面 <code>Result</code> × <code>Option</code> 组合出的四种情况，一个都不能少。（真不想一一列举时，可以写 <code>_ =&gt; { … }</code> 兜底——下划线就是「其余全算」，类似 <code>default:</code>。这段代码没用，说明作者确实想让每种情况各有各的处理。）</p>
+    <p><strong>这条规则在这里的实际价值：</strong>哪天有人给 <code>FunctionCallError</code> 加了个新变体（比如 <code>Retryable</code>），<strong>所有 match 它的地方会立刻编译报错</strong>，逼着你回来想清楚「新错误算不算 follow up」。「漏处理一个错误分支」这类 bug 从根上被堵死了——这也是 Rust 项目敢把控制流写得这么密的底气。</p>
+  </div>
+
+  <p>这些结果被打包成一个叫 <code>SamplingRequestResult</code> 的小结构体（<em>sampling</em> = 采样，就是「让模型生成一次」的行话，所以它字面意思是「这次调模型的结果」——也正是 3.1 预防针里说的、Codex 管「一轮」叫的那个词）。turn 循环把它拿过来，<strong>再把「用户输入队列里有没有排队的新话」也 OR 进去</strong>——也就是说，用户半路插的话也算「还得再干一轮」——然后分流：</p>
+  <pre><code>// core/src/session/turn.rs:299-418（节选）
+let needs_follow_up = model_needs_follow_up || has_pending_input;     // :319
+
+// ① 要继续，且（模型主动要一个新窗口 或 已到 token 上限）→ 压缩后继续，不停
+if needs_follow_up &amp;&amp; (sess.take_new_context_window_request().await || token_limit_reached) {  // :347
+    run_auto_compact(/* …参数省略… */).await?;      // 压缩，不停止
+    continue;                                      // :370
+}
+
+// ② 主退出分支：模型不想再调工具了
+if !needs_follow_up {                  // :373
+    let stop_outcome =
+        run_turn_stop_hooks(&amp;sess, &amp;turn_context, stop_hook_active, /* …省略… */).await;
+    if stop_outcome.should_block {     // Stop hook 说「别停」→ 把它的话喂回模型
+        stop_hook_active = true;
+        continue;                      // :392
+    }
+    if stop_outcome.should_stop { break; }     // :404 Stop hook 说「就到这儿」→ 硬停
+    run_legacy_after_agent_hook(/* …省略… */).await;
+    break;                             // :416 正常收尾
+}
+
+// ③ 其余情况（= 有 tool call）→ 再转一圈
+continue;                              // :418</code></pre>
+  <span class="src">core/src/session/turn.rs:299-418</span>
+  <p><strong>这段语法怎么读：</strong>除了 <code>.await?</code>（等异步 + 出错就冒泡）之外，全是常规的 <code>if / continue / break</code>，没有新语法。几个自定义名词：<code>token_limit_reached</code> 是「上下文快塞满了」的布尔（3.4 讲它的阈值）；<code>take_new_context_window_request()</code> 是「模型 / 工具有没有<em>主动</em>要求换一个干净的上下文窗口」，<code>take</code> 这个词表示<strong>取出值的同时把它清零</strong>（读一次就消费掉，下次再读就是 false）；<code>run_auto_compact</code> 是自动压缩。</p>
+  <p><strong>把三段读出来就是：</strong>① 只要还要 follow up、且撞到 token 上限（或模型主动要新窗口）→ <strong>压缩之后 <code>continue</code>，不退出</strong>；② 如果不用 follow up（<strong>主退出分支</strong>，对应 CC 的 <code>if (!needsFollowUp)</code>）→ 跑 Stop hook，hook 要求继续就 <code>continue</code>、要求停就 <code>break</code>、没意见就正常 <code>break</code> 收尾；③ 其余情况（也就是有工具调用）<code>continue</code> 再转一圈。<strong>注意 <code>stop_hook_active</code> 和 CC 的 <code>stopHookActive</code> 是同一招</strong>——防止 Stop hook 无限阻断的守卫标志，两个项目连名字都撞上了。</p>
+
+  <h3>3.3 额外信号：服务端 end_turn: false 强制继续</h3>
+  <p>这里是 Codex 和 CC 的一个关键分叉。除了「有没有工具调用」，Codex <strong>还听服务端的话</strong>——模型流结束时会推来一个 <code>ResponseEvent::Completed</code> 事件（<em>「这次生成完了」</em>），里面带一个 <code>end_turn</code> 字段；如果服务端明确说 <code>end_turn == false</code>（「这一轮还没完」），那么<strong>即使模型没发起任何工具调用，也强制继续</strong>：</p>
+  <pre><code>// core/src/session/turn.rs:2278-2304  ResponseEvent::Completed
+ResponseEvent::Completed { token_usage, end_turn, .. } =&gt; {
+    /* …记录本次用量等，省略… */
+    if let Some(false) = end_turn {     // ← :2298 服务端明确说「没结束」
+        needs_follow_up = true;         // 即使没 tool call 也强制继续
+    }
+    break Ok(SamplingRequestResult { needs_follow_up, last_agent_message });   // :2301
+}</code></pre>
+  <span class="src">core/src/session/turn.rs:2278-2304 · end_turn 从 SSE 透传上来 @client.rs:2001/2030</span>
+  <p><strong>这段语法怎么读：</strong>三处 Rust 味的写法。</p>
+  <ul>
+    <li><code>ResponseEvent::Completed { token_usage, end_turn, .. }</code>——在 <code>match</code> 里<em>解构</em>这个枚举变体，把它内部的 <code>token_usage</code>、<code>end_turn</code> 两个字段直接取出来当局部变量用；<strong>末尾那个两点 <code>..</code> 是 Rust 的真语法</strong>，意思是「这个变体<em>剩下的字段</em>我不关心，别逼我一个个写出来」——注意它跟 spread 的三个点 <code>...</code> 不是一回事，也不是我在省略。换成 C++ 得先判断是哪个变体、再手动把成员一个个取出来。</li>
+    <li><code>if let Some(false) = end_turn</code>——<code>end_turn</code> 的类型是 <code>Option&lt;bool&gt;</code>（速查表里那个「可能有值、也可能没有」；服务端<em>可能</em>压根不给这个信息）。所以它一共三种状态：<strong>服务端没给这个字段 / 给了 <code>true</code> / 给了 <code>false</code>。</strong><code>if let</code> 的意思是「<strong>只有长成我写的这个形状，才进来</strong>」——这里写的形状是 <code>Some(false)</code>，也就是「有值，而且那个值是 false」。翻译过来：<strong>只有服务端<em>明确</em>说了 false 才算数；它没给，就当没这回事。</strong></li>
+    <li><code>break Ok(...)</code>——Rust 的 <code>loop</code> 允许 <code>break</code> <strong>带一个值跳出去</strong>，整个 <code>loop</code> 表达式的求值结果就是这个值（C++ 的 <code>break</code> 不能带值，得先声明一个变量再赋值）。</li>
+  </ul>
+  <p>补一句 <code>end_turn</code> 是怎么来的：它从 <strong>SSE</strong>（server-sent events，服务端沿着一条 HTTP 长连接持续往下推事件，也就是 <a href="../foundations/f2-how-llm-is-called.html">前置2</a> 里讲的 streaming 的底层协议）里透传上来（<code>client.rs:2001/2030</code>）。换句话说，这是<strong>服务端塞进流里的一个额外字段</strong>，客户端只是照单接收。</p>
+  <p><strong>要点：这个覆盖信号只能用来「强制继续」。</strong>Codex 并<em>没有</em>「必须 <code>end_turn == true</code> 才允许停」的逻辑——默认停不停，仍然由「有没有工具调用」决定。所以它是个单向的加强信号，不是新的主判据。<strong>意味着什么？服务端可以按住这个 agent 不让它收工，但没法逼它提前收工。</strong></p>
+
+  <h3>3.4 没有最大轮数上限——把宝押在压缩上</h3>
+  <p>这是 Codex 最反直觉的一点：<code>grep -rn "max_turns\|MAX_TURNS\|max_iterations\|turn_limit" codex-rs/core/src</code>（排除测试）<strong>零命中</strong>。整个循环没有任何轮数硬闸。作者把设计意图直接写在了注释里：</p>
+  <pre><code>// core/src/session/turn.rs:346
+// as long as compaction works well in getting us way below the token
+// limit, we shouldn't worry about being in an infinite loop.
+
+// 于是：needs_follow_up 且到 token 上限 → 压缩后继续，不退出
+if needs_follow_up &amp;&amp; (sess.take_new_context_window_request().await || token_limit_reached) {
+    run_auto_compact(/* …参数省略… */).await?;
+    continue;
+}</code></pre>
+  <span class="src">core/src/session/turn.rs:346-370</span>
+  <p>（注释大意：只要压缩能把我们压到远低于 token 上限的地方，就不用担心陷入死循环。）<strong>这句话其实是在赌</strong>——赌「压缩总能有效地把上下文压回安全线」这个前提永远成立。回到开头那个三分类：<strong>压缩属于第三类「自救」，它压根不是刹车，是续命</strong>；而 Codex 把硬闸和软劝都省了，只留这一根护栏。护栏只剩一根，它就必须永远有效。</p>
+  <p>那 <code>token_limit_reached</code> 这个布尔的阈值到底是多少？它算在 <code>context_window.rs</code> 里：</p>
+  <pre><code>// core/src/session/context_window.rs:65-71
+let full_context_window_limit_reached =
+    full_context_window_limit.is_some_and(|limit| active_context_tokens &gt;= limit);
+let token_limit_reached = auto_compact_scope_limit
+    .is_some_and(|limit| auto_compact_scope_tokens &gt;= limit)     // 到了自动压缩阈值
+    || full_context_window_limit_reached;                        // 或者塞满了整个上下文窗口</code></pre>
+  <span class="src">core/src/session/context_window.rs:65-71 · 默认 context_window 272_000 @model_info.rs:151</span>
+  <p><strong>这段语法怎么读：</strong><code>auto_compact_scope_limit</code> 的类型是 <code>Option&lt;u64&gt;</code>——就是 3.2 说过的「可能有值、也可能没有」，这里表示<em>这个阈值可能压根没配</em>。<code>.is_some_and(|limit| ...)</code> 的意思是「如果它有值，就拿这个值跑一遍后面那个小函数、返回小函数的结果；没值就直接返回 false」——<code>|limit| ...</code> 就是速查表里那个<strong>匿名的小函数</strong>（闭包）：<strong>两根竖线之间夹的是参数名，后面跟的是函数体</strong>（这个符号第一次见很别扭，多看两眼就顺了）。整句话读出来：<strong>「配了自动压缩阈值且已超过它」或者「已经塞满整个上下文窗口」，都算撞线。</strong></p>
+  <p>阈值本身来自 <code>models-manager/models.json</code> 里每个模型的 <code>auto_compact_token_limit</code> 字段。<strong>有意思的是：实测发行版的 <code>models.json</code> 里所有模型这个字段都是 <code>null</code></strong>——也就是上面那个 <code>Option</code> 是 <code>None</code>，第一个条件永远为假。于是实际生效的是第二个：拿模型的 <code>context_window</code>（上下文窗口大小）当阈值，<code>gpt-5.6-*</code> 系列是 <strong>372000</strong>、<code>gpt-5.x</code> 系列是 <strong>272000</strong>（<code>model_info.rs:151</code> 的默认值 <code>272_000</code>）。撞到就 <code>run_auto_compact</code> 压一把、<code>continue</code>，<strong>不退出</strong>。</p>
+  <p>所以 Codex 里所谓的「上下文快满了」根本不是一个退出条件——<strong>它压缩完接着跑。</strong></p>
+
+  <div class="note">
+    <strong>一个容易误会的旁支：那个名字里带 budget 的东西<em>不</em>管停不停。</strong>你会在循环里看到 <code>token_budget::maybe_record(...)</code>（<code>turn.rs:339</code>），名字很像 CC 那个会喊停的 TOKEN_BUDGET，但它压根不参与停止判断。它只干三件事，我们把「数据流到哪儿去了」交代清楚：
+    <ul>
+      <li><strong>① 写一行结构化日志（这就是「遥测 / telemetry」）。</strong>先解释这个词：<em>遥测</em>指的是程序在运行时主动往外吐的一堆量化指标（跑了多久、烧了多少 token、走了哪条分支），<strong>吐给<em>开发者</em>事后排查和统计用，不给用户看、更不参与程序自己的决策</strong>——航天器往地面发的那些遥测数据就是这个意思，程序里的用法是同一个比喻。Codex 用 Rust 的 <code>tracing</code> 库把它写成一行带字段的日志：<code>trace!(total_usage_tokens = …, token_limit_reached, needs_follow_up, "post sampling token usage")</code>（<code>turn.rs:322-337</code>）。它流向日志文件 / 可观测性后端，仅此而已。</li>
+      <li><strong>② 有时往对话里塞一条「余量提醒」。</strong><code>maybe_record</code> 会算出 <code>tokens_until_compaction</code>（离触发压缩还剩多少 token，<code>context_window.rs:77</code>），如果配了 <code>reminder_threshold_tokens</code> 且余量已低于它，就往历史里记一条提醒消息告诉模型「你快没空间了，收着点」（<code>session/token_budget.rs</code>）。<strong>注意这是开头分类里的第二类「软劝」——递句话劝它，不是掐断它</strong>。</li>
+      <li><strong>③ 供模型主动查询。</strong>Codex 还给了模型一个 <code>get_context_remaining</code> 工具（<code>tools/handlers/get_context_remaining.rs:85</code>），模型想知道自己还剩多少余量，可以自己调它问。</li>
+    </ul>
+    <strong>三条路，没有一条能让循环停下来。</strong>别被 budget 这个名字骗了——Codex 客户端<em>真的</em>没有任何「花超了就停」的硬闸。
+  </div>
+
+  <h3>3.5 预算耗尽：客户端不管，服务端说了算</h3>
+  <p>接着上面那个话题：既然客户端不设 USD 闸，那 Codex 里「额度用完了」这件事由谁来管？<strong>答案是服务端。</strong>你的账号有速率 / 用量配额，超了服务端就在响应里告诉你——客户端在发采样请求（= 调模型）的地方把它识别成一个错误：</p>
+  <pre><code>// core/src/session/turn.rs:1174-1184
+Err(CodexErr::ContextWindowExceeded) =&gt; {          // 上下文真的超了（对应 HTTP 413 那类）
+    sess.set_total_tokens_full(&amp;turn_context).await;
+    return Err(CodexErr::ContextWindowExceeded);
+}
+Err(CodexErr::UsageLimitReached(e)) =&gt; {           // ← 用量 / 额度耗尽（对应 HTTP 429 限流那类）
+    if let Some(rate_limits) = e.rate_limits.clone() {
+        sess.update_rate_limits(&amp;turn_context, *rate_limits).await;   // 记下服务端给的限流详情
+    }
+    return Err(CodexErr::UsageLimitReached(e));
+}</code></pre>
+  <span class="src">core/src/session/turn.rs:1174-1184</span>
+  <p><strong>这段语法怎么读：</strong><code>CodexErr</code> 是 Codex 自己的错误枚举（3.2 说过的那种「每个变体自带数据」的枚举），<code>UsageLimitReached(e)</code> 这个变体里夹带着服务端返回的限流详情 <code>e</code>（比如「多久之后可以再试」）。<code>if let Some(rate_limits) = e.rate_limits.clone()</code> 又是刚说过的那个「<strong>只有长成这个形状才进来</strong>」的写法：<strong>如果 <code>e.rate_limits</code> 里确实装着东西，就把它取出来、就地命名成 <code>rate_limits</code>，然后进花括号里用；如果它是空的（<code>None</code>），整段直接跳过。</strong><code>*rate_limits</code> 前面的 <code>*</code> 就是解引用一个指针，把它指向的对象取出来。</p>
+  <p><strong>重点在于两个分支都不做任何抢救，直接 <code>return Err(...)</code> 把错误往上抛。</strong>对比一下 CC 撞到 413 时那两级 collapse / compact 抢救（2.3、2.4），气质差别非常明显：<strong>同样是「上下文超了」，CC 想方设法救一把再重试，Codex 直接把错误交出去。</strong></p>
+  <p>抛上去之后，它靠 <code>?</code> 一路冒泡到循环的错误分支，发一个 Error 事件，然后 <code>break</code>——<strong>注意是 break 而不是崩掉：控制权交回给用户，会话还在，你可以接着聊</strong>：</p>
+  <pre><code>// core/src/session/turn.rs:446-456
+Err(e) =&gt; {
+    info!("Turn error: {e:#}");
+    let error = e.to_codex_protocol_error();
+    sess.emit_turn_error_lifecycle(turn_context.as_ref(), error.clone()).await;
+    sess.send_event(&amp;turn_context, EventMsg::Error(e.to_error_event(None))).await;
+    break;   // let the user continue the conversation
+}</code></pre>
+  <span class="src">core/src/session/turn.rs:446-456</span>
+  <p><strong>这段语法怎么读：</strong><code>info!("Turn error: {e:#}")</code> 是日志宏（<strong>Rust 里宏名后面带 <code>!</code></strong>，跟函数调用区分开），<code>{e:#}</code> 是格式化占位符。<code>turn_context.as_ref()</code> 是从智能指针里借出一个引用（≈ <code>.get()</code>）。整段就是：<strong>记日志 → 把错误转成协议层的错误对象 → 发个事件让界面显示 → <code>break</code> 退出循环。</strong>源码里那句英文注释「let the user continue the conversation」（让用户能接着往下聊）把意图说得很明白了。</p>
+
+  <h3>3.6 用户中断：硬 abort</h3>
+  <p>和 CC 的「优雅退出原因」正好相反，Codex 的中断是一个<strong>错误值</strong>。链路是：<code>Op::Interrupt</code> → <code>interrupt_task()</code> → <code>abort_all_tasks(TurnAbortReason::Interrupted)</code>，后者触发那个 <code>CancellationToken</code>（<strong>取消令牌：一个大家共享的「已经要求取消了」的标志</strong>，跟 2.8 里 CC 那个 <code>signal</code> 是同一个套路），让正在消费模型流的地方立刻返回：</p>
+  <pre><code>// core/src/session/turn.rs:2018-2026  消费模型流
+let event = match stream.next().instrument(/* …tracing span… */).or_cancel(&amp;cancellation_token).await {
+    Ok(event) =&gt; event,
+    Err(codex_async_utils::CancelErr::Cancelled) =&gt; break Err(CodexErr::TurnAborted),   // :2025
+};
+
+// 循环的错误分支：
+// core/src/session/turn.rs:420-421
+Err(err @ CodexErr::TurnAborted) =&gt; { return Err(err); }   // 直接 return Err，向上冒泡</code></pre>
+  <span class="src">core/src/session/turn.rs:2018-2026, :420-421 · interrupt_task @session/mod.rs:3950-3957 · Op::Interrupt @handlers.rs:726</span>
+  <p><strong>这段语法怎么读：</strong><code>stream.next().or_cancel(&amp;cancellation_token)</code> 的意思是「要么从模型流里拉到下一个事件，要么在等待过程中被取消」——一个异步版的「二选一」，谁先来听谁的。<code>match</code> 分两种结果：拿到事件（<code>Ok</code>）就用；被取消（<code>Err(CancelErr::Cancelled)</code>）就 <code>break Err(CodexErr::TurnAborted)</code>——注意它 <strong>break 出来的是一个 <code>Err</code></strong>，把「用户中断」这件事表达成了一个错误值。下面那行 <code>Err(err @ CodexErr::TurnAborted) =&gt; { return Err(err); }</code> 里的 <code>@</code> 是 Rust 的「绑定语法」：<em>匹配 <code>TurnAborted</code> 这个变体的同时，把整个错误值起个名字叫 <code>err</code></em>，然后原样 <code>return</code> 出去。</p>
+  <p>于是这个 <code>Err</code> 靠一路上的 <code>?</code>（还记得 3.1 里 <code>run_turn(...).await?</code> 那个问号吗）一直冒泡到任务层，任务就结束了。<code>run_pre_sampling_compact</code>、<code>run_auto_compact</code> 里也都单独判了一句 <code>matches!(err, CodexErr::TurnAborted)</code> 提前 return（<code>turn.rs:158-160, 361-363</code>）——<strong>取消要能穿透一切正在进行的抢救动作</strong>，包括压缩。（想想也是：你按了 Ctrl+C，结果它还在慢悠悠地压缩上下文，那多气人。）</p>
+
+  <figure>
+    <svg viewBox="0 0 720 240" role="img" aria-label="两种中断处理方式对照">
+      <defs>
+        <marker id="ar2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+      <g class="arrow">
+        <path d="M180 78 L180 104" marker-end="url(#ar2)"/>
+        <path d="M180 142 L180 168" marker-end="url(#ar2)"/>
+        <path d="M540 78 L540 104" marker-end="url(#ar2)"/>
+        <path d="M540 142 L540 168" marker-end="url(#ar2)"/>
+      </g>
+
+      <rect class="box-cc" x="40" y="20" width="280" height="58" rx="6"/>
+      <text class="lbl-cc" x="180" y="44" text-anchor="middle">ClaudeCode · Ctrl+C</text>
+      <text class="lbl-cc" x="180" y="64" text-anchor="middle">abortController.signal.aborted</text>
+
+      <rect class="box" x="40" y="104" width="280" height="38" rx="5"/>
+      <text class="lbl" x="180" y="128" text-anchor="middle">补齐缺失的 tool_result（防 400）</text>
+
+      <rect class="box-hi" x="40" y="168" width="280" height="50" rx="6"/>
+      <text class="lbl-hi" x="180" y="190" text-anchor="middle">return { reason: 'aborted_streaming' }</text>
+      <text class="lbl-hi" x="180" y="208" text-anchor="middle">= 一个正常的返回值</text>
+
+      <rect class="box-cx" x="400" y="20" width="280" height="58" rx="6"/>
+      <text class="lbl-cx" x="540" y="44" text-anchor="middle">Codex · Op::Interrupt</text>
+      <text class="lbl-cx" x="540" y="64" text-anchor="middle">CancellationToken 被触发</text>
+
+      <rect class="box" x="400" y="104" width="280" height="38" rx="5"/>
+      <text class="lbl" x="540" y="128" text-anchor="middle">or_cancel → CancelErr::Cancelled</text>
+
+      <rect class="box-hi" x="400" y="168" width="280" height="50" rx="6"/>
+      <text class="lbl-hi" x="540" y="190" text-anchor="middle">break Err(CodexErr::TurnAborted)</text>
+      <text class="lbl-hi" x="540" y="208" text-anchor="middle">= 一个错误值，靠 ? 冒泡</text>
+    </svg>
+    <figcaption>同一件事（用户按了 Ctrl+C），两种截然不同的表达：返回值 vs 错误值</figcaption>
+  </figure>
+
+  <p>差别很清楚：<strong>CC 的中断是一个「优雅的退出原因」</strong>（<code>aborted_streaming</code> / <code>aborted_tools</code>，返回前还补齐 <code>tool_result</code>）；<strong>Codex 的中断是一个「错误」</strong>（<code>Err(TurnAborted)</code>）靠 <code>?</code> 冒泡。后者是 Rust 里最惯用的取消传播方式（<code>?</code> + <code>CancellationToken</code>），简单直接，代价是上游得自己接住这个错误、别把它当成真的故障报给用户。</p>
+
+  <h3>3.7 循环的全部分支</h3>
+  <p>最后把 <code>run_turn</code> 那个 <code>loop</code> 的所有出入口列全，和 CC 的两张表对着看。<strong>还是那句话，别一行行硬啃</strong>：这张表真正的看点只有一个——<strong>Codex 的每一行「行为」列，都只是 <code>break</code>、<code>continue</code>、<code>return Err</code> 这三个词之一</strong>。对比 CC 那 11 个各有其名的 <code>reason</code> 字符串，气质差异一眼可见。<strong>下面 7 行里，你真正要盯的是加粗那两行（正常主路径 + 正常收尾），其余 5 行扫一眼知道存在即可。</strong></p>
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>turn.rs 行号</th><th>行为</th><th>说明</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>418</strong></td><td><strong><code>continue</code></strong></td><td><strong>正常主路径</strong>：有 tool call → 再转一圈（agent 绝大多数时间都在这儿）</td></tr>
+        <tr><td><strong>373-416</strong></td><td><strong><code>break</code></strong> / <code>continue</code></td><td><strong>正常收尾</strong>：无 follow up → 问一遍 Stop hook（说 block 就 continue；说 stop 就 break）→ 没意见就 break</td></tr>
+        <tr><td>347-371</td><td><code>continue</code></td><td>需要 follow up 且到了 token 上限 → <code>run_auto_compact</code> 压缩后继续（<em>压缩不算退出</em>）</td></tr>
+        <tr><td>420-421</td><td><code>return Err</code></td><td><code>TurnAborted</code>（用户中断）→ 冒泡出去（3.6）</td></tr>
+        <tr><td>423-444</td><td><code>continue</code> / <code>break</code></td><td><code>InvalidImageRequest</code>：能把坏图净化掉就 continue，否则 break</td></tr>
+        <tr><td>446-456</td><td><code>break</code></td><td>其它错误（含冒泡上来的 <code>UsageLimitReached</code> / <code>ContextWindowExceeded</code>）（3.5）</td></tr>
+        <tr><td>237</td><td><code>break</code></td><td>边角情况：记录 pending input 的 hook 失败了</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>对比一下就能看出气质差异：<strong>CC 有 11 个带名字的退出原因、7 条带名字的继续路径；Codex 只有 <code>break</code> / <code>continue</code> / <code>return Err</code> 三种动作，语义全靠错误类型和发出去的事件来承载。</strong>这不是谁写得糙——是「谁在消费这个退出结果」不一样，下一节就讲这个。</p>
+
+  <h2>四、直接对照</h2>
+
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode</span> 客户端多道硬闸</h4>
+      <p>它叠了 <code>maxTurns</code> / USD 预算 / 结构化输出重试 / 输出截断升配一整套客户端硬闸，因为它要同时伺候 <strong>headless（没界面、自己在后台跑）、SDK（被别的程序当库调用）、子代理</strong> 这些「没人盯着、还按 token 计费」的场景——一旦跑飞，烧的是真金白银，所以必须有确定性的兜底刹车点。它那套「富枚举退出原因」（<code>Terminal</code>）直接对应 SDK 结果里的 <code>subtype</code>（<code>error_max_turns</code> / <code>error_max_budget_usd</code> / <code>success</code>……），本质是给「程序化调用方」的一份契约。连中断都做成优雅的退出原因，也是为了让 SDK 拿到一份干净、<code>tool_use</code> 已配对好的消息流。</p>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex</span> 服务端权威 + 压缩兜底</h4>
+      <p>终止判据同样是「无工具调用」，但它把「要不要继续」「额度够不够」这类判断更多地交给<strong>服务端信号</strong>（<code>end_turn</code> / <code>UsageLimitReached</code> / <code>ContextWindowExceeded</code>）。客户端干脆不设任何硬闸，只留<strong>压缩</strong>这一根护栏（而且它属于「自救」那一类，压根不是刹车）来保证「不会因为上下文爆炸而失控」——好处是长时间的自主编码会话可以一直跑下去（正合它 CLI 工具的定位），代价是「防失控」这件事全押在压缩质量和服务端约束上。中断也做成最朴素的硬 <code>Err(TurnAborted)</code>，交给 Rust 的 <code>?</code> 一路冒泡。</p>
+    </div>
+  </div>
+
+  <p>下面这张表是全页的索引：<strong>你可以只看加粗那两行（主退出判据 / 看不看 stop_reason），那是「怎么判断干完了」的答案；其余各行是「怎么防跑飞」的答案，每一行都能回上文找到对应小节。</strong></p>
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>维度</th><th>ClaudeCode</th><th>Codex</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>主循环位置</td><td><code>query.ts:307</code> 单层 <code>while(true)</code>，外面套 <code>QueryEngine.submitMessage</code> 消费</td><td><code>turn.rs:226</code> <code>run_turn</code> 里的 <code>loop</code>（三层：submission_loop → RegularTask → run_turn）</td></tr>
+        <tr><td><strong>主退出判据</strong></td><td><code>!needsFollowUp</code>（assistant 消息无 tool_use，@1062）</td><td><code>!needs_follow_up</code>（无 tool call，@373）</td></tr>
+        <tr><td><strong>看 <code>stop_reason=="end_turn"</code>？</strong></td><td><strong>否</strong>，完全忽略（只进最终 result payload）</td><td><strong>否</strong>，但额外尊重服务端 <code>end_turn:false</code> 作为「强制继续」（@2298）</td></tr>
+        <tr><td>退出原因怎么表达</td><td>富枚举 <code>Terminal</code>（11 个 reason 字符串），喂给 SDK result 协议</td><td><code>Option&lt;String&gt;</code> + <code>break</code> / <code>Err</code>，语义靠错误类型与事件承载</td></tr>
+        <tr><td>最大轮数硬闸</td><td><strong>可选</strong>：<code>--max-turns</code>（仅 print 模式），默认无；子例程各有硬编码（子代理 200 / dream 30 / extract 5 / sideQuestion 1 / compact 1）</td><td><strong>完全没有</strong>，靠压缩（自救）兜底防失控</td></tr>
+        <tr><td>上下文到限</td><td>collapse / reactive compact 两级抢救，都失败才 <code>prompt_too_long</code> 退出</td><td><code>token_limit_reached</code> → <code>run_auto_compact</code> → continue（压缩不退出）；真超了服务端返 <code>ContextWindowExceeded</code> 冒泡 break，<strong>不抢救</strong></td></tr>
+        <tr><td>预算耗尽</td><td>客户端 USD 硬闸：<code>getTotalCost() &gt;= maxBudgetUsd</code> → <code>error_max_budget_usd</code>（QueryEngine.ts:972）</td><td>无客户端闸；服务端 <code>UsageLimitReached</code>（限流 / 额度用尽）→ 发 Error 事件 → break（turn.rs:1178, 446）</td></tr>
+        <tr><td>输出被截断怎么办</td><td>抢救两级：8k→64k 升配（<code>ESCALATED_MAX_TOKENS=64000</code>）+ 最多 3 次续写（<code>RECOVERY_LIMIT=3</code>）</td><td>无对应显式机制（依赖服务端）</td></tr>
+        <tr><td>用户中断</td><td>优雅：<code>abortController.signal</code> → <code>aborted_streaming</code> / <code>aborted_tools</code>，还补齐 tool_result</td><td>硬 abort：<code>CancellationToken</code> → <code>Err(CodexErr::TurnAborted)</code> 冒泡</td></tr>
+        <tr><td>Stop hook</td><td><code>preventContinuation</code>→停；<code>blockingErrors</code>→注入继续（<code>stopHookActive</code> 防死循环）</td><td><code>should_stop</code>→break；<code>should_block</code>→注入 hook prompt 继续（<code>stop_hook_active</code> 同款守卫）</td></tr>
+        <tr><td>Token budget 提前停（软劝）</td><td>有：达预算 90% 或边际递减（续跑 ≥3 次且增量 &lt;500）→ stop</td><td>没有。同名的 <code>token_budget::maybe_record</code> 只写遥测日志 + 偶尔给模型递一句「余量不多了」的提醒，<strong>不参与停止</strong>（3.4）</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2>五、可以内化什么</h2>
+
+  <div class="note">
+    <ol>
+      <li><strong>「什么时候算干完」是个结构信号，不是语义信号。</strong>要判断 agent 该不该收工，别去解析 <code>stop_reason</code>、也别指望模型自己说一句「我完成了」——看它<strong>这一轮有没有请求调用工具</strong>就够了。没有工具调用 = 它已经在「对你说话」而不是「对环境动手」，天然就是收尾的时机。两个成熟项目各自独立地收敛到同一个变量名 <code>needs_follow_up</code>，这不是巧合。</li>
+      <li><strong>主判据要简单，护栏才是差异所在。</strong>核心退出条件两边都只有一行；真正体现产品取舍的是「怎么防跑飞」。面向 SDK / 无人看管 → 叠一堆客户端硬闸 + 富枚举退出原因（好让调用方程序化地消费）；面向长会话 CLI → 干脆一道硬闸都不设，用压缩这个「自救」手段当唯一护栏。<strong>先想清楚「谁在消费这次退出、跑飞了是谁买单」，再决定护栏长什么样。</strong></li>
+      <li><strong>「继续」路径比「退出」路径更值得花心思。</strong>CC 把 413、输出截断、Stop hook 反馈、预算提醒统统做成「注入一条消息后 <code>continue</code>」，而不是直接失败——7 条继续路径，7 个不同的抢救策略。<strong>但每一条自动继续的路径，都必须配一个「有限次数」的守卫</strong>（<code>hasAttemptedReactiveCompact</code> 只许一次、<code>RECOVERY_LIMIT=3</code>、<code>stopHookActive</code>），否则你造的不是韧性，是死循环——2.7 那段源码注释里「烧掉几千次 API 调用」的死循环，就是漏了一个守卫害的。</li>
+      <li><strong>中断做成什么形态，是个刻意的选择。</strong>做成优雅的返回值（补齐 <code>tool_result</code>、发出干净的消息流）有利于 SDK 消费；做成硬 <code>Err</code> 冒泡（<code>?</code> + <code>CancellationToken</code>）胜在简单直接。没有对错，取决于上游是谁在接住它。</li>
+      <li><strong>压缩可以替代轮数上限，但赌的是压缩质量。</strong>Codex 敢不设 <code>max_turns</code>，是把宝全押在「压缩总能把上下文压回安全线」这个前提上（源码注释里写得明明白白）。这是个优雅但也激进的选择——护栏只剩一根，它就必须永远有效。</li>
+    </ol>
+  </div>
+
+  <div class="rel">
+    <h4>相关</h4>
+    <ul>
+    <li><a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 怎么被调用</a>——本页反复用到的词（<code>tool_use</code> / <code>tool_result</code> / <code>stop_reason</code> / token / context window / system·user·assistant 三种角色）都在这页定义。读不顺的地方多半是漏了它。</li>
+    <li><a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · 读这两个项目要认的 TS / Rust 语法速览</a>——本页出现的 <code>async function*</code>、spread <code>...</code>、<code>Result</code> / <code>Option</code> / <code>Arc</code> / <code>match</code> / <code>?</code> / 闭包 <code>|x|</code>，这页有系统对照表。</li>
+    <li><a href="q2-tool-schema-wire.html">专项深挖 · q2 工具 schema 怎么上线</a>——2.8 里那份「形状说明书」（schema）到底怎么写、怎么发给模型、模型怎么按它填参数。</li>
+    <li><a href="q4-compaction-prompt.html">专项深挖 · q4 压缩到底怎么压</a>——本页反复提到的「压缩」（Codex 唯一的护栏、CC 的 reactive compact）具体是怎么做的：提示词长什么样、保留哪些、丢掉哪些。</li>
+    <li><a href="../concepts/02-agent-loop.html">九大组件 · 02 agent-loop</a>——把本页这个「转圈」放回九点心智模型里看：一轮到底由哪几个阶段组成、每个阶段跟其它组件怎么接。</li>
+    <li><a href="../concepts/07-termination-human.html">九大组件 · 07 终止与人类介入</a>——终止的另一半：人怎么打断、怎么审批、怎么在半路把方向掰回来（本页只讲了 Ctrl+C 这一种介入）。</li>
+    </ul>
+  </div>
+
+  <div class="foot">
+    源码分析基于 <a href="https://github.com/Rito-w/ClaudeCode">Rito-w/ClaudeCode</a> 与 <a href="https://github.com/openai/codex">openai/codex</a>。
+  </div>
+
+</div>
+</body>
+</html>

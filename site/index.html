@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WTFisHarness · Agent Harness 拆解</title>
+<meta name="description" content="从 ClaudeCode 与 Codex 源码出发，拆解 agent harness 的九大组件。">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="wrap">
+
+  <nav class="nav">
+    <a href="index.html" class="home">WTFisHarness</a>
+    <a href="#foundations">前置知识</a>
+    <a href="#concepts">九大组件</a>
+    <a href="#deep">专项深挖</a>
+    <a href="graph.html">关系图</a>
+    <span class="spacer"></span>
+    <a href="https://github.com/Rito-w/ClaudeCode">ClaudeCode</a>
+    <a href="https://github.com/openai/codex">Codex</a>
+  </nav>
+
+  <h1 style="margin-top:40px">Harness 到底是什么？</h1>
+  <p class="lede">
+    OpenAI 叫它<strong>控制平面</strong>，Anthropic 叫它<strong>脚手架</strong>。
+    说的是同一件事：模型之外的那一整套东西。<br>
+    这个项目把它拆成九个组件，然后钻进 <span class="tag tag-cc">ClaudeCode</span> 和
+    <span class="tag tag-cx">Codex</span> 的源码里，逐个看它们到底怎么实现。
+  </p>
+
+  <div class="note">
+    <strong>没做过 agent 开发？不熟悉 TypeScript 和 Rust？</strong>没关系。
+    先花十几分钟读完 <a href="#foundations">前置知识</a> 四页打好地基，后面的九大组件和专项深挖就都读得懂了。
+    术语第一次出现都会解释，贴出来的代码也都会说清楚它在干什么。
+  </div>
+
+  <div class="key">
+    <span class="l">承重墙</span>
+    <strong>模型只产生意图，从不产生效果。</strong><br>
+    模型输出的永远只是一个"我想调用 X"的提议。这个提议和真实世界之间，永远隔着 harness 这道闸门。<br>
+    权限、沙箱、追踪、回放——四层能力全都是这一条的推论。任何绕过闸门的路径，会同时击穿这四层。
+  </div>
+
+  <h2 id="foundations">前置知识 · 先打地基</h2>
+  <p>四页循序渐进的铺垫，零基础也能进。读完再看后面的组件会顺很多。</p>
+  <div class="grid">
+    <a class="card" href="foundations/f1-what-is-agent-harness.html">
+      <div class="n">前置 1</div><div class="t">什么是 agent，什么是 harness</div>
+      <div class="d">纯比喻建立心智：LLM 是只会想和说的大脑，harness 是让它真能做事的身体和环境。</div>
+    </a>
+    <a class="card" href="foundations/f2-how-llm-is-called.html">
+      <div class="n">前置 2</div><div class="t">LLM 到底怎么被调用的</div>
+      <div class="d">messages、role、tool_use 到底发生了什么、token、context window——后面一切的词汇表。</div>
+    </a>
+    <a class="card" href="foundations/f3-reading-ts-rust-for-cpp.html">
+      <div class="n">前置 3</div><div class="t">TS / Rust 语法速览</div>
+      <div class="d">只认读这两个项目所需的最小语法。后面看到不懂的写法，随时翻回这页查。</div>
+    </a>
+    <a class="card" href="foundations/f4-two-architectures.html">
+      <div class="n">前置 4</div><div class="t">两个项目的架构地图</div>
+      <div class="d">ClaudeCode 一条链 vs Codex 分层，各一张图。后面组件都在这张图上定位。</div>
+    </a>
+  </div>
+
+  <h2 id="concepts">九大组件</h2>
+  <p>按"何时被决定"分三层。外层是概览，点进去是源码级细节——都建立在上面四页前置知识之上。</p>
+
+  <h3>契约层 · 跑起来之前就定好的</h3>
+  <div class="grid">
+    <a class="card" href="concepts/01-task-spec.html">
+      <div class="n">01</div><div class="t">Task Spec</div>
+      <div class="d">任务契约：目标、约束、done-when、预算。成功标准和评测器其实是同一样东西。</div>
+    </a>
+    <a class="card" href="concepts/03-tool-registry.html">
+      <div class="n">03</div><div class="t">Tool Registry</div>
+      <div class="d">工具是一种负债——每个 schema 都常驻在每一次调用里，花的是你的 context 预算。</div>
+    </a>
+    <a class="card" href="concepts/04-policy-sandbox.html">
+      <div class="n">04</div><div class="t">Policy &amp; Sandbox</div>
+      <div class="d">策略是门禁名单，沙箱是防爆墙。两者是纵深防御的两层，不能互相替代。</div>
+    </a>
+  </div>
+
+  <h3>运行时层 · 跑的过程中</h3>
+  <div class="grid">
+    <a class="card" href="concepts/02-agent-loop.html">
+      <div class="n">02</div><div class="t">Agent Loop</div>
+      <div class="d">route → validate → hook → authorize → execute。harness 的活不是"解析"，而是这一整条闸门流水线。</div>
+    </a>
+    <a class="card" href="concepts/05-context-state.html">
+      <div class="n">05</div><div class="t">State &amp; Context</div>
+      <div class="d">工作内存 vs 持久状态。压缩不是"压小"，是"外化 + 丢弃"——没有持久层的压缩就是失忆。</div>
+    </a>
+    <a class="card" href="concepts/06-error-recovery.html">
+      <div class="n">06</div><div class="t">Error &amp; Recovery</div>
+      <div class="d">失败时模型看见的那段文字，是 harness 最重要的 prompt 之一。还要防它原地打转。</div>
+    </a>
+    <a class="card" href="concepts/07-termination-human.html">
+      <div class="n">07</div><div class="t">Termination &amp; Human</div>
+      <div class="d">循环的四个出口。以及：人的介入是一等公民，不是异常处理。</div>
+    </a>
+    <a class="card" href="concepts/08-orchestration.html">
+      <div class="n">08</div><div class="t">Orchestration</div>
+      <div class="d">子 agent 的本质是 context 隔离，不是角色扮演。</div>
+    </a>
+  </div>
+
+  <h3>反馈层 · 跑完之后</h3>
+  <div class="grid">
+    <a class="card" href="concepts/09-tracing-eval.html">
+      <div class="n">09</div><div class="t">Tracing &amp; Eval</div>
+      <div class="d">trace 不只是 debug 工具，它是 harness 演化的原料。唯一一个"元"组件。</div>
+    </a>
+  </div>
+
+  <h2 id="deep">专项深挖</h2>
+  <p>八个绕不开的实现问题，每个都横跨两个项目对照着看。</p>
+
+  <div class="grid">
+    <a class="card" href="deep-dives/q1-context-assembly.html">
+      <div class="n">Q1</div><div class="t">上下文怎么塞进 LLM？</div>
+      <div class="d">一次真实请求的完整结构还原：system prompt、项目指令、历史、工具结果各在哪。</div>
+    </a>
+    <a class="card" href="deep-dives/q2-tool-schema-wire.html">
+      <div class="n">Q2</div><div class="t">工具以何种形式告诉 LLM？</div>
+      <div class="d">JSON Schema？拼进 system prompt 的纯文本？还是 API 的 tools 字段？</div>
+    </a>
+    <a class="card" href="deep-dives/q3-long-output.html">
+      <div class="n">Q3</div><div class="t">超长 bash 输出怎么办？</div>
+      <div class="d">几十万字符的返回，截断吗？从哪截？阈值到底是多少？</div>
+    </a>
+    <a class="card" href="deep-dives/q4-compaction-prompt.html">
+      <div class="n">Q4</div><div class="t">压缩 prompt 长什么样？</div>
+      <div class="d">驱动上下文压缩的那段提示词原文，以及里面的 secret sauce。</div>
+    </a>
+    <a class="card" href="deep-dives/q5-loop-termination.html">
+      <div class="n">Q5</div><div class="t">循环如何判断结束？</div>
+      <div class="d">靠 stop_reason？靠没有 tool_use？有没有最大轮数？</div>
+    </a>
+    <a class="card" href="deep-dives/q6-minimal-loop.html">
+      <div class="n">Q6</div><div class="t">最小 agent-loop 长什么样？</div>
+      <div class="d">剥到最小可运行形态，照着就能自己实现一个。</div>
+    </a>
+    <a class="card" href="deep-dives/q7-process-control.html">
+      <div class="n">Q7</div><div class="t">过程管控怎么做？</div>
+      <div class="d">子进程、超时、杀进程、中断传播、流式捕获。</div>
+    </a>
+    <a class="card" href="deep-dives/q8-sandbox-runtime.html">
+      <div class="n">Q8</div><div class="t">沙箱怎么跑起来？</div>
+      <div class="d">Seatbelt / Landlock / seccomp —— 在哪一层拦截，怎么降级。</div>
+    </a>
+  </div>
+
+  <h3>上下文与缓存 · 深水区</h3>
+  <p>这五章专攻"上下文怎么攒、怎么回收、怎么不被重算"——agent 工程里最烧钱也最容易做错的一块。</p>
+  <div class="grid">
+    <a class="card" href="deep-dives/q9-multi-turn-state.html">
+      <div class="n">Q9</div><div class="t">多轮会话怎么攒起来的？</div>
+      <div class="d">模型没有记忆——为什么每一轮都得把整段历史重发一遍？消息存在哪？</div>
+    </a>
+    <a class="card" href="deep-dives/q10-streaming-tool-calls.html">
+      <div class="n">Q10</div><div class="t">LLM 还在吐字，工具就跑起来了</div>
+      <div class="d">流式 tool call 怎么解析、要不要等整条回复、多个工具怎么调度、结果何时回填。</div>
+    </a>
+    <a class="card" href="deep-dives/q11-context-recycling.html">
+      <div class="n">Q11</div><div class="t">上下文满了怎么办？</div>
+      <div class="d">从"卸载到磁盘"到"整段会话摘要"的五级回收体系。</div>
+    </a>
+    <a class="card" href="deep-dives/q12-prompt-cache-engineering.html">
+      <div class="n">Q12</div><div class="t">为了不重算几万 token…</div>
+      <div class="d">prompt 缓存怎么被打破、怎么被保住。harness 为它做的事比你想的多。</div>
+    </a>
+    <a class="card" href="deep-dives/q13-tool-mcp-skill.html">
+      <div class="n">Q13</div><div class="t">Tool、MCP、Skill 什么区别？</div>
+      <div class="d">三个经常被混为一谈的东西，在两个项目里到底各是什么。</div>
+    </a>
+  </div>
+
+  <h2>两个研究对象</h2>
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode</span></h4>
+      <p>从 source map 还原的 TypeScript 源码，约 <strong>2000 个文件 / 51 万行</strong>。</p>
+      <p>核心链路：<code>query.ts</code> 里的 <code>queryLoop</code>。</p>
+      <span class="src">github.com/Rito-w/ClaudeCode</span>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex</span></h4>
+      <p>OpenAI 官方开源的 Rust workspace，约 <strong>100 个 crate</strong>。</p>
+      <p>核心链路：<code>codex-rs/core</code>，沙箱/策略/工具各自独立成 crate。</p>
+      <span class="src">github.com/openai/codex</span>
+    </div>
+  </div>
+
+  <div class="note">
+    <strong>阅读顺序建议。</strong>零基础就按 <a href="#foundations">前置 1 → 2 → 3 → 4</a> 顺着读下来打好地基；
+    有基础可直接从 <a href="concepts/02-agent-loop.html">02 Agent Loop</a> 建立骨架，再看
+    <a href="deep-dives/q6-minimal-loop.html">Q6 最小 loop</a> 把骨架跑通，然后按兴趣挑。
+    <a href="graph.html">关系图</a> 里能看到组件之间怎么互相咬合。
+  </div>
+
+  <div class="foot">
+    源码分析仅供学习。概念框架见仓库 <code>docs/</code> 下的两篇笔记。
+  </div>
+
+</div>
+</body>
+</html>

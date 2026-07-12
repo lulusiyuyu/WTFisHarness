@@ -1,0 +1,1121 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Orchestration —— 编排与子 agent · WTFisHarness</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<div class="wrap">
+
+  <nav class="nav">
+    <a href="../index.html" class="home">WTFisHarness</a>
+    <a href="../index.html#foundations">前置知识</a>
+    <a href="../index.html#concepts">九大组件</a>
+    <a href="../index.html#deep">专项深挖</a>
+    <a href="../graph.html">关系图</a>
+    <span class="spacer"></span>
+    <a href="https://github.com/Rito-w/ClaudeCode">ClaudeCode</a>
+    <a href="https://github.com/openai/codex">Codex</a>
+  </nav>
+
+  <div class="crumb"><a href="../index.html#concepts">九大组件</a> / 08 · orchestration</div>
+
+  <h1>Orchestration —— 编排与子 agent</h1>
+
+  <p class="lede">"派一个子 agent 去做这件事"——听上去像临时雇了个专家。但把两个项目的源码摊开，你会发现被大费周章造出来的东西，根本不是那个"专家人设"，而是一套<strong>把脏活关进单间去干、干完只把一句结论递出来</strong>的机制。这一页想说服你的就是这一句：<strong>子 agent 的本质是 context 隔离，不是角色扮演。</strong>现在这句话听着还有点空——没关系，我们从一个很具体的场景讲起，一步步把它坐实到源码的行号上。</p>
+
+  <h2>第一步：先不谈技术，谈一个会出事的场景</h2>
+
+  <p>假设你在用一个 AI 编程助手。这里的"助手"，我们叫它 <b>agent</b>：一个会思考、会调工具、能真正动手改你代码的程序。（agent 和 harness 这两个词如果对你还是空的，强烈建议先花五分钟看 <a href="../foundations/f1-what-is-agent-harness.html">前置1 · 什么是 agent、什么是 harness</a>，本页后面全建立在它之上。）</p>
+
+  <p>你给它派了一个不小的活：</p>
+
+  <div class="note">"把这个代码库里所有用到某个废弃 API 的地方找出来，然后逐个改掉。"</div>
+
+  <p>要看懂接下来会出什么问题，得先知道大语言模型（LLM）是<strong>怎么被喂饭的</strong>。它没有记忆。一次都没有。每次程序调用它，都得把<strong>到目前为止的整段对话</strong>——你说的话、它说的话、它调工具拿到的每一条结果——从头到尾<strong>重新完整地发一遍</strong>给它读。这一整块"每次调用都要重读的对话"，就是它全部的工作记忆，术语叫 <b>context window（上下文窗口）</b>。它有容量上限，容量按 <b>token</b> 计量（token 可以粗略理解成"词的碎片"，同时也是计费单位）。<span class="src">对这几个词还没把握？先看 <a href="../foundations/f2-how-llm-is-called.html">前置2 · LLM 到底怎么被调用</a>——那一页是本页的词汇表</span></p>
+
+  <p>还有一个词，本页会从头用到尾，这里一次讲透，省得你后面往回翻。agent 干活不是"一问一答"，而是<strong>转圈</strong>。它自己一根手指都动不了——<a href="../foundations/f1-what-is-agent-harness.html">前置1</a> 里那句话："模型只产生意图，不产生效果"。真正去开文件、跑命令的，是包在模型外面的那层程序，术语叫 <b>harness</b>。所以一个 agent 干活的节奏永远长这样：</p>
+
+  <div class="note"><strong>模型想一下 → 说出一句"我要调某个工具"（这句话叫 <b>tool_use</b>，它只是<em>意图</em>，不是<em>执行</em>）→ harness 替它把工具真的跑掉、把结果（叫 <b>tool_result</b>）塞回对话里 → 模型接着往下想</strong> → 如此反复，直到它觉得活干完了。<br><br>
+  这个圈就是本页反复要提的 <b>主循环（agent loop）</b>。看到"主循环""主 query 循环""同一个循环"，说的都是它。而<strong>转完一整圈——模型思考一次、（通常）调一次工具、把结果拿回来——就叫一个"回合"，术语是 <b>turn</b></strong>。后面遇到的"最大轮数""起一个新 turn""每个回合结束时"，都是指这个圈的一圈，别被吓到。想看这个循环每一步的确切样子，见 <a href="../concepts/02-agent-loop.html">02 · agent loop</a>。</div>
+
+  <p>好，现在问题来了。"找遍代码库"这个动作，意味着 agent 要一个个打开文件、读全文、grep 搜索。这些文件的<strong>原始内容</strong>会作为 tool_result，一条条堆进那块<strong>唯一的、每轮都要重发的</strong> context 里。搜到第 40 个文件时，你同时踩中三个坑：</p>
+
+  <ul>
+    <li><strong>正事被淹没。</strong>你真正关心的"到底改哪几处"，被 40 个文件的原始文本埋在中间。模型的注意力被噪音稀释，容易忘记目标、开始跑偏。</li>
+    <li><strong>逼近容量上限。</strong>context window 是有限的。塞满了，要么装不下，要么被迫丢弃前面的内容——包括你最初那句需求。</li>
+    <li><strong>越来越贵、越来越慢。</strong>别忘了每一轮都要把整块 context <strong>重发一遍</strong>。前面倒进来的 40 个文件，会在之后<em>每一次</em>调用里被反复读、反复计费。</li>
+  </ul>
+
+  <p>解决办法朴素得让人失望：<strong>别在主记忆里干脏活。</strong>把"找遍代码库"这件事整个交给一个<b>子 agent（sub-agent）</b>——给它<strong>另开一块空白的 context</strong>，让它在自己的记忆里翻箱倒柜，翻完只回你一句"这 5 个文件的这几行要改"。40 个文件的原始文本全烂在它自己那块记忆里，随它一起被丢掉；你的主记忆干干净净，只多了一行摘要。</p>
+
+  <figure>
+    <svg viewBox="0 0 780 258" role="img" aria-label="有无子 agent 时 context 的对比：无隔离会把 40 个文件全倒进同一块记忆，有隔离则另开一块用完即弃">
+      <defs>
+        <marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <text class="cap" x="195" y="18" text-anchor="middle">① 没有子 agent：全部倒进同一块 context</text>
+      <rect class="box" x="30" y="30" width="330" height="212" rx="6"/>
+      <text class="lbl" x="46" y="52">父 agent 的 context</text>
+      <text class="cap" x="46" y="70">＝ 模型每轮都要重读一遍的全部对话</text>
+      <rect class="box-hi" x="46" y="82" width="66" height="20" rx="3"/>
+      <rect class="box-hi" x="120" y="82" width="66" height="20" rx="3"/>
+      <rect class="box-hi" x="194" y="82" width="66" height="20" rx="3"/>
+      <rect class="box-hi" x="268" y="82" width="66" height="20" rx="3"/>
+      <rect class="box-hi" x="46" y="108" width="66" height="20" rx="3"/>
+      <rect class="box-hi" x="120" y="108" width="66" height="20" rx="3"/>
+      <rect class="box-hi" x="194" y="108" width="66" height="20" rx="3"/>
+      <rect class="box-hi" x="268" y="108" width="66" height="20" rx="3"/>
+      <rect class="box-hi" x="46" y="134" width="66" height="20" rx="3"/>
+      <rect class="box-hi" x="120" y="134" width="66" height="20" rx="3"/>
+      <rect class="box-hi" x="194" y="134" width="66" height="20" rx="3"/>
+      <rect class="box-hi" x="268" y="134" width="66" height="20" rx="3"/>
+      <text class="lbl-hi" x="46" y="182">40 个文件的全文一股脑塞进来</text>
+      <text class="cap" x="46" y="204">→ 正事被淹没 · 逼近容量上限 · 每轮重发很贵</text>
+
+      <text class="cap" x="585" y="18" text-anchor="middle">② 有子 agent：另开一块 context</text>
+      <rect class="box" x="420" y="30" width="330" height="66" rx="6"/>
+      <text class="lbl" x="436" y="52">父 agent 的 context（保持干净）</text>
+      <text class="cap" x="436" y="76">只多了一行：子 agent 回来的 3 行 summary</text>
+
+      <g class="arrow">
+        <path class="dashed" d="M470 96 L470 148" marker-end="url(#a1)"/>
+        <path d="M700 148 L700 98" marker-end="url(#a1)"/>
+      </g>
+      <text class="cap" x="462" y="126" text-anchor="end">派活</text>
+      <text class="cap" x="690" y="126" text-anchor="end">回 summary</text>
+
+      <rect class="box-cc" x="420" y="150" width="330" height="92" rx="6"/>
+      <text class="lbl-cc" x="436" y="172">子 agent 的 context（独立 · 用完即弃）</text>
+      <rect class="box-hi" x="436" y="184" width="66" height="18" rx="3"/>
+      <rect class="box-hi" x="510" y="184" width="66" height="18" rx="3"/>
+      <rect class="box-hi" x="584" y="184" width="66" height="18" rx="3"/>
+      <rect class="box-hi" x="658" y="184" width="66" height="18" rx="3"/>
+      <text class="cap" x="436" y="224">脏活全在这块记忆里干，结束后整块丢弃</text>
+    </svg>
+    <figcaption>子 agent 的第一价值不是"更聪明"，而是"另开一块记忆、用完即弃"。</figcaption>
+  </figure>
+
+  <p>最省事的类比是<strong>作用域块</strong>：为了不污染外层，把一堆临时变量塞进一对花括号 <code>{ ... }</code> 里干活；花括号一结束，里面的局部变量全部销毁，只有一个返回值逃得出来。</p>
+
+  <div class="key">
+    <span class="l">一句话心智模型</span>
+    <strong>子 agent ＝ 对话历史层面的一个作用域块。</strong>脏东西留在块内，块结束就析构，只把结论抛出去。<br><br>
+    想通这一点，本页的观点就顺理成章：子 agent 的卖点从来不是"我雇了个研究专家"，而是"我开了一块隔离的记忆"。所谓"专家人设"，只是给这块记忆配了一套说明书和一副工具而已——<strong>薄薄一层配置，随手可换</strong>。而那块隔离的记忆，才是子 agent 真正立得住的地方。
+  </div>
+
+  <h2>第二步：把要用的词一次性摆上桌</h2>
+
+  <p>后面要读源码了。为了不让你在术语上卡壳，先把本页高频出现的词一次列清。这张表现在<strong>扫一眼就行</strong>，读到具体处会再展开——放在这儿是给你随时翻回来查的。</p>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>词</th><th>意思</th><th>打个比方</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><b>context</b> / context window</td><td>模型的全部工作记忆＝每轮重发的整段对话</td><td>一个只增不减、还得每次整个传值传进去的大 buffer</td></tr>
+        <tr><td><b>turn</b>（回合）</td><td>主循环转的一圈：模型想一次 + 调一次工具 + 拿回结果</td><td>while 循环的一次迭代</td></tr>
+        <tr><td><b>tool_use</b> / <b>tool_result</b></td><td>模型输出的"我想调工具"的意图 / 程序执行完塞回去的结果</td><td>一次远程调用的请求包 / 响应包，只不过发起方不能自己执行</td></tr>
+        <tr><td><b>spawn</b></td><td>"把一个子 agent 启动起来"这个动作</td><td>起一个新线程 / 新进程的那一刻</td></tr>
+        <tr><td><b>fork</b>（分叉）</td><td>把父的对话历史复制一份，作为子 agent 的起点</td><td>就是 <code>fork()</code> 的语义：复制一份状态，然后各走各的</td></tr>
+        <tr><td><b>prompt</b></td><td>写给模型看的自然语言说明书（工具怎么用、你是谁、该怎么干活）</td><td>没有对应物。这是 harness 里"用文字编程"的部分</td></tr>
+        <tr><td><b>schema</b></td><td>一个工具接受哪些参数的机器可读声明，会被发给模型看</td><td>函数签名 + 参数校验，只是它要序列化成 JSON 发出去</td></tr>
+        <tr><td><b>feature gate</b>（<code>feature()</code> 门控）</td><td>一个开关，决定某功能在这次运行里到底开不开</td><td>一个"这段功能算不算数"的开关（<code>#ifdef</code> 那种），只不过它是运行时才决定的。<strong>源码里有 ≠ 你装的 CLI 里开着</strong></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>全页提要：先把结论说了，证据后面慢慢摆</h3>
+
+  <div class="key">
+    <span class="l">一段话看完本页的结论</span>
+    两个项目用<strong>完全不同的做法</strong>，证明了同一件事：一个子 agent 里被大费周章造出来的，是<strong>那块隔离的记忆</strong>，不是那个"专家人设"。
+    <br><br>
+    <span class="tag tag-cc">ClaudeCode</span>（下称 CC）走的是<strong>轻</strong>路子：<em>它压根没有第二套 agent 引擎</em>。所谓"派子 agent"，就是拿一份隔离过的 context，再调一次<strong>和主 agent 一模一样的那个主循环函数</strong>。它的哲学一句话就能概括：<strong>所有可变状态默认全隔离</strong>，想共享得一个个显式打开。
+    <br><br>
+    <span class="tag tag-cx">Codex</span>（下称 CX）走的是<strong>重</strong>路子：一个子 agent 就是<strong>一整个独立的会话</strong>——自己的主循环、自己的对话历史、自己写盘的存档文件。它的隔离靠三层叠加：<strong>独立线程 + 派生时裁剪掉父的历史 + 配置一层层叠</strong>。
+    <br><br>
+    而两家的"角色"（一个叫 <code>subagent_type</code>，一个叫 <code>role</code>）都只决定三样东西：<strong>给它看的开场说明书（system prompt）、准它用哪些工具、用哪档模型</strong>。这是配置层，不是运行时。CX 尤其纯粹——内置角色总共就三个。
+  </div>
+
+  <p>下面这张表，是本页会反复出现的几个专有名字的<strong>路标</strong>。<strong>一个都不用记</strong>，也不用现在就弄懂——它的用处是：等你读到某个陌生名字时，可以翻回来一眼看到"哦，它是干这个的，第几步细讲"。</p>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>名字</th><th>一句话：它是什么</th><th>哪一步细讲</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>query()</code> <span class="tag tag-cc">CC</span></td><td>CC 的<strong>主循环函数</strong>。一个 agent 的"想—调工具—拿结果"整个圈都在它里面转。子 agent 也是调它。</td><td>第四步</td></tr>
+        <tr><td><code>createSubagentContext()</code> <span class="tag tag-cc">CC</span></td><td>造那份"隔离上下文"的函数。CC 的隔离全靠它一手包办——本页的重头戏。</td><td>第五步</td></tr>
+        <tr><td><code>subagent_type</code> <span class="tag tag-cc">CC</span></td><td>派子 agent 时填的"角色名"，<strong>就是一个字符串</strong>（比如 <code>"explore"</code>）。</td><td>第三步</td></tr>
+        <tr><td><code>AgentControl</code> <span class="tag tag-cx">CX</span></td><td>管住 CX 里<strong>整棵 agent 树</strong>的那个总句柄（控制平面）：谁在跑、还剩几个名额，都归它管。</td><td>第四步</td></tr>
+        <tr><td><code>role</code> <span class="tag tag-cx">CX</span></td><td>CX 的"角色"。内置的一共就三个：<code>default</code> / <code>explorer</code> / <code>worker</code>。</td><td>第三步</td></tr>
+        <tr><td><code>fork_turns</code> <span class="tag tag-cx">CX</span></td><td>派子 agent 时的一个旋钮：<strong>给它继承父的多少段对话历史</strong>（一段都不给 / 全给 / 只给最近 n 段）。</td><td>第五步</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2>第三步：解剖一个子 agent——薄角色，厚隔离</h2>
+
+  <p>把"spawn 一个子 agent"这个动作拆开，会清清楚楚看到两部分严重不成比例：<strong>选角色</strong>只是填几个字段，<strong>造隔离上下文</strong>才是真正的重活。这张图对两个项目都成立。</p>
+
+  <figure>
+    <svg viewBox="0 0 780 246" role="img" aria-label="子 agent 的解剖：角色层薄、隔离运行时厚">
+      <defs>
+        <marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+      <g class="arrow">
+        <path d="M124 122 L246 70" marker-end="url(#a2)"/>
+        <path d="M124 122 L246 178" marker-end="url(#a2)"/>
+        <path d="M512 70 L628 118" marker-end="url(#a2)"/>
+        <path d="M512 178 L628 126" marker-end="url(#a2)"/>
+      </g>
+
+      <rect class="box" x="20" y="100" width="104" height="44" rx="6"/>
+      <text class="lbl" x="72" y="127" text-anchor="middle">父 agent</text>
+
+      <rect class="box" x="248" y="34" width="264" height="70" rx="6"/>
+      <text class="lbl" x="266" y="56">角色层 · 薄（一组配置字段）</text>
+      <text class="cap" x="266" y="76">system prompt · 工具池 · model · 权限模式</text>
+      <text class="cap" x="266" y="94">换角色 = 换这几个字段，不换运行时</text>
+
+      <rect class="box-hi" x="248" y="120" width="264" height="96" rx="6"/>
+      <text class="lbl-hi" x="266" y="142">隔离运行时 · 厚（每次全新组装）</text>
+      <text class="cap" x="266" y="162">新 agentId · 克隆 readFileState</text>
+      <text class="cap" x="266" y="180">独立 abortController · setAppState = no-op</text>
+      <text class="cap" x="266" y="198">UI 回调 = undefined · depth + 1</text>
+
+      <rect class="box-hi" x="630" y="100" width="128" height="44" rx="6"/>
+      <text class="lbl-hi" x="694" y="121" text-anchor="middle">子 agent</text>
+      <text class="cap" x="694" y="136" text-anchor="middle">跑同一套循环</text>
+    </svg>
+    <figcaption>子 agent ＝ 一层可替换的角色配置，套在一台每次都重新组装的隔离运行时上（下半截那份"隔离清单"取自 ClaudeCode；每一条第五步都会拆开讲）。</figcaption>
+  </figure>
+
+  <div class="note">
+    <strong>图里下半截那几个词，现在看不懂是正常的——那是"隔离清单"的几个样本，第五步才逐条拆。</strong>但我不想让你带着问号往下走，所以先给一句话版本，读到第五步你会看到它们的源码出处：
+    <ul>
+      <li><code>agentId</code>——给每个子 agent 发一个新的身份 ID。</li>
+      <li><code>readFileState</code>——一张缓存表，记着"哪个文件我读过、读到的是哪个版本"，用来发现"这文件在我背后被人改过"。子 agent 会<strong>克隆</strong>一份父的，从此各看各的。</li>
+      <li><code>abortController</code>——一个"取消令牌"：握着它就能把正在跑的活喊停。最土的实现就是一个大家都看得见的 bool 标志位，干活的循环每转一圈瞄它一眼，被置起来了就收工。</li>
+      <li><code>setAppState = no-op</code>——"那个能改全局应用状态的函数，被换成了一个什么都不做的空函数"（no-op ＝ no operation）。翻译成人话：<strong>子 agent 根本改不动父的全局状态。</strong></li>
+      <li><code>depth + 1</code>——层级深度计数：主 agent 记 0，它派的子记 1，子再派的孙记 2……只是记个数。</li>
+    </ul>
+  </div>
+
+  <h3><span class="tag tag-cc">ClaudeCode</span> · "派子 agent"这个工具长什么样</h3>
+
+  <p>CC 里派子 agent 的工具叫 <code>AgentTool</code>（常量 <code>AGENT_TOOL_NAME</code>）。它还挂了一个历史别名 <code>LEGACY_AGENT_TOOL_NAME</code>——也就是平时更常被叫作的那个 <strong>"Task" 工具</strong>。<span class="src">src/tools/AgentTool/AgentTool.tsx:228（<code>aliases: [LEGACY_AGENT_TOOL_NAME]</code>）</span></p>
+
+  <p>有意思的是，这个工具给模型看的<strong>一句话描述</strong>短到近乎敷衍——就是 "Launch a new agent"（起一个新 agent，<span class="src">AgentTool.tsx:230-232</span>）。真正那一大篇"你什么时候该派子 agent、怎么派"的方法论，藏在 <code>prompt.ts::getPrompt()</code> 里（<span class="src">src/tools/AgentTool/prompt.ts:66</span>）。<strong>记住这个模式，本页后面会一再看到它：编排的智能不在调度器代码里，在写给模型的那段文字里。</strong></p>
+
+  <p>先看这个工具收哪些参数。这段是 TypeScript，用了一个叫 <b>zod</b> 的库来声明 <b>schema</b>——schema 就是"这个工具接受什么参数"的机器可读声明，harness 会把它翻成 JSON 格式发给模型，模型才知道该怎么填。<strong>打个比方</strong>：它就是一个带校验规则和文档注释的函数签名，只不过这个签名要被打包成 JSON 字符串发出去给模型读。</p>
+
+  <pre><code>// src/tools/AgentTool/AgentTool.tsx:82
+const baseInputSchema = lazySchema(() =&gt; z.object({
+  description: z.string().describe('A short (3-5 word) description of the task'),
+  prompt: z.string().describe('The task for the agent to perform'),
+  subagent_type: z.string().optional().describe('The type of specialized agent to use for this task'),
+  model: z.enum(['sonnet', 'opus', 'haiku']).optional()...,
+  run_in_background: z.boolean().optional()...
+}));</code></pre>
+
+  <p><b>逐行看它在说什么：</b></p>
+  <ul>
+    <li><code>z.object({...})</code>：声明"参数是一个对象，含以下字段"。<code>z.string()</code> / <code>z.boolean()</code> 就是字段类型。<code>.optional()</code> ＝ 可省略。<code>.describe('...')</code> 里的英文<strong>会原样发给模型看</strong>——这是给模型的文档字符串，不是给人类同事看的注释。</li>
+    <li><code>() =&gt; z.object(...)</code> 是 TS 的<strong>箭头函数</strong>——就是一个没有名字、当场写当场用的临时小函数。外面包一层 <code>lazySchema</code> 是为了<strong>延迟构造</strong>：启动时不急着把 schema 建出来，等真要用了再建。</li>
+    <li>真正重要的三个字段：<code>prompt</code>（派给子 agent 的活）、<code>subagent_type</code>（<strong>选哪个角色</strong>）、<code>model</code>（用哪档模型）。看清楚了吗——<strong>"角色"在接口层就只是一个字符串</strong>。</li>
+    <li><code>run_in_background</code>：要不要把它丢到后台跑。这个字段后面讲并行时是主角。</li>
+  </ul>
+
+  <p>另外还有一组"多 agent 扩展字段"（<span class="src">AgentTool.tsx:93-101</span>）：<code>name</code>（给子 agent 起个名字，好让别人能用 <code>SendMessage({to: name})</code> 找到它）、<code>team_name</code>、<code>mode</code>（权限模式）、<code>isolation</code>（<code>'worktree'</code>，即把子 agent 关进一个独立的 git 工作树里）、<code>cwd</code>。这些字段被 <code>feature()</code> 门控——没开的时候，代码会用 <code>.omit()</code> 把它们从 schema 里<strong>裁掉</strong>，于是<strong>模型压根看不见这些参数存在</strong>（<span class="src">AgentTool.tsx:110-125</span>）。这是个很值得记的手法：<strong>控制模型能力的最直接方式，是控制它看得见什么。</strong></p>
+
+  <h3><span class="tag tag-cc">ClaudeCode</span> · "角色"到底是什么：拆开一个内置角色看看</h3>
+
+  <p>CC 内置了几个角色（<span class="src">src/tools/AgentTool/builtInAgents.ts:22 <code>getBuiltInAgents()</code></span>）：</p>
+
+  <ul>
+    <li><code>GENERAL_PURPOSE_AGENT</code>——通用型，<code>tools: ['*']</code>（星号＝所有工具都能用）。<span class="src">generalPurposeAgent.ts:25</span></li>
+    <li><code>EXPLORE_AGENT</code> / <code>PLAN_AGENT</code>——只读搜索专家 / 规划专家，受 <code>feature('BUILTIN_EXPLORE_PLAN_AGENTS')</code> 门控。<span class="src">builtInAgents.ts:50</span></li>
+    <li><code>STATUSLINE_SETUP_AGENT</code>、<code>CLAUDE_CODE_GUIDE_AGENT</code>（非 SDK 入口才加）、<code>VERIFICATION_AGENT</code>（受 <code>feature('VERIFICATION_AGENT')</code> 门控）。</li>
+  </ul>
+
+  <p>把 Explore 这个"探索专家"拆开——你会发现它<strong>什么都不是</strong>，就是几行配置：</p>
+
+  <ul>
+    <li>用 <code>disallowedTools</code> 把 Agent（再派子 agent）、ExitPlanMode、FileEdit、FileWrite、NotebookEdit 全禁掉——<strong>只准读，不准写</strong>。<span class="src">src/tools/AgentTool/exploreAgent.ts:67-73</span></li>
+    <li>对外部用户强制 <code>model: 'haiku'</code>。（Claude 的模型分档：<b>haiku</b> 最小最便宜最快，<b>sonnet</b> 居中，<b>opus</b> 最强也最贵。"翻箱倒柜找文件"这种活不需要顶级脑力，用 haiku 又快又省。）</li>
+    <li>打开 <code>omitClaudeMd: true</code>——连项目说明文件 CLAUDE.md 都不给它读，再省一截 context。<span class="src">exploreAgent.ts:78-81</span></li>
+  </ul>
+
+  <p>就这么几个字段，一个"探索专家"配好了。<strong>没有任何独立的"探索引擎"</strong>，跑它的还是那套通用运行时。这就是"薄角色"最直白的样子。</p>
+
+  <p>自定义角色也一样朴素：CC 从 <code>.claude/agents/*.md</code> 这些 Markdown 文件的 <b>YAML 头</b>里读角色定义（<span class="src">src/tools/AgentTool/loadAgentsDir.ts:162</span>）。</p>
+
+  <div class="note">
+    <strong>"YAML 头"是什么？</strong>（英文叫 <b>YAML frontmatter</b>。这个格式在前端和静态博客的生态里很常见，别的领域则未必碰得到，所以这里花几行讲清楚，免得卡在一个词上。）
+    <br><br>
+    先说 <b>YAML</b>：一种<strong>写给人看的配置文件格式</strong>，靠缩进和 <code>key: value</code> 表达层级。它和 JSON 干的是同一件事（描述一坨结构化数据），但省掉了大括号和满地的引号，读写都舒服些。可以直接把它当成"能写注释、更好读的 JSON"。
+    <br><br>
+    再说 <b>frontmatter（前置元数据）</b>：把一小段 YAML 夹在 Markdown 文件<strong>最开头</strong>的一对 <code>---</code> 之间，用来描述"这个文件本身是什么"。第二条 <code>---</code> 以下才是正文。于是一个自定义角色文件长这个样子（<strong>示意</strong>，字段名取自下面那份 <code>BaseAgentDefinition</code>）：
+    <pre><code>---
+name: security-reviewer
+description: Reviews diffs for security issues
+tools: Read, Grep, Glob
+model: sonnet
+---
+
+你是一位安全审查员。只读代码，不要改动任何文件。
+重点看输入校验、越权、密钥硬编码……
+（--- 以下这段正文，会成为这个子 agent 的 system prompt）</code></pre>
+    <strong>看懂这个文件的结构，你就看懂了"角色"的全部：上半截是几个配置字段，下半截是一段写给模型看的说明书。没有一行代码。</strong>
+  </div>
+
+  <div class="note">
+    <strong>一处必须诚实的修正。</strong>说"角色只是配置"是对的，但别过头——CC 的角色定义 <code>BaseAgentDefinition</code>（<span class="src">loadAgentsDir.ts:106-133</span>）字段其实相当丰富：<code>tools</code> / <code>disallowedTools</code> / <code>skills</code> / <code>mcpServers</code> / <code>hooks</code> / <code>model</code> / <code>effort</code> / <code>permissionMode</code> / <code>maxTurns</code> / <code>background</code> / <code>initialPrompt</code> / <code>memory</code> / <code>isolation</code> / <code>omitClaudeMd</code>…几乎能自定义一个子会话的所有维度。（<b>MCP</b> ＝ 给 agent 对接外部工具/服务的通用协议，<a href="../foundations/f4-two-architectures.html">前置4</a> 里拿 USB 接口打过比方；<b>hooks</b> ＝ 在特定时机自动触发的回调；<code>maxTurns</code> ＝ 这个子 agent 最多能转几圈主循环。）
+    <br><br>
+    所以更准确的说法是：<strong>这些确实是"很厚的配置"，但它们仍然是配置</strong>——它们只是往同一台运行时上拧螺丝，而不是造了第二台运行时。真正让一个子会话成其为独立 agent 的，是下面那套隔离机制。
+  </div>
+
+  <h3><span class="tag tag-cx">Codex</span> · role 是"角色即配置"最纯粹的证据</h3>
+
+  <p>如果说 CC 的角色还厚得让人有点犹豫，CX 的 <code>role</code> 就干净利落了。内置角色一共三个：<code>default</code> / <code>explorer</code> / <code>worker</code>（源码里还有个 <code>awaiter</code>，已经被注释掉）。一个 role 通过 <code>apply_role_to_config</code> 叠在父的<b>有效配置（effective config）</b>之上（<span class="src">codex-rs/core/src/agent/role.rs:38, 305</span>），能做的<strong>仅仅是锁住三个开关</strong>。</p>
+
+  <div class="note">
+    <strong>"有效配置"是个什么说法？</strong>（这个词听着像运维黑话，其实意思很土。）
+    <br><br>
+    CX 的配置是<strong>一层层叠出来的</strong>：内置默认值 → 用户写在 <code>config.toml</code> 里的 → 命令行参数临时覆盖的 → 父 agent 传下来的 → 最后再叠上这个 role。把这些层<strong>合并、压平</strong>之后，"这次运行真正生效的那一份配置"，就叫<strong>有效配置</strong>。
+    <br><br>
+    <strong>打个比方</strong>：一个程序有一套内置默认值，配置文件改掉其中几项，命令行参数又再改掉几项——程序真正跑起来时用的那套值，就是"有效配置"。重点全在"叠完之后到底是多少"这句话上。所以"role 叠在父的有效配置之上"的意思是：<strong>子 agent 先整个继承父此刻真正生效的那份配置，然后 role 再把其中三个字段改写掉。</strong>后面你会看到函数名里带 <code>effective_</code> 前缀（比如 <code>effective_agent_max_threads</code>），说的都是同一件事：<strong>算出叠完之后的最终值。</strong>
+  </div>
+
+  <p>那被 role 锁住的三个开关是：</p>
+
+  <ul>
+    <li><code>model</code>——用哪个模型。</li>
+    <li><code>reasoning</code>——推理力度。让模型多想还是少想，想得越多越慢越贵。</li>
+    <li><code>service_tier</code>——<strong>API 的服务档位</strong>。调大模型 API 时可以选不同服务等级，大致对应"优先级 / 响应速度 / 计费"不同的通道（标准档、更快更贵的优先档、更慢更省的批处理档）。注意它管的是"走哪条通道"，不是"用哪个模型"。</li>
+  </ul>
+
+  <p>三个开关，完事。角色的"人格"从哪来？从 prompt 来，从工具池来——不从代码来。</p>
+
+  <div class="note"><strong>一个可爱的细节。</strong>CX 给每个子 agent 随机起一个昵称，名字池是 100 个科学家/哲学家的名字（<code>agent_names.txt</code>）。100 个用完了就开始加序数后缀，变成 "Newton the 2nd"——而且那段序数逻辑连英文的 11th / 12th / 13th 这几个不规则特例都老老实实处理了。<span class="src">codex-rs/core/src/agent/registry.rs:44</span></div>
+
+  <h2>第四步：子 agent 到底"是"什么——两种物理承载</h2>
+
+  <p>两个项目在"用什么东西来装一个子 agent"上做了截然不同的选择。这是理解它们后续<strong>所有</strong>差异的根。<span class="src">两套架构的全景，见 <a href="../foundations/f4-two-architectures.html">前置4 · 两个项目的架构地图</a></span></p>
+
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode</span> 复用主循环</h4>
+      <p>没有第二套 agent runtime。子 agent 就是<strong>拿一份隔离过的 context 再调一次主循环 <code>query()</code></strong>——和主 agent 跑的是字面意义上<strong>同一个循环</strong>。好处很实在：子 agent 的能力上限天然等于主 agent，维护成本几乎为零。</p>
+      <span class="src">src/tools/AgentTool/runAgent.ts:748</span>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex</span> 完整 Session</h4>
+      <p>每个子 agent 是一个完整的 <code>CodexThread / Session</code>：自己的主循环、自己的历史、自己的落盘文件、自己的工具集。它们不是各自为政——被组织成一棵树，整棵树共用一个 <code>AgentControl</code> 句柄和一个 <code>session_id</code>。所以 CX 的子 agent 是<strong>重型的、能长期存活、还能彼此喊话</strong>的一员，不是用完就扔的轻量上下文。</p>
+      <span class="src">codex-rs/core/src/agent/control.rs:94</span>
+    </div>
+  </div>
+
+  <h3>CC：子 agent 的入口，就是主循环的入口</h3>
+
+  <p>这段代码最该注意的一件事是：它<strong>直接把参数塞给 <code>query()</code></strong>，全程没有任何"子 agent 专用引擎"。</p>
+
+  <pre><code>// src/tools/AgentTool/runAgent.ts:748
+for await (const message of query({
+  messages: initialMessages,
+  systemPrompt: agentSystemPrompt,       // ← 角色换掉的东西之一：说明书 prompt
+  userContext: resolvedUserContext,
+  systemContext: resolvedSystemContext,
+  canUseTool,                            //    （工具池 / model 在别处也换掉了）
+  toolUseContext: agentToolUseContext,   // ← 真正的重点：一份隔离过的 context
+  querySource,
+  maxTurns: maxTurns ?? agentDefinition.maxTurns,
+})) { ... }</code></pre>
+
+  <p><b>三处陌生语法，先点破：</b></p>
+  <ul>
+    <li><code>query({...})</code> 是一个 <b>async generator（异步生成器）</b>：一种"能中途暂停、一条一条往外吐值、之后再从暂停处接着跑"的函数。Python 里的 <code>yield</code> 生成器就是这个思路（只不过这里每吐一条之前还可能要等一次网络）。子 agent 每往前走一步（思考一次、调一次工具），就从这里"吐"出一条 message。</li>
+    <li><code>for await (const message of ...)</code>：父 agent 站在这个循环里，把子 agent 吐出来的消息<strong>逐条接住、逐条消费</strong>。就是"遍历一个序列，只不过每取下一个元素都要等一会儿"。</li>
+    <li><code>maxTurns ?? agentDefinition.maxTurns</code> 里的 <code>??</code> 是"空值合并"：左边不是 null/undefined 就用左边，否则用右边。一句话——"没填就用兜底值"。</li>
+  </ul>
+
+  <p>子循环 <code>runAgent</code> 这个函数（873 行，<span class="src">src/tools/AgentTool/runAgent.ts:248</span>）里，还有几处值得单独拎出来的决定：</p>
+
+  <ul>
+    <li><strong>子 agent 用哪个模型</strong>由 <code>getAgentModel(agentDefinition.model, mainLoopModel, model, permissionMode)</code> 定夺——角色配置、主循环模型、调用时指定的模型，按优先级打架。<span class="src">runAgent.ts:340</span></li>
+    <li><strong>thinking 默认关掉。</strong>普通子 agent 拿到 <code>thinkingConfig: { type: 'disabled' }</code>（<span class="src">runAgent.ts:682-684</span>）。"thinking"是让模型先输出一段内部思考再作答的模式，效果好但很费<strong>输出 token</strong>——子 agent 一般是干体力活的，不值这个钱。唯一例外是 fork 子 agent（后面会讲），它反而要<em>继承</em>父的 thinking 配置，原因是缓存，也在后面讲。</li>
+    <li><strong>轮数用完怎么办。</strong>子 agent 转够 <code>maxTurns</code> 圈后，<code>query()</code> 会发一个 <code>max_turns_reached</code> 的附件（<span class="src">query.ts:1705-1711</span>），<code>runAgent</code> 收到就 <code>break</code> 掉循环（<span class="src">runAgent.ts:773-787</span>）。<strong>这是子 agent 的一道硬闸门：不管它多想继续，圈数到了就是到了。</strong>（"闸门"这个说法来自 <a href="../foundations/f1-what-is-agent-harness.html">前置1</a>：模型只能提意图，能不能落地、能落地几次，全是 harness 说了算。）</li>
+  </ul>
+
+  <h3>CX：一棵 agent 树，一个控制平面</h3>
+
+  <p>CX 这边，管住整棵 agent 树的是一个叫 <code>AgentControl</code> 的句柄。一棵树只有<strong>一个</strong>实例，被 clone（拷贝句柄）分发给树上每个子 agent。</p>
+
+  <p><b>先说清下面这段代码在干什么，免得被语法糊住眼睛：</b>它就是定义了一个 <strong>struct（结构体）</strong>，里面装着"<strong>整棵 agent 树共用的那几样东西</strong>"——一个会话编号、一个指回上级的指针、一张 agent 名册，外加三个"配额器"（同时最多几个在跑、内存里最多常驻几个、统共还能往磁盘写多少）。<strong>第一遍读它，只看字段名和右边的注释就够了。</strong>那几个尖括号写法（<code>Arc&lt;…&gt;</code>、<code>Weak&lt;…&gt;</code>）是 Rust 用来交代"这份数据是<em>怎么被持有</em>的"，代码底下会一个个点破，现在认不出来完全正常：</p>
+
+  <pre><code>// codex-rs/core/src/agent/control.rs:94 —— 控制平面句柄，一棵 root 树共享一个实例
+pub(crate) struct AgentControl {
+    session_id: SessionId,
+    manager: Weak&lt;ThreadManagerState&gt;,
+    state: Arc&lt;AgentRegistry&gt;,                           // agent 树 + 全局计数
+    v2_residency: Arc&lt;V2Residency&gt;,                      // LRU 常驻集（把 agent 当内存页换出，第七步讲）
+    agent_execution_limiter: Arc&lt;AgentExecutionLimiter&gt;, // 并发 turn 上限（同时最多几个子 agent 在跑）
+    rollout_budget: Arc&lt;RolloutBudget&gt;,                  // 整棵树共用的"写盘存档预算"（rollout 是什么，见下）
+}</code></pre>
+
+  <p><b>几个陌生写法，先点破：</b></p>
+  <ul>
+    <li><code>pub(crate) struct</code>：一个只在本 <b>crate</b>（Rust 的编译单元 / 模块包）内可见的结构体，类似"只在本模块内部可见"的 struct。</li>
+    <li><code>Arc&lt;T&gt;</code> 是一个<strong>带引用计数的共享指针</strong>：多个地方可以同时持有同一份数据，谁都不算"独占"，每多一个人持有计数就加一，最后一个用完了这份数据才真正释放。这里用它，正因为"一棵树共享一个实例"——所有子 agent 都握着<strong>同一个</strong> <code>AgentRegistry</code> / <code>V2Residency</code>，而不是各自复制一份。</li>
+    <li><code>Weak&lt;T&gt;</code> 是一个"<strong>不算数</strong>"的引用：它也能指向那份数据，但<strong>不给引用计数加一</strong>。为什么要专门搞出这么一种指针？因为这里是<strong>父子互相指</strong>：上级 <code>ThreadManagerState</code> 持有下面的 agent，下面的 agent 又要指回上级。两根都用普通共享指针的话，就成了<strong>循环引用</strong>——我数着你、你数着我，两边的计数永远降不到 0，这块内存谁也释放不掉。所以往回指的那一根故意用"不算数"的 <code>Weak</code>，把环断开。</li>
+    <li><code>AgentRegistry</code> 是一张<b>注册表</b>——说白了就是一个"ID → 对象"的字典，外加一个全局计数器（C++ 里对应 <code>std::map&lt;AgentId, Agent&gt;</code> 那种东西）。<span class="src">codex-rs/core/src/agent/registry.rs:22, 80</span></li>
+  </ul>
+
+  <div class="note">
+    <strong>最后那个字段里的 <code>rollout</code> 是什么？这个词本页后面还会冒出好几次，这里一次讲清，别让它挂着。</strong>
+    <br><br>
+    在 CX 的语境里，<b>rollout</b> <strong>不是</strong>"灰度发布 / 逐步上线"的意思（别被日常用法带偏）。它专指<strong>把一个会话的对话记录逐行写到磁盘的那个存档文件</strong>：格式是 <b>JSONL</b>（JSON Lines——每行一条独立的 JSON 记录，可以一直往文件尾部追加），一个会话 / 一个 agent 一份。你可以把它想成这个 agent 的<strong>append-only 日志</strong>：它说过的每句话、调过的每个工具，都一行行落在这个文件里，随时能读回来重放。
+    <br><br>
+    有了这个词，<code>rollout_budget</code> 就好理解了：<strong>整棵 agent 树共用的一份"我们统共还能往存档里写多少"的额度</strong>。它和 <code>V2Residency</code>、<code>AgentExecutionLimiter</code> 并排挂在 <code>AgentControl</code> 上，说明它和那两位是同一类东西——<strong>树级的全局约束</strong>，防止一群子 agent 把存档无限撑大。（<strong>老实说</strong>：它的确切阈值、超了之后具体怎么办，本页没有深挖，末尾"如实指出"一节里我也记了这一笔。你现在只需要知道它是一个树级配额。）
+    <br><br>
+    这个存档文件不是摆设——第七步会讲 CX 怎么把一个 agent "换出内存"，需要时<strong>再从 rollout 文件把它整个读回来</strong>。没有这份存档，那套换页机制就无从谈起。
+  </div>
+
+  <p>那"名额"是怎么抢的？<code>AgentRegistry</code> 用<strong>无锁 CAS</strong> 来抢 spawn 名额（<code>try_increment_spawned</code>，<span class="src">registry.rs:289</span>）。CAS ＝ compare-and-swap（比较并交换），是个不用加锁就能安全改共享计数的老办法：读出当前计数，算出新值，然后原子地做一件事——"<strong>如果它还等于我刚才读到的那个旧值，就把新值写进去</strong>"；万一被别人抢先改了，这一步就失败，重来一遍。</p>
+
+  <p>抢到的名额包在一个 <code>SpawnReservation</code> 对象里，而这个对象<strong>一旦被销毁，就会自动把计数还回去</strong>：如果后续 spawn 失败、这个预留没被正式提交，它 <code>Drop</code>（销毁）的那一刻计数自动回滚，不用在每条失败分支上手写一句"记得减回去"。<strong>这是个很好用的老手法：把"收尾动作"写进对象的析构里。</strong>只要对象一出作用域就必定被销毁，那把"把名额还回去"挂在销毁上，就<strong>再也漏不掉</strong>——哪怕中间提前 return、哪怕出错跳走。（这个套路本页后面还会再撞见两次，到时候你会认出它。）</p>
+
+  <figure>
+    <svg viewBox="0 0 720 214" role="img" aria-label="Codex 的 agent 树：以 /root 为根，子 agent 用类似文件路径的 AgentPath 寻址，实线表示父子派生，虚线表示两个 agent 之间可双向发消息">
+      <defs>
+        <marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+      <rect class="box-cx" x="300" y="22" width="120" height="34" rx="6"/>
+      <text class="lbl-cx mono" x="360" y="44" text-anchor="middle">/root</text>
+      <text class="cap" x="360" y="72" text-anchor="middle">最顶上的主 agent</text>
+
+      <g class="arrow">
+        <path d="M330 56 L232 106" marker-end="url(#a3)"/>
+        <path d="M390 56 L488 106" marker-end="url(#a3)"/>
+      </g>
+      <rect class="box-cx" x="150" y="108" width="150" height="34" rx="6"/>
+      <text class="lbl-cx mono" x="225" y="130" text-anchor="middle">/root/task1</text>
+      <rect class="box-cx" x="420" y="108" width="150" height="34" rx="6"/>
+      <text class="lbl-cx mono" x="495" y="130" text-anchor="middle">/root/task2</text>
+
+      <g class="arrow">
+        <path d="M225 142 L288 176" marker-end="url(#a3)"/>
+      </g>
+      <rect class="box-cx" x="210" y="178" width="180" height="30" rx="6"/>
+      <text class="lbl-cx mono" x="300" y="198" text-anchor="middle">/root/task1/task_3</text>
+
+      <g class="arrow">
+        <path class="dashed" d="M302 119 L418 119" marker-end="url(#a3)"/>
+        <path class="dashed" d="M418 131 L302 131" marker-end="url(#a3)"/>
+      </g>
+    </svg>
+    <figcaption>Codex 把子 agent 挂成一棵树。实线＝"谁派生了谁"（父子关系）；虚线＝"谁能给谁发消息"（V2 下任意两个 agent 都能互发，地位平级）。每个 agent 的地址（AgentPath）长得像文件路径。</figcaption>
+  </figure>
+
+  <div class="note">
+    <strong>三个容易卡住的词，一次讲清：CX 的"树 / root"、"peer"、以及 V1 与 V2。</strong>
+    <br><br>
+    <strong>① 为什么说"一棵树、一个 root"。</strong>上图就是。CX 给每个 agent 发一个<strong>像文件路径一样的地址</strong>，叫 <code>AgentPath</code>：最顶上的主 agent 是 <code>/root</code>，它派出的子 agent 是 <code>/root/task1</code>、<code>/root/task2</code>，子 agent 再往下派就是 <code>/root/task1/task_3</code>……谁派生谁，一层层挂成一棵树。"root 树"就是"以 <code>/root</code> 为根的整棵 agent 树"，整棵树共用同一个 <code>AgentControl</code>、同一个 <code>session_id</code>。
+    <br><br>
+    <strong>② 为什么一会儿叫"子"、一会儿叫"peer（对等体）"。</strong>不矛盾，是同一批 agent 的两个视角：按"谁派生了谁"看，它是父的<strong>子</strong>；但按"能不能互相喊话"看，V2 里任意两个 agent——不管有没有血缘——都能直接给对方发消息、派活、打断，地位<strong>平等</strong>。一句话：<strong>派生上是父子，通信上是平级。</strong>
+    <br><br>
+    <strong>③ V1 和 V2 到底指什么。</strong>CX 的多 agent 能力<strong>前后写过两代，源码里并存</strong>，用一个 <code>MultiAgentVersion</code> 枚举区分（<span class="src">codex-rs/protocol/src/protocol.rs:2999</span>，选择逻辑在 <span class="src">config/mod.rs:1407</span>）。后面反复出现的 V1 / V2，差别基本都能归到这一条：
+    <ul>
+      <li><strong>V1（老一代，feature <code>Collab</code>）</strong>：把子 agent 当"派下去、等它跑完、拿回结果"的一次性工具。<strong>有深度限制</strong>（默认只准嵌套一层，<code>DEFAULT_AGENT_MAX_DEPTH = 1</code>），<strong>没有邮箱</strong>，agent 之间不能自由互发消息。</li>
+      <li><strong>V2（新一代，feature <code>MultiAgentV2</code>，默认新路径）</strong>：把子 agent 升级成上图那种长活、可寻址、能互相喊话的 peer 网络。<strong>取消了深度限制</strong>（鼓励"扁平地一次拉起一批"而非深层套娃），加上了<strong>邮箱（mailbox）</strong>、<code>V2Residency</code> 内存换出等一整套新机制。</li>
+    </ul>
+    粗略地说：<strong>V2 像是给一群 agent 造了个小型操作系统，V1 只是"派活—等结果"。</strong>
+  </div>
+
+  <div class="key">
+    <span class="l">这一步的收获</span>
+    <strong>CX 里没有一个叫 "Task" 的工具，也没有 CC 那种"发出去 → 返回一段文本 → 结束"的一次性 handoff。</strong>V2 的工具名全是动词：<code>spawn_agent</code>（派）/ <code>wait_agent</code>（等）/ <code>send_message</code>（说）/ <code>followup_task</code>（追加派活）/ <code>interrupt_agent</code>（打断）/ <code>list_agents</code>（点名）。子 agent 是长期在线的同事，不是一次性的函数调用。
+    <br><br>
+    一句话对照：<strong>CC 的子 agent 是"一次函数调用 + 一份隔离 context"，轻；CX 的子 agent 是"一整个进程般的 Session"，重。</strong>但它们要解决的核心问题一模一样——把记忆隔干净。
+  </div>
+
+  <h2>第五步：上下文隔离——这才是重头戏</h2>
+
+  <p>如果子 agent 的本质真是隔离，那"隔离清单"就是最有说服力的证据。两个项目都把大量精力砸在这里，而且都把<strong>隔离设成了默认值</strong>。（第三步那张图下半截列的四五个词，就在这一节里被逐条兑现。）</p>
+
+  <h3><span class="tag tag-cc">ClaudeCode</span> · createSubagentContext：所有可变状态默认全隔离</h3>
+
+  <p>核心哲学直接写在函数注释里——<em>ALL mutable state is isolated</em>（所有可变状态一律隔离）。也就是说：<strong>隔离是默认，共享才需要显式声明。</strong>这跟"默认共享、然后小心翼翼地手动隔离"正好相反，安全得多。下面是隔离清单的节选（<span class="src">src/utils/forkedAgent.ts:345 <code>createSubagentContext()</code>，清单在 376-461</span>）：</p>
+
+  <ul>
+    <li><code>readFileState</code>（记录"哪个文件被读到了什么版本"的缓存，用来检测文件在你背后被改过）：从父那里 <strong>克隆</strong>一份（<code>cloneFileStateCache</code>，<span class="src">forkedAgent.ts:379</span>）。子 agent 的文件视图从此独立。</li>
+    <li><code>setAppState</code>（能修改全局应用状态的函数）：<strong>默认是个 no-op（空操作）</strong>，写成 <code>() =&gt; {}</code>——一个什么都不做的空函数，调它等于什么也没发生。意思是<strong>子 agent 根本改不动父的全局状态</strong>，除非显式打开 <code>shareSetAppState</code>。<span class="src">forkedAgent.ts:410-412</span></li>
+    <li><code>abortController</code>（"取消令牌"，用来中断正在跑的活）：默认走 <code>createChildAbortController(parent)</code>，父一 abort 就传播给子（父死子亡）。<span class="src">forkedAgent.ts:350-354</span></li>
+    <li><code>getAppState</code>：包一层，强制把 <code>shouldAvoidPermissionPrompts</code> 设成 <code>true</code>——子 agent 别想弹窗问用户要权限（它根本没有 UI）。<span class="src">forkedAgent.ts:358-374</span></li>
+    <li>各种<strong>全新的空集合</strong>：<code>nestedMemoryAttachmentTriggers</code> / <code>loadedNestedMemoryPaths</code> / <code>dynamicSkillDirTriggers</code> / <code>discoveredSkillNames</code>——每个子 agent 一份，不继承。<span class="src">forkedAgent.ts:382-386</span></li>
+    <li>各种 <strong>UI 回调</strong>（<code>addNotification</code> / <code>setToolJSX</code> / <code>setStreamMode</code>…）<strong>一律设成 <code>undefined</code></strong>——子 agent 碰不到父的界面，不能往用户屏幕上乱画。<span class="src">forkedAgent.ts:438-442</span></li>
+    <li><code>agentId</code>：每个子 agent 新生成一个（<code>createAgentId()</code>，<span class="src">forkedAgent.ts:448</span>）。</li>
+    <li><code>queryTracking</code>：<strong>不复用父的那份，而是新建一份</strong>，其中 <code>depth: (parent.depth ?? -1) + 1</code>。<span class="src">forkedAgent.ts:452-455</span></li>
+  </ul>
+
+  <div class="note">
+    <strong>最后那条里的 <code>queryTracking</code> 是个什么东西？</strong>（原文一句"另起新链"太抽象了，这里说清楚。）
+    <br><br>
+    它就是<strong>挂在每次 query 上的一小份追踪元数据</strong>——一个普通的小对象，记着"这次查询是谁发起的、它嵌套在第几层"这类信息，主要供日志和遥测使用。它<strong>不影响 agent 干活</strong>，纯粹是为了事后<strong>能把散落各处的日志重新串成一条线</strong>：一次查询会在好几个地方各写各的日志，如果每条日志都带上"我属于哪次查询"的同一个编号，出问题时按这个编号一捞，整条链路就齐了。（这个编号在工程上有个常见的叫法，叫 <b>trace id</b>——追踪编号，本质就是个全局唯一的随机串。）
+    <br><br>
+    子 agent 不去共享父的那份，而是<strong>新建一份自己的</strong>，并把里面的 <code>depth</code> 记为"父的 depth + 1"（主 agent 是 0，它派的子是 1，孙是 2……那个 <code>?? -1</code> 只是在父没有 depth 字段时兜底成 -1，于是子就成了 0）。
+    <br><br>
+    <strong>但注意一个反直觉的事实：CC 记了这个深度，却<em>不</em>拿它来卡上限。</strong>它防"子生孙、孙生子"无限递归的手段更直接——<strong>干脆把 Agent 这个工具从子 agent 的工具池里摘掉</strong>（<code>filterToolsForAgent</code>），让它压根看不见"派子 agent"这个选项。<code>depth</code> 只是计个数、方便观测。（这一条后面的常量表里也会再列一次。）
+  </div>
+
+  <p>那"同步子 agent"（父就地等它）和"异步后台子 agent"（丢后台，父先干别的）的隔离程度差在哪？答案很优雅：全靠调用处几个<strong>布尔开关</strong>，一眼可读。</p>
+
+  <pre><code>// src/tools/AgentTool/runAgent.ts:700
+const agentToolUseContext = createSubagentContext(toolUseContext, {
+  options: agentOptions, agentId, agentType, messages: initialMessages,
+  readFileState: agentReadFileState,
+  abortController: agentAbortController,
+  getAppState: agentGetAppState,
+  shareSetAppState: !isAsync,     // ← 同步 agent 共享父状态；异步 agent 全隔离
+  shareSetResponseLength: true,   //    两者都上报 response 指标
+  ...
+})</code></pre>
+
+  <p><b>这段里有一处简写，先说破，不然读起来会像是代码写漏了。</b>注意 <code>agentId</code>、<code>agentType</code> 这两个词<strong>光秃秃的，后面没跟冒号也没跟值</strong>——这是 TS 的<strong>属性简写</strong>：当"字段名"恰好和"要填进去的那个变量名"一模一样时，可以省掉一半。<code>{ agentId }</code> 就是 <code>{ agentId: agentId }</code> 的缩写。这几个没冒号的词<strong>既是键、也是值</strong>，不是漏写了什么。整个 <code>{ ... }</code> 是<strong>对象字面量</strong>——就是当场用一对花括号，把一个结构体的字段挨个填好交出去。<code>!isAsync</code> 里的 <code>!</code> 是逻辑取反。</p>
+
+  <p>读懂了这层，结论就极其直白：</p>
+  <ul>
+    <li><strong>同步 agent</strong>：与父共享 <code>setAppState</code>、共享取消令牌（父一中断，它跟着一起停）。</li>
+    <li><strong>异步 agent</strong>：全隔离，而且拿到一个<strong>全新的、不与父 linked 的</strong>取消令牌（<span class="src">runAgent.ts:524-528</span>），好让它在后台独立存活。它还被强制 <code>isNonInteractiveSession = true</code>（<span class="src">runAgent.ts:668-672</span>）——后台跑的东西不能停下来问用户问题。另外，因为它的 <code>setAppState</code> 是 no-op，它还得自带一个<strong>本地的权限拒绝计数器</strong> <code>localDenialTracking</code>（<span class="src">forkedAgent.ts:420-422</span>）——不然它连"我被拒绝几次了"都记不住。</li>
+  </ul>
+
+  <div class="note">
+    <strong>一个耐人寻味的"后门"，以及它防的是什么坑。</strong>即使 <code>setAppState</code> 已经是 no-op，另有一个 <code>setAppStateForTasks</code> <strong>永远直通根状态</strong>（<span class="src">forkedAgent.ts:414-417</span>）。为什么要开这个后门？
+    <br><br>
+    因为子 agent 会拉起<strong>后台 bash 进程</strong>。这些进程的"注册"和"杀掉"必须落到<strong>根</strong> store——否则子 agent 一退出，它拉起的 shell 就没人认领了，父进程死后它会被 init 收养（<strong>PPID = 1</strong>），变成再也回收不掉的<strong>僵尸/孤儿进程</strong>。这是所有"会拉起子进程的程序"都躲不掉的经典坑。
+    <br><br>
+    所以设计上是：<strong>隔离要彻底，但"登记进程 / 杀进程"这条命令必须能穿透隔离层。</strong>源码注释把这个坑写得很细。
+  </div>
+
+  <p>还有一处和本页主线严丝合缝的收尾：子 agent 结束时会走一段 <code>finally</code> 大扫除（<span class="src">runAgent.ts:816-859</span>）——清掉它专属的 MCP 服务和 hooks、注销缓存追踪、清掉 <code>readFileState</code>、<strong>从 <code>AppState.todos</code> 里删掉这个 agentId 对应的键</strong>、并 <code>killShellTasksForAgent</code> 杀掉它拉起的所有后台 bash。源码注释直说了原因：一个 "whale session" 可能 spawn 上百个 agent，不主动回收就会泄漏。（<b>whale</b> 字面是"鲸鱼"，这里是俚语里的<strong>重度用户</strong>——就像游戏圈把疯狂氪金的大佬叫"鲸鱼"。）</p>
+
+  <p><strong>还有一处隔离是落在磁盘上的：</strong>子 agent 的对话记录不写进主对话文件，而是单独写一个 <strong>sidechain（旁支）</strong>文件 <code>agent-&lt;agentId&gt;.jsonl</code>，外加一份 <code>.meta.json</code> 元数据（<span class="src">runAgent.ts:735, 738, 794</span>）。<strong>连持久化层都是隔离的。</strong>（<code>.jsonl</code> 又见 JSONL——每行一条 JSON 记录、可追加。CX 那边叫 rollout 的东西，格式是一回事。）</p>
+
+  <p>最后一个细节，最能说明"隔离不只是为了安全，也是为了省钱"：只读角色（Explore / Plan）会 <code>omitClaudeMd</code> 丢掉 CLAUDE.md，还会丢掉一份 <strong>40KB</strong> 的过期 git status（<span class="src">runAgent.ts:390-410</span>）。源码注释估算，光这一项每周能省下 <strong>5–15 Gtok</strong> 的用量。<strong>隔离让你有资格问一个原本问不出口的问题：这个子 agent 到底需不需要看到这些？</strong></p>
+
+  <h3><span class="tag tag-cx">Codex</span> · 独立 thread + fork 时裁剪历史 + config 分层</h3>
+
+  <p>CX 的隔离是三层叠加。第一层几乎是白送的：<strong>独立 thread</strong>——每个子 agent 天生就有自己的对话历史、自己的 context window、自己的工具调用记录。</p>
+
+  <p>第二层是 <b>fork</b>。前面词汇表里说过，fork 就是"把父的历史复制一份作为子的起点"。子要继承多少，由 V2 的参数 <code>fork_turns</code> 控制（就是第二步路标表里那个旋钮），三种模式（<span class="src">codex-rs/core/src/tools/handlers/multi_agents_v2/spawn.rs:192</span>）：</p>
+
+  <ul>
+    <li><code>"none"</code> —— 干净上下文，什么都不继承。</li>
+    <li><code>"all"</code>（默认）—— 继承全部历史（<code>FullHistory</code>）。</li>
+    <li>正整数 <code>n</code> —— 只继承最近 <code>n</code> 个回合（<code>LastNTurns(n)</code>）。</li>
+  </ul>
+
+  <p>但注意：<strong>即便是 <code>"all"</code>，"全部继承"也不是原样照搬。</strong>真正决定"隔的到底是什么"的，是下面这个裁剪函数——它是本页 CX 部分最重要的一段代码。它也是全页最密的一段，所以我们分三步走：<strong>先看清它处理的数据长什么样，再看代码，最后一行一行拆。</strong></p>
+
+  <div class="note">
+    <strong>第一步：这段代码在挑拣的，是什么形状的数据？</strong>（花二十秒看清这个，下面那行嵌套写法就不劝退了。）
+    <br><br>
+    存档文件（rollout）里的每一条记录，叫一个 <code>RolloutItem</code>。它<strong>不是</strong>一个字段平铺的普通 struct，而是一个<strong>"多选一"的类型</strong>：一条记录<em>要么</em>是模型的一次响应（<code>ResponseItem</code>），<em>要么</em>是一条 agent 之间的通信（<code>InterAgentCommunication</code>），要么是别的种类——同一时刻<strong>只可能是其中一种</strong>。而 <code>ResponseItem</code> 里面又是同一个套路：它<em>要么</em>是一条消息（<code>Message</code>），<em>要么</em>是一次工具调用（<code>FunctionCall</code>），<em>要么</em>是一段内部推理（<code>Reasoning</code>）……<strong>整整套了两层"多选一"。</strong>而 <code>role</code>（这句话谁说的）和 <code>phase</code>（这句话属于哪个阶段）这两个字段，只长在最里面那个 <code>Message</code> 身上。
+    <br><br>
+    画成一张缩进图就是（<strong>示意</strong>）：
+    <pre><code>RolloutItem                            ← 每条记录是下面几种之一
+├─ ResponseItem                        ← 而它内部又是下面几种之一
+│  ├─ Message { role, phase, ... }     ← role / phase 只埋在这一层
+│  ├─ FunctionCall { ... }             ← 调工具的记录
+│  └─ Reasoning { ... }                ← 模型的内部推理
+├─ InterAgentCommunication( ... )      ← agent 之间的通信
+└─ ...（还有别的种类）</code></pre>
+    <strong>记住这张图。下面那行最长的代码，做的事情只有一件：问"这条记录，是不是刚好走了图里最左边那条路径（先 ResponseItem、再 Message）？"</strong>
+  </div>
+
+  <p><strong>第二步，看代码本身。</strong>整个函数就是在对每条记录回答一个是非题：<strong>这条历史，要不要留给子 agent？</strong></p>
+
+  <pre><code>// codex-rs/core/src/agent/control/spawn.rs:45 —— fork 时的历史裁剪
+match item {
+    RolloutItem::ResponseItem(ResponseItem::Message { role, phase, .. }) =&gt;
+        match role.as_str() {
+            "system" | "developer" | "user" =&gt; true,                   // 保留
+            "assistant" =&gt; *phase == Some(MessagePhase::FinalAnswer),   // 只留最终答复
+            _ =&gt; false,
+        },
+    RolloutItem::InterAgentCommunication(_)
+    | RolloutItem::InterAgentCommunicationMetadata { .. } =&gt; false,     // ← 别的 agent 的对话，不外泄
+    // ... 所有 FunctionCall / Reasoning / ToolSearch 等 =&gt; false
+}</code></pre>
+
+  <p><strong>第三步，一行一行拆。</strong>先看 <code>match</code>：它是 Rust 的模式匹配，可以先想成 "switch"，但它比 switch 多一手绝活——<strong>一边判断是哪一种，一边把埋在深处的字段直接捞出来</strong>。</p>
+
+  <p>然后是最长的那一行，也是唯一需要慢读的一行：</p>
+
+  <pre><code>RolloutItem::ResponseItem(ResponseItem::Message { role, phase, .. })
+|            |            |                     |
+|            |            |                     +-- ③ 顺手取出 role 和 phase 这两个字段
+|            |            +----------------------- ② 内层：括号里装的是不是一条 Message？
+|            +------------------------------------ ① 外层：这条记录是不是一个 ResponseItem？
++------------------------------------------------- 被匹配的对象：存档里的一条 RolloutItem</code></pre>
+
+  <p>对照上面那张缩进图，这一行<strong>干了三件事</strong>，从外往里读：</p>
+
+  <ol>
+    <li><strong>先问外层：</strong><code>RolloutItem::ResponseItem(...)</code> —— 这条记录，走的是不是图里 <code>ResponseItem</code> 那一支？（不是 <code>InterAgentCommunication</code>，也不是别的。）</li>
+    <li><strong>再问内层：</strong>括号里的 <code>ResponseItem::Message { ... }</code> —— 它<em>里面</em>装的那个东西，是不是又恰好是一条 <code>Message</code>？（不是 <code>FunctionCall</code>、不是 <code>Reasoning</code>。）<strong>两层都对上，才算匹配成功。</strong></li>
+    <li><strong>顺手取字段：</strong>花括号里的 <code>{ role, phase, .. }</code> —— 匹配成功的同一瞬间，把这条 <code>Message</code> 里的 <code>role</code> 和 <code>phase</code> <strong>掏出来，就用这两个名字，下面的分支里直接当变量用</strong>（结尾的 <code>..</code> ＝ "这条 Message 剩下的字段我不关心，别逼我一个个写出来"）。</li>
+  </ol>
+
+  <p>所以——<strong>下面几行里光秃秃冒出来的 <code>role</code> 和 <code>phase</code>，不是凭空多出来的变量，正是第 ③ 步刚刚从两层结构深处掏出来的那两个字段。</strong>这就是它们的来历。</p>
+
+  <p>这个"判断是哪一种类型的同时、顺手把内部字段取出来"的写法，叫 <b>解构</b>。换成 C 风格写，同一件事得摊成好几行——先判断外层是哪种，再往里判断一层，再一级级点进去把字段取到局部变量里（<strong>下面是伪代码，只为对照，不是真实源码</strong>）：</p>
+
+  <pre><code>if (item.kind == RolloutItem::RESPONSE_ITEM) {        // ← ① 问外层
+    ResponseItem&amp; r = item.as_response_item();
+    if (r.kind == ResponseItem::MESSAGE) {            // ← ② 问内层
+        auto&amp; msg   = r.as_message();
+        auto&amp; role  = msg.role;                       // ← ③ 一个个取字段
+        auto&amp; phase = msg.phase;
+        ...
+    }
+}</code></pre>
+
+  <p>Rust 把这三步压成了一行。（Python 里的 <code>a, b = pair</code> 是同一个味道的"顺手拆开取值"，只是它不带"先判断是哪一种"那半边。）</p>
+
+  <p>剩下的符号一次带过：<code>|</code> 是"或"，把几种情况并成一个分支；每个 <code>=&gt;</code> 后面是这个分支的<strong>返回值</strong>（<code>match</code> 是表达式，整体是有值的，这点跟 <code>switch</code> 很不一样）；<code>_ =&gt;</code> 是兜底，相当于 <code>default:</code>。函数返回 <code>true</code> ＝ 这条历史保留，<code>false</code> ＝ 丢掉。顺便：类型名叫 <code>RolloutItem</code>——就是"存档文件里的一条记录"，rollout 这个词第四步已经讲过了。</p>
+
+  <div class="note">
+    <strong>那个 <code>phase</code> 是什么？为什么 assistant 说的话还要分"阶段"？</strong>（这里不讲清楚，那行"只留最终答复"你就只能靠注释猜到底丢掉了什么。）
+    <br><br>
+    模型在一个回合里吐出来的东西，<strong>不全是"给你看的那句话"</strong>。它可能先自言自语地<strong>想一段</strong>（内部推理，reasoning），再表示<strong>我要调某个工具</strong>（tool call），工具结果回来后可能<strong>又想一段、又调一个</strong>，最后才吐出<strong>面向提问者的那句结论</strong>。这些内容在对话里都挂在 assistant 名下，CX 于是给每一条打一个 <code>phase</code>（阶段）标记，说明它属于上面哪一类；<code>MessagePhase::FinalAnswer</code> 就是最后那句"结论"。
+    <br><br>
+    所以 <code>*phase == Some(MessagePhase::FinalAnswer)</code> 这一行的意思是：<strong>assistant 说过的所有话里，只把"最终答复"这一类留给子 agent；中间的推理、调工具的来回过程，一概丢掉。</strong>（<code>Some(...)</code> 表示"这里确实有一个值"——Rust 里一个<em>可能缺席</em>的值必须包一层：有值写成 <code>Some(x)</code>，没有写成 <code>None</code>，第七步还会再见到它。前面那个 <code>*</code> 是解引用，跟指针解引用一个意思，把引用还原成值再比较。）
+  </div>
+
+  <p><b>这段代码在说的事，一句话：</b>子 agent 能看到"聊了什么"，但看不到"怎么干的"。<strong>所有工具调用、工具输出、模型的内部推理（reasoning），统统丢掉</strong>——那些恰恰是最占地方的脏活。更狠的是那一行 <code>InterAgentCommunication =&gt; false</code>：<strong>父跟别的 agent 之间的通信，绝不泄漏给这个子 agent。</strong>兄弟之间互相不知道对方跟爹说了什么。这已经不只是省 context 了，这是<strong>信息边界</strong>。</p>
+
+  <p>第三层是 <strong>config 分层</strong>：子从父的<strong>有效配置</strong>（前面解释过：各层叠完之后真正生效的那份）出发，再叠一层 role（就是那三个开关）。</p>
+
+  <p>那 CX 里到底什么是<strong>共享</strong>的？只有：文件系统 / 当前工作目录 / 容器（一个 agent 改了文件，另一个立刻看得见——源码里明说 "所有 agent 共享目录，edit 立即互相可见"，<span class="src">codex-rs/core/src/config/mod.rs:254</span>）、执行策略、环境快照、以及 <code>session_id</code>。隔离的是：对话历史、context window、工具记录、彼此的通信内容。</p>
+
+  <div class="key">
+    <span class="l">记住这一句</span>
+    <strong>记忆各自独立，磁盘共用一块。</strong><br>
+    这条设计直接推出了后面一个看着奇怪的结论：agent 之间要交换<strong>大</strong>数据，不走消息，走共享文件系统——因为消息要进 context（贵），文件不用（免费）。
+  </div>
+
+  <h2>第六步：结果怎么回来——都不是"函数返回值"</h2>
+
+  <p>这是两个项目最惊人的一致：子 agent 干完活，结果<strong>既不走回调、也不走函数返回值</strong>，而是被包装成<strong>一条消息，注入</strong>父 agent 的输入流里。</p>
+
+  <p>为什么两家不约而同选了这么反直觉的做法？想想那个模型的世界观就明白了：<strong>它的整个宇宙就是一个消息数组。</strong>它没有回调，没有事件循环，没有信号量——它唯一能感知到的东西，就是"对话里多了一条消息"。所以要把一个"异步完成事件"塞进这个本质上同步、线性的对话模型里，最自然、最不别扭的载体，只能是——<strong>往对话里插一条新消息。</strong></p>
+
+  <figure>
+    <svg viewBox="0 0 780 210" role="img" aria-label="结果回传：把子 agent 的产出包装成一条消息注入父的输入流">
+      <defs>
+        <marker id="a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+      <g class="arrow">
+        <path d="M136 52 L214 52" marker-end="url(#a4)"/>
+        <path d="M414 52 L512 52" marker-end="url(#a4)"/>
+        <path d="M136 158 L214 158" marker-end="url(#a4)"/>
+        <path d="M414 158 L512 158" marker-end="url(#a4)"/>
+      </g>
+
+      <rect class="box-cc" x="24" y="32" width="112" height="40" rx="6"/>
+      <text class="lbl-cc" x="80" y="56" text-anchor="middle">子 agent 完成</text>
+      <rect class="box" x="216" y="32" width="198" height="40" rx="6"/>
+      <text class="lbl mono" x="315" y="56" text-anchor="middle">&lt;task-notification&gt;</text>
+      <rect class="box-cc" x="514" y="26" width="242" height="52" rx="6"/>
+      <text class="lbl-cc" x="635" y="47" text-anchor="middle">父的主循环</text>
+      <text class="cap" x="635" y="64" text-anchor="middle">当成一条 user 消息 drain 进对话</text>
+
+      <rect class="box-cx" x="24" y="138" width="112" height="40" rx="6"/>
+      <text class="lbl-cx" x="80" y="162" text-anchor="middle">子 agent 完成</text>
+      <rect class="box" x="216" y="138" width="198" height="40" rx="6"/>
+      <text class="lbl mono" x="315" y="162" text-anchor="middle">InterAgentComm.</text>
+      <rect class="box-cx" x="514" y="132" width="242" height="52" rx="6"/>
+      <text class="lbl-cx" x="635" y="153" text-anchor="middle">父的邮箱 mailbox</text>
+      <text class="cap" x="635" y="170" text-anchor="middle">trigger_turn=false · 父下次自己来取</text>
+    </svg>
+    <figcaption>上：ClaudeCode 把完成事件伪装成一条"外部来的 user 消息"；下：Codex 投递一封 inter-agent 邮件到父的邮箱。都是"注入"，不是"返回"。</figcaption>
+  </figure>
+
+  <h3><span class="tag tag-cc">ClaudeCode</span> · 同步：取最后一条 assistant 文本</h3>
+
+  <p>同步 agent（父就地等它跑完）最简单。父在 <code>AgentTool.call()</code> 里逐条消费子吐出的消息（<span class="src">AgentTool.tsx:1060-1126</span>），结束后调 <code>finalizeAgentTool</code>（<span class="src">src/tools/AgentTool/agentToolUtils.ts:276</span>），取<strong>最后一条 assistant 消息里的纯文本</strong>当结果：</p>
+
+  <pre><code>// src/tools/AgentTool/agentToolUtils.ts:297-317
+const lastAssistantMessage = getLastAssistantMessage(agentMessages)
+...
+let content = lastAssistantMessage.message.content.filter(_ =&gt; _.type === 'text')
+if (content.length === 0) {   // 末条是纯 tool_use（没有一句给人看的话），回退去找最近一条有文本的
+  for (let i = agentMessages.length - 1; i &gt;= 0; i--) { ... }
+}</code></pre>
+
+  <div class="note">
+    <strong>顺手补一个前置知识：JS/TS 的几个数组方法。</strong>本页代码里会陆续冒出好几个，先一次讲清它们各自在干什么，后面遇到就不用靠英文单词猜了。中间一列是正经解释；最后一列只是<strong>补充</strong>——C++ 标准库里干同一件事的那个算法，对不上号也完全不影响往下读：
+    <div class="tw">
+      <table>
+        <thead><tr><th>TS 写法</th><th>它在干什么</th><th>C++ 标准库里干同样事的（补充）</th></tr></thead>
+        <tbody>
+          <tr><td><code>arr.filter(x =&gt; cond)</code></td><td>挑出所有满足条件的元素，返回一个新数组</td><td><code>std::copy_if</code></td></tr>
+          <tr><td><code>arr.every(x =&gt; cond)</code></td><td><strong>是不是每一个</strong>都满足条件 → 返回 bool</td><td><code>std::all_of</code></td></tr>
+          <tr><td><code>arr.some(x =&gt; cond)</code></td><td><strong>有没有任何一个</strong>满足条件 → 返回 bool</td><td><code>std::any_of</code></td></tr>
+          <tr><td><code>arr.map(x =&gt; f(x))</code></td><td>逐个变换，返回一个新数组</td><td><code>std::transform</code></td></tr>
+          <tr><td><code>arr.find(x =&gt; cond)</code></td><td>找第一个满足条件的元素</td><td><code>std::find_if</code></td></tr>
+          <tr><td><code>arr.shift()</code></td><td>把<strong>头</strong>部元素弹出来并返回它</td><td><code>deque::pop_front</code>（外加把值返回给你）</td></tr>
+          <tr><td><code>arr.push(x)</code></td><td>塞到<strong>尾</strong>部</td><td><code>vector::push_back</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+    里面的 <code>x =&gt; ...</code> 是<strong>箭头函数</strong>，也就是一个临时的匿名小函数（C++ 的 lambda、Python 的 <code>lambda</code> 是同一个东西），参数叫什么名字都行——CC 的代码里习惯用一个光秃秃的下划线 <code>_</code> 当参数名，所以看到 <code>_ =&gt; _.type === 'text'</code> 不必慌：<strong>那个 <code>_</code> 就是"当前这个元素"</strong>，整句读作"挑出所有 type 等于 'text' 的块"。另外 JS 的 <code>===</code> 是"值和类型都要相等"的严格比较，读的时候当成 <code>==</code> 理解就行。（更多 TS/Rust 语法：<a href="../foundations/f3-reading-ts-rust-for-cpp.html">前置3 · 读 TS / Rust 的语法速览</a>。）
+  </div>
+
+  <p><b>回到上面那段代码——那个 <code>if</code> 分支值得解释一下，它暴露了一个真实的坑。</b>模型的一条 assistant 消息是由若干"块"拼成的，块可以是 <code>text</code>（人话），也可以是 <code>tool_use</code>（我想调工具）。子 agent 的最后一条消息完全可能<strong>只有一个 tool_use、一个字的人话都没有</strong>——那 <code>filter</code> 出来就是空数组，取不到文本结果了。所以这里得往回倒着找，直到翻出最近一条有文字的。</p>
+
+  <p>打包好的结果结构是（<span class="src">agentToolUtils.ts:227 <code>agentToolResultSchema</code></span>）：<code>{ agentId, agentType, content, totalToolUseCount, totalDurationMs, totalTokens, usage }</code>——注意它把<strong>调了多少次工具、花了多久、烧了多少 token</strong> 都带回来了。最终 <code>call()</code> 返回 <code>{ data: { status: 'completed', prompt, ...agentResult } }</code>（<span class="src">AgentTool.tsx:1253-1260</span>）。</p>
+
+  <div class="key">
+    <span class="l">一个反直觉但关键的语义</span>
+    <strong>子 agent 的结果，用户是看不见的。</strong>它只回到了父 agent 的 context 里，不会显示给人。prompt 里明确要求父 agent 必须自己转述一遍：<br><br>
+    <em>"The result returned by the agent is not visible to the user. To show the user the result, you should send a text message back to the user with a concise summary."</em> <span class="src">src/tools/AgentTool/prompt.ts:257</span><br>
+    （中文：<strong>子 agent 返回的结果，用户是看不到的。想让用户知道结果，你必须自己再发一条文字消息，把它简明扼要地转述给用户。</strong>）<br><br>
+    这再一次印证了主线：子 agent 是<strong>父的一次内部计算</strong>，不是一个独立的对话参与者。它的产出是"返回值"，不是"发言"。
+  </div>
+
+  <p>顺带一提，CC 里唯一一处真叫得上 <b>handoff（交接）</b> 的机制也在这条路径上：开启 <code>feature('TRANSCRIPT_CLASSIFIER')</code> 后，子 agent 结束时会先跑一个<strong>安全分类器</strong>审查它的产出（<code>classifyHandoffIfNeeded()</code>，<span class="src">agentToolUtils.ts:389</span>），若判定危险，就在结果前面插一段 <code>SECURITY WARNING</code> 再回传给父（<span class="src">agentToolUtils.ts:461-477</span>）。<strong>子 agent 的输出被当成不完全可信的输入来对待——这个警惕心是对的。</strong></p>
+
+  <h3><span class="tag tag-cc">ClaudeCode</span> · 异步：把完成事件伪装成一条 user 消息</h3>
+
+  <p>异步 agent（丢后台、父先干别的）就精彩了。它由 <code>runAsyncAgentLifecycle</code> 驱动（<span class="src">agentToolUtils.ts:508</span>），跑完之后，真正把结果送回父 agent 的是这段——它<strong>手工拼一段 XML 文本，然后当成一条 user 角色的消息塞进待发队列</strong>：</p>
+
+  <pre><code>// src/utils/task/framework.ts:281  enqueueTaskNotification()
+const message = `&lt;${TASK_NOTIFICATION_TAG}&gt;
+&lt;${TASK_ID_TAG}&gt;${attachment.taskId}&lt;/${TASK_ID_TAG}&gt;${toolUseIdLine}
+&lt;${TASK_TYPE_TAG}&gt;${attachment.taskType}&lt;/${TASK_TYPE_TAG}&gt;
+&lt;${OUTPUT_FILE_TAG}&gt;${outputPath}&lt;/${OUTPUT_FILE_TAG}&gt;
+&lt;${STATUS_TAG}&gt;${attachment.status}&lt;/${STATUS_TAG}&gt;
+&lt;${SUMMARY_TAG}&gt;Task "${attachment.description}" ${statusText}&lt;/${SUMMARY_TAG}&gt;
+&lt;/${TASK_NOTIFICATION_TAG}&gt;`
+
+enqueuePendingNotification({ value: message, mode: 'task-notification' })  // framework.ts:289</code></pre>
+
+  <p><b>语法点拨：</b>那对反引号 <code>`...`</code> 是 TS 的<strong>模板字符串</strong>，里面的 <code>${...}</code> 会被替换成变量的值——就是 <code>printf("%s", x)</code> 那种"把值填进模板"的老把戏，只不过占位符直接写成 <code>${变量名}</code>，读起来清楚得多（Python 的 f-string 是一回事）。所以这段就是在拼一段长这样的文本：</p>
+
+  <pre><code>&lt;task-notification&gt;
+&lt;task-id&gt;abc123&lt;/task-id&gt;
+&lt;status&gt;completed&lt;/status&gt;
+&lt;summary&gt;Task "audit deprecated API" completed&lt;/summary&gt;
+&lt;/task-notification&gt;</code></pre>
+
+  <p>这条文本会作为一条 <strong>user 角色</strong>的消息，在父 agent 的下一个工具回合被 <code>drain</code>（清空取出）进主循环（<span class="src">print 模式解析见 cli/print.ts:2015-2073；REPL 侧 screens/REPL.tsx:2582-2586</span>）。</p>
+
+  <div class="key">
+    <span class="l">全页最精妙的一处 hack</span>
+    <strong>为什么要标成 user 角色？</strong>因为 <a href="../foundations/f2-how-llm-is-called.html">前置2</a> 里讲过，对话里只有 system / user / assistant 三种角色，而 <strong>user 角色的含义就是"外面的世界跟你说话了"</strong>。把子 agent 的完成事件塞成 user 消息，模型就会自然地把它理解成"一件从外部发生的、不是我干的事"——正好就是异步事件该有的心智。
+    <br><br>
+    这有多容易出错？prompt 里得反复叮嘱模型："这条通知是外部来的，<strong>不是你自己写的</strong>，别去预测、别去编造 fork 的结果"（<span class="src">prompt.ts:93, 127</span>）。Coordinator 模式的 system prompt 甚至专门花篇幅教模型认这段 XML 的格式（<span class="src">coordinatorMode.ts:144-164</span>）。
+    <br><br>
+    <strong>把"异步完成"包装成"对话里多了一句话"——这就是在一个没有回调的世界里实现回调。</strong>
+  </div>
+
+  <h3><span class="tag tag-cx">Codex</span> · 邮箱 + inter-agent 消息</h3>
+
+  <p>CX 用了一个更彻底的比喻：<strong>邮件系统</strong>。每个 Session 都有一个 <code>InputQueue</code>（<span class="src">codex-rs/core/src/session/input_queue.rs:35</span>），核心是一个<strong>邮箱</strong> <code>mailbox_pending_mails</code> 加一个通知通道 <code>activity_tx</code>。投信的动作长这样：</p>
+
+  <pre><code>// codex-rs/core/src/session/input_queue.rs:72 —— 邮箱：入队并唤醒等待者
+pub(crate) async fn enqueue_mailbox_communication(&amp;self, communication: InterAgentCommunication) {
+    self.mailbox_pending_mails.lock().await.push_back(communication);  // 压入队尾
+    self.activity_tx.send_replace(InputQueueActivity::Mailbox);        // 唤醒等待者
+}</code></pre>
+
+  <p><b>逐行看这段在干什么：</b>它就是最标准的"加锁进队列 + 敲一下别人"。<code>mailbox_pending_mails</code> 的类型是 <code>Mutex&lt;VecDeque&lt;...&gt;&gt;</code>——一个<strong>被互斥锁保护起来的双端队列</strong>（<code>VecDeque</code> 就是双端队列，<code>Mutex</code> 就是互斥锁）。<code>lock().await</code> 拿锁、<code>push_back</code> 把信塞到队尾。<code>activity_tx</code> 是一个 <b>watch channel</b>（单值广播通道），<code>send_replace</code> 更新它的当前值，并<strong>顺手唤醒所有正在等它的人</strong>——换成更常见的说法，就是"生产者往队列里塞了个东西，然后敲一下条件变量，把消费者叫醒"。至于 <code>&amp;self</code>，是 Rust 的不可变借用（相当于一个 <code>const</code> 成员函数）：它明明不许改成员，却能改这个队列，靠的正是外面那把 <code>Mutex</code>。</p>
+
+  <p>信到了邮箱之后，turn 开始时 <code>drain_mailbox_input_items</code>（<span class="src">input_queue.rs:95</span>）把邮箱清空，变成这一轮的输入项。</p>
+
+  <p>那子 agent 干完活具体怎么投信回父？它在<strong>自己每个回合结束时</strong>检查（<span class="src">session/mod.rs:1818</span>）：如果发现自己是被 spawn 出来的（<code>ThreadSpawn</code>）且已经到了最终状态，就调 <code>forward_child_completion_to_parent</code>（<span class="src">session/mod.rs:1862</span>），把最终答复投进父的邮箱：</p>
+
+  <pre><code>// codex-rs/core/src/session/mod.rs:1892
+let communication = InterAgentCommunication::new(
+    child_agent_path.clone(), parent_agent_path,
+    Vec::new(), message, /*trigger_turn*/ false);      // ← 关键：不强制父立刻起一个 turn
+let context = AgentCommunicationContext::new(
+    AgentCommunicationKind::Result, self.thread_id);
+self.services.agent_control
+    .send_inter_agent_communication(parent_thread_id, communication, context).await</code></pre>
+
+  <p>那个 <code>/*trigger_turn*/ false</code> 是整段最该盯住的东西。<strong>它的意思是："信我投了，但别把父叫醒。"</strong>父不会被强行打断去处理这封信；信就在邮箱里躺着，等父下次主动 <code>wait_agent</code>，或者下个回合自然消费掉。</p>
+
+  <div class="key">
+    <span class="l">这是一句设计哲学的宣言</span>
+    <strong>子干完活不打断父。</strong>因为在 CX 的世界观里，<strong>委派是为了并行，不是为了让父傻等一个同步返回值。</strong>如果子一完成就把父叫醒，那父就退化成一个"发起 <b>RPC</b> 然后阻塞等待"的调用方——那还并行个什么劲。（<b>RPC</b> ＝ remote procedure call，<strong>远程过程调用</strong>：像调一个本地函数那样去调另一个进程 / 另一台机器上的函数，调用方在原地卡着，一直等到它返回为止。）
+    <br><br>
+    对照一下 CC 那边同一件事的做法（同步 agent 就地阻塞等文本，异步 agent 塞 user 消息），你会发现两家在这里的取舍差异，正是它们"轻/重"路线的必然结果。
+  </div>
+
+  <p>还有两个细节：</p>
+  <ul>
+    <li>如果子是<strong>报错</strong>结束的，回传内容会被<strong>截断到 900 tokens</strong>——免得一大坨堆栈把父的记忆撑爆。<span class="src">codex-rs/core/src/session_prefix.rs:27</span></li>
+    <li>V1 的做法就土多了：<code>maybe_start_completion_watcher</code>（<span class="src">codex-rs/core/src/agent/control.rs:458</span>）在后台起一个 watcher <strong>轮询</strong>子的状态，发现结束了就 <code>inject_user_message_without_turn</code> 把通知直接注进父的历史。<strong>注意——连 V1 这个"土办法"，最后一步也还是"注入一条 user 消息"。</strong>三条独立演化的路径殊途同归，这不是巧合。</li>
+  </ul>
+
+  <p>信渲染给模型看的时候，是一个标准的<strong>信封格式</strong>（<span class="src">codex-rs/protocol/src/protocol.rs:814 <code>to_model_input_item</code></span>）：</p>
+
+  <pre><code>Message Type: NEW_TASK | MESSAGE | FINAL_ANSWER
+Task name:    ...
+Sender:       /root/task1
+Payload:      ...（正文，默认加密存储 new_encrypted）</code></pre>
+
+  <p>发信人、消息类型、正文——这就是一封邮件。而且正文<strong>默认是加密的</strong>（<code>new_encrypted</code>）。</p>
+
+  <h2>第七步：并行调度，以及所有的确切常量</h2>
+
+  <p>两家的并行都只有两种形态：<strong>扁平 fan-out</strong>（一次拉起一批）＋ <strong>后台 / 长活</strong>。谁都<strong>没有</strong>形式化的 DAG 依赖调度器（DAG ＝ 有向无环图，能自动排出"任务 A 完成才能开始 B"的先后关系）。<strong>跨 agent 的先后时序，完全交给 LLM 用自然语言自己决策。</strong>这一点值得你停下来想三秒——两个最成熟的 agent 产品，都没有写工作流引擎。</p>
+
+  <h3><span class="tag tag-cc">ClaudeCode</span> · 一条消息 fan-out，并发上限 10</h3>
+
+  <p>机制是这样的：模型可以在<strong>同一条 assistant 消息里</strong>一口气发出多个 tool_use。harness 收到后，<code>partitionToolCalls</code>（<span class="src">src/services/tools/toolOrchestration.ts:91</span>）把这批调用按"是否并发安全"分组——<strong>连续的安全工具合成一批并发跑，不安全的单独串行</strong>。</p>
+
+  <p>而 <code>AgentTool</code>（就是"派子 agent"这个工具）自己声明 <code>isConcurrencySafe() { return true }</code>（<span class="src">AgentTool.tsx:1273</span>）。<strong>所以只要模型在一条消息里发多个 Agent 调用，它们就会被并发拉起。</strong>并发上限是这个兜底常量：</p>
+
+  <pre><code>// src/services/tools/toolOrchestration.ts:8
+function getMaxToolUseConcurrency(): number {
+  return parseInt(process.env.CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY || '', 10) || 10
+}</code></pre>
+
+  <p><b>读法：</b>先看环境变量 <code>CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY</code>，没设就是 <code>''</code>（空串），<code>parseInt('')</code> 得到 <code>NaN</code>（非数字），<code>NaN</code> 在 JS 里是"假值"，于是 <code>|| 10</code> 兜底成 <strong>10</strong>。所以：<strong>默认最多 10 个工具（含子 agent）同时在跑。</strong></p>
+
+  <p>底层的并发合并器叫 <code>all()</code>（<span class="src">src/utils/generators.ts:32</span>），本质就是一个最朴素的 <strong>worker pool（工作池）</strong>：</p>
+
+  <pre><code>// src/utils/generators.ts:51
+while (promises.size &lt; concurrencyCap &amp;&amp; waiting.length &gt; 0) {
+  const gen = waiting.shift()!; promises.add(next(gen))     // 没跑满就从等待队列补人
+}
+while (promises.size &gt; 0) {
+  const { done, value, generator, promise } = await Promise.race(promises)   // 谁先完成就先处理谁
+  ...
+}</code></pre>
+
+  <p><b>点破几个词就全通了：</b><code>Promise</code> 是一个"<strong>将来才会有值的东西</strong>"——它现在只代表"一件还没干完的事"，得等它完成了才拿得到结果。<code>Promise.race(一堆 Promise)</code> ＝ "<strong>这一堆里谁先完成，就先把谁交给我</strong>"。<code>waiting.shift()</code> 就是上面那张表里的"弹出队头并返回它"。整段合起来就是经典的固定容量工作池：<strong>跑满 10 个就不再启新的，有一个完成就从等待队列补一个进来。</strong>那个 <code>!</code>（<code>waiting.shift()!</code>）是 TS 的"非空断言"——告诉编译器"我保证这儿不是空的"，直接把值取出来，不做检查。</p>
+
+  <p>那模型怎么知道该并发？——又是 prompt 教的："If the user specifies 'in parallel', you MUST send a single message with multiple Agent tool use content blocks"（<span class="src">prompt.ts:271</span>）。<strong>中文：用户要是说了"并行地"做，你就<em>必须</em>在同一条消息里，一次性发出多个 Agent 工具调用块。</strong>——注意这里的"并发"能力，harness 只提供了机制，"什么时候该用"是拿一句大白话教给模型的。</p>
+
+  <p><strong>第二种形态是后台异步 agent。</strong>调用时带 <code>run_in_background = true</code>（或角色定义里写了 <code>background: true</code>，<span class="src">AgentTool.tsx:426, 548, 567</span>），子 agent 就脱离父的当前回合独立跑，父<strong>立刻</strong>拿到 <code>{ status: 'async_launched', agentId, outputFile }</code> 继续干别的，完成时靠前面那条 <code>&lt;task-notification&gt;</code> 通知回来。两个贴心的常量：</p>
+
+  <ul>
+    <li><code>getAutoBackgroundMs()</code> 返回 <strong>120_000</strong>（120 秒）——同步 agent 要是跑够两分钟，<strong>自动转后台</strong>，不再占着父干等。<span class="src">AgentTool.tsx:70-77</span></li>
+    <li><code>PROGRESS_THRESHOLD_MS = 2000</code>（2 秒）——同步 agent 跑够两秒，就先给用户显示一个"可以把它丢后台"的提示。同步执行期间用 <code>Promise.race([nextMessage, backgroundSignal])</code> 一边收消息一边听用户要不要踢它去后台。<span class="src">AgentTool.tsx:63, 873, 886</span></li>
+  </ul>
+
+  <p>（<code>120_000</code> 里的下划线只是数字分隔符，纯粹为了方便人读，跟 C++ 里写成 <code>1'000'000</code> 是一个意思，不影响数值。）</p>
+
+  <h3><span class="tag tag-cx">Codex</span> · 并发上限 3，外加一套"内存换页"</h3>
+
+  <p>CX 的并发子 agent 上限是"总槽位减掉自己"：</p>
+
+  <pre><code>// codex-rs/core/src/config/mod.rs:1428
+pub(crate) fn effective_agent_max_threads(&amp;self, multi_agent_version: MultiAgentVersion) -&gt; Option&lt;usize&gt; {
+    match multi_agent_version {
+        MultiAgentVersion::V2 =&gt;
+            Some(self.multi_agent_v2.max_concurrent_threads_per_session.saturating_sub(1)),
+        MultiAgentVersion::Disabled | MultiAgentVersion::V1 =&gt;
+            self.agent_max_threads.or(DEFAULT_AGENT_MAX_THREADS),
+    }
+}
+// :208 DEFAULT_MULTI_AGENT_V2_MAX_CONCURRENT_THREADS_PER_SESSION = 4   → V2 上限 = 4 − 1 = 3
+// :207 DEFAULT_AGENT_MAX_THREADS = Some(6)
+// :268 DEFAULT_AGENT_MAX_DEPTH   = 1        （V1 用它来 gate 工具可见性，spec_plan.rs:343）</code></pre>
+
+  <p><b>三处点拨：</b></p>
+  <ul>
+    <li>函数名里的 <code>effective_</code> 前缀，就是前面讲的"有效配置"：<strong>把各层配置叠完之后，这次真正生效的那个数是多少。</strong></li>
+    <li><code>saturating_sub(1)</code> ＝ <strong>饱和减法</strong>：减到 0 就停在 0，<strong>绝不下溢回绕</strong>。（无符号整数拿 0 去减 1，会绕回成一个天文数字，这是个经典坑；Rust 干脆用函数名把"我要的是减不动就停"这个意图写死。）</li>
+    <li>返回类型 <code>Option&lt;usize&gt;</code>（第五步见过）表示"<strong>可能有值，也可能没有</strong>"：<code>Some(x)</code> ＝ 有值 x，<code>None</code> ＝ 空。好处是"可能没有值"这件事被<strong>写进了类型里</strong>，调用方必须先把它拆开、先面对"万一是空的"这种情况，才拿得到那个数——不像一个裸的整数或裸指针，可以稀里糊涂地当有效值用下去。<code>.or(DEFAULT_AGENT_MAX_THREADS)</code> ＝ "前面要是空的，就用这个兜底"。</li>
+  </ul>
+
+  <p><strong>V2 一共就 4 个槽，主 agent 占一个，最多同时有 3 个子 agent 在跑。</strong>而且 <strong>V2 没有深度限制</strong>——这两条合起来传达了一个很清楚的态度：<strong>要宽不要深</strong>。别搞"子生孙、孙生子"的深递归树，就扁平地一次拉起一批。</p>
+
+  <p>V2 还有两把额外的锁：</p>
+  <ul>
+    <li><code>AgentExecutionLimiter</code>（<span class="src">codex-rs/core/src/agent/control/execution.rs:13</span>）——用一个<strong>原子计数器</strong>（<code>AtomicUsize</code>）限制"<strong>同时在跑 turn</strong>"的子 agent 数。<b>"原子"是什么意思？</b>一句 <code>count += 1</code> 看着是一个动作，其实是三步：<strong>读出来 → 加一 → 写回去</strong>。两个线程同时干这件事，很可能都读到 5、都算出 6、都写回 6——加了两次，结果只涨了一。所谓<strong>原子</strong>，就是把这三步<strong>捆成一个不可被打断的整体</strong>：要么整个做完，要么还没开始，中间状态别人看不到。于是<strong>不用加锁</strong>，多个线程也能安全地加减同一个计数（前面讲的 CAS 就是靠它实现的）。抢到名额会返回一个<strong>卫兵对象</strong>，<strong>这个对象一销毁，名额就自动还回去</strong>——又是刚才那招"把收尾动作挂在析构上"。注意它只对 V2 的 sub-agent 生效（<span class="src">execution.rs:109 <code>is_execution_limited</code></span>）。</li>
+    <li><code>V2Residency</code>（<span class="src">codex-rs/core/src/agent/control/residency.rs:79</span>）——下面单独讲，这是全页最像操作系统的一处设计。</li>
+  </ul>
+
+  <div class="note">
+    <strong>只有 Codex 有的巧思：把 agent 当内存页来换出。</strong>
+    <br><br>
+    <code>V2Residency</code> 是一个 LRU（最近最少使用）的 <code>VecDeque</code>，用来把"<strong>逻辑上可以存在很多个</strong>子 agent"映射到"<strong>物理上只常驻有限几个</strong>"。先说清一个词：一个正被记在这张常驻表里、当前占着内存槽位的 agent 实例，叫一个 <b>resident（常驻体）</b>——就是"此刻真的加载在内存里、活着的那个 agent"。
+    <br><br>
+    规则是：当槽位满了要腾地方，就找一个<strong>已经完成、没有正在跑的 turn、邮箱里也没有待处理的信</strong>的 resident（<code>is_unloadable</code>，<span class="src">residency.rs:225</span>），把它<strong>卸载出内存</strong>。<strong>它的历史早就一行行写进了第四步讲过的那个 rollout 存档文件</strong>（JSONL，每行一条记录），需要时再 <code>ensure_v2_agent_loaded</code> 从这个文件把它<strong>加载回内存</strong>。
+    <br><br>
+    这完全就是操作系统的<strong>分页换出</strong>：内存里放不下的页，写回磁盘；用到了再换进来。区别只在于换的不是 4KB 的页，而是一整个 agent 的对话历史。它解决的是"agent 数量爆炸"的问题。CC 没有对应机制，它靠的是并发 cap 加上前面讲的退出时 <code>finally</code> 大扫除。
+  </div>
+
+  <p><strong>那父怎么等子？</strong>靠 <code>wait_agent</code>（<span class="src">codex-rs/core/src/tools/handlers/multi_agents_v2/wait.rs:178</span>）。注意它的语义很讲究：<strong>它不返回内容</strong>，只是阻塞着等三件事之一——"邮箱有动静 / 我被 steer（用户插话打断）了 / 超时"。超时参数：<strong>最小 10s，默认 30s，最大 1 小时</strong>（<span class="src">config/mod.rs:209-211</span>）。而工具描述里反复强调 <em>"Call wait_agent very sparingly"</em>（<strong>中文：wait_agent 要非常克制地用</strong>——意思就是"少用！别动不动就在那儿干等"）——<strong>又一次印证：delegation 的价值在并行，不在同步 RPC。</strong></p>
+
+  <p><strong>工具级并行</strong>这边，CX 用的办法朴素得可爱——<strong>一把读写锁</strong>：</p>
+
+  <pre><code>// codex-rs/core/src/tools/parallel.rs:131
+let _guard = if supports_parallel {
+    Either::Left(lock.read().await)      // 并行安全：拿读锁 → 可并发
+} else {
+    Either::Right(lock.write().await)    // 不安全：拿写锁 → 强制串行
+};</code></pre>
+
+  <p><b>这段的门道全在 <code>Either</code> 上。</b>读锁和写锁在 Rust 里是<strong>两种不同的类型</strong>（<code>RwLockReadGuard</code> 和 <code>RwLockWriteGuard</code>），可这里要把"两者之一"存进同一个变量 <code>_guard</code>——那就得有个能把两种类型都装下的共同容器。<code>Either&lt;L, R&gt;</code> 就是这个容器：一个"<strong>要么装左边那种、要么装右边那种</strong>"的类型，<code>Either::Left(...)</code> / <code>Either::Right(...)</code> 就是分别往里塞其中一种。它同一时刻<strong>只装一样</strong>，取用之前得先问清楚里头装的是哪一种。</p>
+
+  <p>再看那个下划线开头的 <code>_guard</code>：Rust 里下划线前缀表示"我不会再用这个名字，但<strong>请让这个对象活着</strong>"。为什么非得让它活着？因为它是一个<strong>锁卫兵对象</strong>：<strong>锁在它出生那一刻被拿住，在它离开作用域、被销毁的那一刻自动释放</strong>——不用在每个 return 前手写一句 unlock，也就不可能忘记解锁。（认出来了吗——<strong>又是"把收尾动作挂在析构上"</strong>，这一招本页已经是第三次出现了：还名额、还名额、还锁。）所以整段在说的是：<strong>并行安全的工具拿读锁（多个可以同时持有 → 并发跑），不安全的拿写锁（同一时刻只准一个 → 强制串行），锁一直握到这一轮结束才松手。</strong></p>
+
+  <p>拿到锁之后，这一轮里模型要调的每个工具，都被 <code>tokio::spawn</code> 丢出去<strong>各跑各的</strong>，每个还各自带着一个取消句柄（要停就只停它自己那一个）。</p>
+
+  <div class="note">
+    <strong>等一下，<code>tokio</code> 是个啥？</strong>（这是个 Rust 生态的名字，不是语言关键字，第一次见很容易以为是标准库的东西。）
+    <br><br>
+    先说一个很容易踩空的事实：<strong>Rust 的标准库里<em>没有</em>内置异步运行时。</strong>用 <code>async fn</code> 写出来的东西，本身只是一个"<strong>可以被暂停、之后再恢复的任务对象</strong>"（叫 Future），它<strong>自己不会跑</strong>——必须有人拿去调度、驱动它一步步往前走。
+    <br><br>
+    <b>tokio</b> 就是 Rust 生态里最主流的那个<strong>第三方异步运行时库</strong>（Codex 全靠它）：线程池、任务调度器、异步 IO、定时器，一整套都在里面。它的地位大概相当于——假如标准库不带线程池，而全世界都默认用同一个第三方线程池库。
+    <br><br>
+    <code>tokio::spawn(任务)</code> ＝ <strong>把一个异步任务丢进这个运行时，让它自己去跑</strong>；函数立刻返回一个 <code>JoinHandle</code>（拿着它可以等结果，也可以 <code>abort()</code> 把这个任务掐掉）。<strong>打个比方</strong>：就像往一个线程池里丢一个任务，换回一张"凭这个将来来取结果"的单据。差别是 tokio 的任务<strong>极轻</strong>——一个操作系统线程上可以同时挂着成千上万个任务，谁在等 IO 就主动让出线程给别人用，不是一个任务霸占一个线程。
+  </div>
+
+  <h3><span class="tag tag-cx">Codex</span> · agent_jobs：唯一一个真正的调度器</h3>
+
+  <p>CX 还有一个重型的批量作业器 <code>agent_jobs</code>（<span class="src">codex-rs/core/src/tools/handlers/agent_jobs.rs:156</span>）：给它一个 CSV，<strong>一行一个 worker</strong> 并行跑。它是两个项目里<strong>唯一</strong>一个阻塞式的、手写轮询循环的调度器，状态全落 <strong>SQLite</strong> 因而支持崩溃恢复，每个 worker 必须调 <code>report_agent_job_result</code> <strong>恰好一次</strong>。常量都在 <span class="src">agent_jobs.rs:38</span>：</p>
+
+  <ul>
+    <li><code>DEFAULT_AGENT_JOB_CONCURRENCY = 16</code>，最大 <code>MAX = 64</code></li>
+    <li><code>STATUS_POLL_INTERVAL = 250ms</code>（就是个朴素的 250 毫秒轮询）</li>
+    <li><code>DEFAULT_AGENT_JOB_ITEM_TIMEOUT = 30min</code></li>
+  </ul>
+
+  <h3>所有确切常量，摆在一起</h3>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>常量 / 阈值</th><th><span class="tag tag-cc">ClaudeCode</span></th><th><span class="tag tag-cx">Codex</span></th></tr>
+      </thead>
+      <tbody>
+        <tr><td>单轮并发工具上限</td><td><code>CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY</code>，默认 <strong>10</strong></td><td>工具级读写锁，无固定数字（并行安全的拿读锁）</td></tr>
+        <tr><td>并发子 agent 上限</td><td>无硬上限（受工具并发 cap 与后台调度间接约束）</td><td>V2 ＝ <strong>4 − 1 ＝ 3</strong>；V1 / Disabled ＝ <strong>6</strong></td></tr>
+        <tr><td>子 agent 深度限制</td><td>无深度阈值；靠给子 agent <strong>摘掉 Agent 工具</strong>防递归（<code>filterToolsForAgent</code>）。<code>queryTracking.depth</code> 只计数不设限</td><td>V1 <code>DEFAULT_AGENT_MAX_DEPTH = 1</code>；<strong>V2 无深度限</strong>，鼓励扁平宽 fan-out</td></tr>
+        <tr><td>自动后台化</td><td>同步 agent 跑够 <strong>120_000ms</strong>（120s）自动转后台；跑够 <strong>2000ms</strong> 显示"可后台化"提示</td><td>无自动后台；靠 <code>wait_agent</code> 显式等待</td></tr>
+        <tr><td>等待 / 超时</td><td>后台完成靠 <code>&lt;task-notification&gt;</code>，无轮询超时</td><td><code>wait_agent</code> 超时：min <strong>10s</strong> / default <strong>30s</strong> / max <strong>1h</strong></td></tr>
+        <tr><td>批量作业调度器</td><td><strong>无</strong>（<code>WorkflowTool.ts</code> 是个 <strong>33 字节</strong>的空壳）</td><td><code>agent_jobs</code>：并发 <strong>16</strong> / max <strong>64</strong>，轮询 <strong>250ms</strong>，单项超时 <strong>30min</strong>，落 SQLite 可崩溃恢复</td></tr>
+        <tr><td>错误结果截断</td><td>—</td><td>errored 完成的回传截断到 <strong>900 tokens</strong></td></tr>
+        <tr><td>DAG / 依赖图调度</td><td><strong>没有</strong></td><td><strong>没有</strong></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2>第八步：plan / todo 宏观编排——两家都很轻，轻得出人意料</h2>
+
+  <p>说句实话：这一块两个项目<strong>都没有调度语义</strong>。所谓"宏观规划的智能"，全在 prompt 里，不在代码里。plan / todo 工具本身只是给模型一个<strong>记笔记的地方</strong>，它不驱动任何执行。</p>
+
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode</span> 略重一点</h4>
+      <p><code>TodoWriteTool</code> 的清单<strong>按 <code>agentId ?? sessionId</code> 分键</strong>存放——每个子 agent 有自己独立的一份 todo，互不干扰。这个 keying 本身就是"隔离"主线的又一处体现：</p>
+      <pre><code>// TodoWriteTool.ts:66-70
+const todoKey = context.agentId ?? getSessionId()
+const oldTodos = appState.todos[todoKey] ?? []
+const allDone = todos.every(_ =&gt; _.status === 'completed')
+const newTodos = allDone ? [] : todos   // 全做完就清空</code></pre>
+      <p><b>逐行读：</b>第一行的 <code>??</code> 就是前面那个空值合并（有 agentId 就用它当键，没有就退回用整个会话的 id）——<strong>换句话说，"一份 todo 属于谁"这件事，是按 agent 分开记的</strong>。第三行的 <code>.every(...)</code> 就是上面那张数组方法表里的"是不是每一个都满足条件"：<strong>所有 todo 项的 status 都是 'completed' 时，它才为 true</strong>。第四行的 <code>cond ? a : b</code> 是三元运算符，读法和 C 系语言一样：全做完了就把清单清空，否则原样写回。</p>
+      <p>规矩定得很死（<span class="src">TodoWriteTool/prompt.ts:158, 166-170</span>）：≥3 步的复杂任务才准用；<strong>任何时刻恰好一个 <code>in_progress</code></strong>；做完立刻标记不许攒着批量标；<strong>测试没过 / 实现不完整时禁止标 completed</strong>。还有一个 <b>nudge</b>（轻推：不强制、不报错，只是在工具结果里顺口提醒模型一句）：主线 agent 一口气关了 3+ 项却没有任何验证步骤时，工具结果会自动附一句"去 spawn 一个 verification agent"（<span class="src">TodoWriteTool.ts:76-86, 104-113</span>）。</p>
+      <p>而 <strong>Plan Mode</strong>（只读的探索/设计相位，进去之后工具结果里会注入一句 "DO NOT write or edit any files yet"——<strong>中文：现在先别写、也别改任何文件</strong>）<strong>只属于主 agent</strong>——源码里硬邦邦一句 <code>if (context.agentId) throw '...cannot be used in agent contexts'</code>，<strong>子 agent 不许进</strong>。</p>
+      <span class="src">src/tools/TodoWriteTool/TodoWriteTool.ts:66 · EnterPlanModeTool.ts:78-79, 88-94, 104-118</span>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex</span> 纯 UI，零调度</h4>
+      <p><code>update_plan</code> 更干脆——它<strong>唯一的副作用</strong>是推一个 UI 事件出去，然后返回一句固定的 "Plan updated"（计划已更新）。不驱动任何调度，也不跟子 agent 有任何联动：</p>
+      <pre><code>// codex-rs/core/src/tools/handlers/plan.rs:90
+let args = parse_update_plan_arguments(&amp;arguments)?;
+session.send_event(turn.as_ref(),
+    EventMsg::PlanUpdate(args)).await;
+Ok(boxed_tool_output(PlanToolOutput))  // 固定串 "Plan updated"</code></pre>
+      <p>（<code>Result&lt;T, E&gt;</code> 是一个"<strong>要么装成功结果、要么装错误</strong>"的返回值：调用方拿到它<strong>必须先检查是哪一种</strong>，不能直接当结果用——这就堵死了"忘记检查返回码、把错误当成功用下去"那类经典 bug；<code>Ok(...)</code> 就是"成功"那一支。<code>?</code> 是 Rust 的<strong>错误传播运算符</strong>：一出错就直接把这个错误 <code>return</code> 出去，成功就取出值继续往下走——相当于把"<em>如果出错就 return 这个错</em>"那三行样板代码，压缩成了一个问号。）</p>
+      <p>真正的宏观规划，全靠 <code>spawn_agent</code> 工具描述里那<strong>几百字的委派方法论</strong>来引导模型自己规划。</p>
+      <span class="src">codex-rs/core/src/tools/handlers/plan.rs:62, 90</span>
+    </div>
+  </div>
+
+  <div class="key">
+    <span class="l">这里藏着一个真正的洞见</span>
+    你可能以为"编排"这个组件里最该有的东西是<strong>调度器</strong>。但翻遍两个项目的源码，你会发现调度器的部分薄得可怜（CC 的 <code>WorkflowTool.ts</code> 只有 <strong>33 字节</strong>），而<strong>厚的地方全在 prompt 里</strong>：
+    <ul>
+      <li>CX 的 <code>spawn_agent</code> 工具描述本身就是<strong>一整篇委派方法论</strong>——什么时候该自己做、什么时候该委派，怎么把任务切成"写入集互不重叠"的子任务，有哪几种并行模式。<span class="src">codex-rs/core/src/tools/handlers/multi_agents_spec.rs:711</span></li>
+      <li>还配了个 multi-agent mode 开关（<code>ExplicitRequestOnly</code> / <code>Proactive</code> / <code>Custom</code>）来调节模型有多爱派活。<span class="src">multi_agent_mode_instructions.rs</span></li>
+      <li>CC 那边同理，那句"用户说 in parallel 时你<strong>必须</strong>在一条消息里发多个 Agent 块"也是写在 prompt 里的。<span class="src">prompt.ts:271</span></li>
+    </ul>
+    <strong>编排的智能在提示词里，不在代码里。</strong>——这大概是本页最值钱、也最反直觉的一句话。
+  </div>
+
+  <h2>第九步：多 agent 之间怎么说话</h2>
+
+  <p>先明确一件容易想当然的事：<strong>agent 之间不能靠"输出文本互相看到"来沟通。</strong>每个 agent 的输出只落在它自己的 context 里，别人根本看不见。CC 的 SendMessage prompt 把这话讲死了：</p>
+
+  <div class="note"><em>"Your plain text output is NOT visible to other agents — to communicate, you MUST call this tool."</em>（你说的话别的 agent 看不见——要沟通，你<strong>必须</strong>调这个工具。）<span class="src">src/tools/SendMessageTool/prompt.ts:36</span></div>
+
+  <p>这句话本身就是"context 隔离"的又一个直接推论：<strong>因为记忆是隔开的，所以通信必须是显式的。</strong></p>
+
+  <div class="vs">
+    <div class="cc">
+      <h4><span class="tag tag-cc">ClaudeCode</span> inbox + 三套高阶玩法</h4>
+      <p><code>SendMessageTool</code> 的 <code>to</code> 可以是队友名、<code>"*"</code>（广播，线性开销），也可以是带 <code>uds:</code> 或 <code>bridge:</code> 前缀的地址（跨会话 / 跨机器）。这两个前缀该展开说一下：<b>uds</b> ＝ <b>Unix Domain Socket</b>（Unix 域套接字），一种<strong>同一台机器上两个进程之间说话</strong>的管道——用法和网络 socket 几乎一样（连上、收发字节流），区别是它不走网卡、不占端口，而是拿文件系统里的一个路径当地址。所以它只连得上本机的进程，快，外面的机器也连不进来。CC 拿它把消息投给<strong>同一台机器上另一个 CLI 会话</strong>里的 agent（这条路径由 <code>feature('UDS_INBOX')</code> 门控）。<code>bridge:</code> 则是再往外一层的桥接通道，用于跨机器投递。投递逻辑分两种（<span class="src">SendMessageTool.ts:802-860</span>）：</p>
+      <ul>
+        <li>目标<strong>还在跑</strong> → <code>queuePendingMessage</code> 塞进它的 inbox，"delivered at its next tool round"（在它的下一个工具回合送达）。</li>
+        <li>目标<strong>已经停了 / 已被逐出内存</strong> → <code>resumeAgentBackground</code> <strong>从磁盘上的 transcript（对话存档）把它整个恢复出来，在后台接着跑</strong>。prompt 里那句话说得很动人：<em>"The agent resumes with its full context preserved."</em>（<strong>中文：这个 agent 会带着它完整的上下文原样接着跑下去。</strong><span class="src">prompt.ts:267</span>）这就是"续跑一个已经结束的子 agent"的机制。</li>
+      </ul>
+      <p>之上还叠了三套更重的玩法（<strong>大多被 <code>feature()</code> 门控</strong>——源码里有 ≠ 你装的 CLI 里开着）：<strong>Coordinator 模式</strong>、<strong>Team / Swarm</strong>、<strong>Fork Subagent</strong>。下面分别讲。</p>
+      <span class="src">src/tools/SendMessageTool/SendMessageTool.ts:741, 802-860</span>
+    </div>
+    <div class="cx">
+      <h4><span class="tag tag-cx">Codex</span> 全双工 peer 网络</h4>
+      <p>V2 用 <code>AgentPath</code>（<code>/root/task1/task_3</code> 这样的路径）寻址，四个动词：</p>
+      <ul>
+        <li><code>send_message</code>——给对方发条消息，<strong>但不打断它</strong>。</li>
+        <li><code>followup_task</code>——派新活给对方，<strong>并让它立刻起一个新 turn</strong> 来干。不能派给 root。</li>
+        <li><code>interrupt_agent</code>——打断某个 agent。不能打断自己，也不能打断 root。</li>
+        <li><code>list_agents</code>——点名，看现在都有谁。</li>
+      </ul>
+      <p>前两个共用同一个实现，<strong>唯一的区别就是一个布尔量</strong>：</p>
+      <pre><code>// multi_agents_v2/message_tool.rs:12
+pub(crate) enum MessageDeliveryMode {
+    QueueOnly,    // send_message   → trigger_turn: false
+    TriggerTurn,  // followup_task  → trigger_turn: true
+}</code></pre>
+      <p>对方要是已经被 LRU 换出内存了，会先 <code>ensure_v2_agent_loaded</code> 从它的 rollout 存档文件（第四步讲过的那个 JSONL）把它加载回内存，再投递。</p>
+      <span class="src">codex-rs/core/src/tools/handlers/multi_agents_v2/message_tool.rs:12, 60</span>
+    </div>
+  </div>
+
+  <h3><span class="tag tag-cc">ClaudeCode</span> · Coordinator 模式：一个只派活、不干活的主 agent</h3>
+
+  <p>开启 <code>feature('COORDINATOR_MODE')</code>（<span class="src">src/coordinator/coordinatorMode.ts:36-41</span>）后，主 agent 会变成一个<strong>纯编排者</strong>：它的工具池被砍到只剩三个——Agent（派 worker）、SendMessage（跟 worker 说话）、TaskStop（停掉 worker）。<strong>它自己一行代码都不写。</strong>（worker 的角色名就是字符串 <code>'worker'</code>，<span class="src">coordinator/workerAgent.ts:1</span>。）</p>
+
+  <p>它的 system prompt（<span class="src">coordinatorMode.ts:111 <code>getCoordinatorSystemPrompt</code></span>）详细得像一份 SOP（标准作业流程），几处很有味道的原文——每条我都附了中文：</p>
+
+  <ul>
+    <li><strong>四相位工作流</strong>（<span class="src">coordinatorMode.ts:204-209</span>）：Research（调研，多个 worker 并行）→ Synthesis（综合，<strong>coordinator 亲自做</strong>，不许外包）→ Implementation（实现，交给 worker）→ Verification（验证，交给 worker）。<strong>注意"综合"这一步为什么不许外包：因为综合恰恰需要把所有信息装进同一个脑子里，而那正是 coordinator 自己的 context。</strong></li>
+    <li><em>"Parallelism is your superpower. Workers are async. Launch independent workers concurrently."</em>（<span class="src">coordinatorMode.ts:213</span>）<br><strong>中文：并行是你的超能力。worker 都是异步的。互不依赖的 worker，请一次性并发拉起来。</strong>——这是直接写给模型的动员令：别一个一个排队派，能同时开就同时开。</li>
+    <li>一张<strong>"继续用老 worker 还是新开一个"的决策表</strong>，判据是上下文重叠度（<span class="src">coordinatorMode.ts:284-293</span>）——重叠多就续用（省得它重新建立理解），重叠少就新开（省得污染 context）。<strong>这张表本身就是"context 隔离"思想的直接产物。</strong></li>
+    <li>最狠的一条<strong>反懒惰交接</strong>规则（<span class="src">coordinatorMode.ts:259</span>）：<em>"Never write 'based on your findings' ... You never hand off understanding to another worker."</em><br><strong>中文：永远不要写"根据你的发现……"这种话……你没法把"理解"交接给另一个 worker。</strong><br>为什么？因为每个新 worker 的 context 是<strong>空的</strong>——它压根不知道你所谓的"发现"是什么。你必须把话说全、把背景交代完整。<strong>这条规则如果不是踩过坑，绝对写不出来。</strong></li>
+  </ul>
+
+  <h3><span class="tag tag-cc">ClaudeCode</span> · Team / Swarm 与 Fork Subagent</h3>
+
+  <p><strong>Team / Swarm</strong>（<span class="src">src/utils/swarm/</span>，含 <code>inProcessRunner.ts</code> 53KB、<code>teamHelpers.ts</code> 21KB、<code>permissionSync.ts</code> 26KB）是进程内的多 agent 协作：teammate 用 <code>name</code> 寻址（靠一张 <code>agentNameRegistry</code> 做名字 → agentId 的映射），可以在共享终端里异步跑。有个生命周期约束值得一提：<strong>进程内的 teammate 不能再 spawn 后台 agent</strong>（<span class="src">AgentTool.tsx:278, 361</span>）。</p>
+
+  <p><strong>Fork Subagent</strong>（<span class="src">src/tools/AgentTool/forkSubagent.ts:32</span>）是个很不一样的东西，也是本页最后一个大发现。用法是：<strong>调 Agent 工具时故意<em>不填</em> <code>subagent_type</code></strong> → 触发隐式 fork：子 agent <strong>继承父的完整对话上下文 + 完整 system prompt</strong>。它拿 <code>tools: ['*']</code> ＋ <code>useExactTools</code>（拿父的<em>精确</em>工具池）＋ <code>model: 'inherit'</code>（<span class="src">forkSubagent.ts:60-71</span>）。防递归 fork 靠扫历史里的 fork 边界标记（<code>isInForkChild</code>，<span class="src">forkSubagent.ts:78-89</span>）；跟 Coordinator 模式互斥（<span class="src">forkSubagent.ts:34</span>）。子 fork 一上来就收到一段很硬的指令：<em>你是 fork worker，不是主 agent，直接干活、别再 spawn、报告控制在 500 词以内</em>（<span class="src">forkSubagent.ts:171-197</span>）。</p>
+
+  <p>等一下——<strong>"继承父的完整上下文"，这不是跟本页主线（子 agent 的本质是隔离）唱反调吗？</strong></p>
+
+  <p>恰恰相反。它是主线的一个<strong>精确的例外</strong>，而这个例外的存在理由，会把主线衬得更清楚。看下一节。</p>
+
+  <div class="note">
+    <strong>一个反复出现的隐形主角：prompt-cache（提示词缓存）。</strong>
+    <br><br>
+    大模型 API 通常允许"缓存一段固定前缀"——下次请求如果这段前缀<strong>逐字节完全一致</strong>，就命中缓存，又快又便宜。这对每轮都要重发整块 context 的 agent 来说，是生死攸关的。
+    <br><br>
+    CC 的 Fork Subagent 整套设计几乎是<strong>围着缓存转</strong>的：<code>buildForkedMessages</code>（<span class="src">forkSubagent.ts:107</span>）要拼出一个<strong>字节级一致</strong>的 API 前缀，于是保留父的完整 assistant 消息（含所有 tool_use），并给每一个 tool_use 填上<strong>同一个占位结果</strong>——字符串 <code>'Fork started — processing in background'</code>（"fork 已启动，正在后台处理"，<span class="src">forkSubagent.ts:93</span>），只让<strong>末尾那句"给这个子的具体指令"</strong>不同。这样父那一长段历史就能在所有 fork 子身上命中同一份缓存。
+    <br><br>
+    这也解释了前面那个悬念：为什么普通子 agent 的 thinking 被关掉，唯独 fork 子 agent 要<strong>继承</strong>父的 thinking 配置？——因为配置一变，前缀就变，<strong>缓存就 miss 了</strong>。同理还有 <code>contentReplacementState</code> 默认<strong>克隆</strong>而非新建（<span class="src">forkedAgent.ts:388-403</span>）：不克隆的话，父的 tool_use_id 会被判成"没见过的"，一样导致 cache miss。源码里甚至有个专门的类型叫 <code>CacheSafeParams</code>（<span class="src">forkedAgent.ts:57</span>）。
+    <br><br>
+    <strong>所以 fork 不是主线的反例，而是主线的一次有意识的成本权衡：</strong>它牺牲隔离（子看得见父的全部历史），换的是缓存命中率。而这笔账之所以划算，前提恰恰是"父的那段历史此刻是干净的、值得被所有子共享的"——<strong>你得先有隔离，才谈得上有选择地不隔离。</strong>看懂了这个，你才算真懂了这一页。
+  </div>
+
+  <h2>总对照</h2>
+
+  <div class="tw">
+    <table>
+      <thead>
+        <tr><th>维度</th><th><span class="tag tag-cc">ClaudeCode</span></th><th><span class="tag tag-cx">Codex</span></th></tr>
+      </thead>
+      <tbody>
+        <tr><td>子 agent 的物理承载</td><td>复用主 <code>query()</code> + 一份隔离 context（轻）</td><td>完整的 <code>CodexThread / Session</code>（重）</td></tr>
+        <tr><td>"角色"层是什么</td><td><code>subagent_type</code> → prompt / 工具 / MCP / hooks / model / 权限（可深度自定义，但仍是配置）</td><td><code>role</code>：default / explorer / worker，只锁 model / reasoning / service_tier</td></tr>
+        <tr><td>隔离手段</td><td><code>createSubagentContext</code>，所有可变状态默认全隔离</td><td>独立 thread + fork 时裁剪历史 + config 分层</td></tr>
+        <tr><td>默认隔离度</td><td>全隔离；共享要显式 opt-in（<code>shareSetAppState</code> 等布尔开关）</td><td>独立会话；<code>fork_turns</code> 控制继承多少（none / all / n）</td></tr>
+        <tr><td>兄弟之间</td><td>看不见彼此</td><td>看不见彼此的通信（fork 裁剪时显式丢弃 <code>InterAgentCommunication</code>）</td></tr>
+        <tr><td>结果回传</td><td>同步 = 最后一条 assistant 文本；异步 = <code>&lt;task-notification&gt;</code> 伪装成 user 消息注入</td><td>邮箱 <code>InterAgentCommunication</code>，<code>trigger_turn = false</code>（不打断父）</td></tr>
+        <tr><td>并行形态</td><td>一条消息 fan-out（cap <strong>10</strong>）+ 后台异步（<strong>120s</strong> 自动后台化）</td><td>树内 fan-out（<strong>≤3</strong>）+ 全双工消息 + <code>agent_jobs</code> 批量（<strong>16/64</strong>）</td></tr>
+        <tr><td>时序依赖调度</td><td>无 DAG，交给 LLM / coordinator 用自然语言决策</td><td>无 DAG，交给 prompt 引导的模型判断</td></tr>
+        <tr><td>plan / todo</td><td>TodoWrite 按 agentId 分键 + verification nudge；Plan Mode 只有主 agent 能进</td><td><code>update_plan</code> 纯 UI 事件，<strong>零调度语义</strong></td></tr>
+        <tr><td>agent 数量爆炸怎么办</td><td>退出时 <code>finally</code> 大扫除（清 MCP/hooks、删 todo 键、杀后台 bash）</td><td><code>V2Residency</code> LRU 换出内存，历史落 rollout 存档可重载</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2>可以内化什么</h2>
+
+  <p>如果哪天你要自己写一个 harness，这一页能带走的东西：</p>
+
+  <ol>
+    <li><strong>子 agent 不需要第二套 runtime。</strong>CC 的答案是"复用主循环 + 隔离 context"，几乎零成本，还让子 agent 的能力天然对齐主 agent。除非你确实需要长活的 peer（像 CX 那样能互发消息、被 interrupt、被换出内存），否则别急着造 Session。</li>
+    <li><strong>把"隔离"设成默认，把"共享"设成显式 opt-in。</strong><code>shareSetAppState</code> 这种布尔开关，远比"默认共享、手动隔离"安全——后者你总会漏掉一处。真正该穿透隔离的只有极少数（杀后台进程、上报指标），就单独开个有注释的后门。</li>
+    <li><strong>结果回传别用回调，用"注入一条消息"。</strong>两家不约而同，连 CX 的 V1 土办法也殊途同归。因为模型的世界里没有回调，只有消息。配套一定要在 prompt 里教模型"这是外部来的，别编造"。</li>
+    <li><strong>角色是配置，不是卖点。</strong>别围着"研究员 / 审查员人设"去设计架构。先把隔离运行时做扎实，角色只是往上贴的一组字段（prompt + 工具池 + model）。CX 用三个内置角色就够了。</li>
+    <li><strong>时序编排先交给 LLM，别一上来就上 DAG。</strong>两个最成熟的项目都没有依赖图调度器。<strong>把编排方法论写进工具描述，比写一个 workflow 引擎更快见效</strong>——这话听着像偷懒，但它是两份源码共同的证词。</li>
+    <li><strong>agent 数量会爆炸，提前想好回收。</strong>CC 用退出时 <code>finally</code> 大扫除，CX 用 LRU 换出。源码注释里明说 whale session 会 spawn 上百个 agent——泄漏是真实风险，不是理论风险。</li>
+    <li><strong>缓存命中率会反向塑造你的架构。</strong>Fork Subagent 那一整套"字节级一致的前缀""同一个占位结果""继承 thinking 配置"，全是为了抠 prompt-cache。<strong>这不是代码不优雅，这是账算得清。</strong>你写 harness 时也会遇到同样的账。</li>
+  </ol>
+
+  <h2>如实指出：做得轻的 / 没做的 / 我没查到底的</h2>
+
+  <p>先交代一句方法：本页的每一条结论都来自<strong>读源码</strong>——两个项目都没有公开的设计文档，所以只能照着代码<strong>倒着往回推</strong>它们当初是怎么想的。这种做法有个躲不掉的边界：<strong>代码里没有的东西，就是查不到</strong>。下面把"做得轻的""干脆没做的""我确实没查到底的"分开摆清楚，免得你把我的推测当成源码事实。</p>
+
+  <ul>
+    <li><strong>两家都没有 DAG / 依赖图 / 优先级队列调度器。</strong>并行只有 fan-out + 后台/长活两种形态，时序依赖全靠 LLM 用自然语言决策。</li>
+    <li><strong>批量调度都很单薄：</strong>CC 的 <code>WorkflowTool.ts</code> 是个 33 字节空壳（真正逻辑在另一条更重的 <code>LocalWorkflowTask</code> 线上）；CX 只有 <code>agent_jobs</code> 一个手写的 250ms 轮询循环。</li>
+    <li><strong>plan / todo 都无调度语义。</strong>CC 的 todo 至少分了键、有 verification nudge；CX 的 <code>update_plan</code> 干脆只是个 UI 事件。</li>
+    <li><strong>都没有共享黑板 / 共享上下文。</strong>跨 agent 的大数据交换，实际都落在文件系统上。</li>
+    <li><strong>CC 的技术债：</strong>大量高阶编排（<code>COORDINATOR_MODE</code> / <code>FORK_SUBAGENT</code> / <code>ENABLE_AGENT_SWARMS</code> / <code>UDS_INBOX</code> / <code>VERIFICATION_AGENT</code>）被 <code>feature()</code> 门控——<strong>源码里有 ≠ 你装的 CLI 里开着</strong>。另外 <code>TASK_*</code> 工具家族（TaskCreate / Get / List / Output / Stop / Update）其实是一个通用的后台任务框架，AgentTool 只是它的一个消费者，本页没有铺开讲。</li>
+    <li><strong>CX 的技术债：</strong>V1 / V2 / <code>agent_jobs</code> <strong>三套并存</strong>，<code>multi_agents_spec.rs</code> 里 <code>_v1</code> / <code>_v2</code> 成对大量重复，是典型的新旧路径技术债。</li>
+    <li><strong>本页没查到底的一个字段：</strong><code>AgentControl</code> 上那个 <code>rollout_budget: Arc&lt;RolloutBudget&gt;</code>——我讲清了它是"整棵树共用的写盘存档配额"，但<strong>它的确切阈值、超额之后具体如何降级（是拒绝写、还是截断、还是拒绝再 spawn），本页没有深挖</strong>。别把我这句当成源码结论。</li>
+    <li><strong>本页拼不完整的一块拼图：</strong>CC 的 <code>coordinator/workerAgent.ts</code>，在我读的这份代码快照里<strong>只剩一行</strong> <code>WORKER_AGENT = 'worker'</code>，可 <code>builtInAgents.ts:38</code> 偏偏在 require 它导出的 <code>getCoordinatorAgents</code>——<strong>这个函数在我手上这份代码里根本不存在</strong>。所以它到底返回哪几个 coordinator 角色，本页答不上来，我也不打算编。另外，CC 的 Team/Swarm 深水区（<code>inProcessRunner.ts</code> 53KB、<code>permissionSync.ts</code> 26KB）本页只覆盖了它<strong>对外</strong>那一层——它跟 AgentTool / SendMessage 怎么对接；它<strong>内部</strong>怎么调度，没有展开。</li>
+  </ul>
+
+  <div class="key">
+    <span class="l">回到那一句</span>
+    <strong>子 agent 的本质是 context 隔离，不是角色扮演。</strong><br><br>
+    现在你手上有整整一页的证据了：CC 花大力气写的是 <code>createSubagentContext</code> 的隔离清单，CX 花大力气写的是 fork 时的历史裁剪和 <code>V2Residency</code> 的换页；而"角色"那一层，CC 是几行 <code>disallowedTools</code>，CX 是三个开关。连唯一那个看似反例的 Fork Subagent，一查动机也是为了缓存——它是<strong>有意识地放弃隔离去换钱</strong>，而不是不需要隔离。<br><br>
+    下次再看到"我们的 agent 有 12 种专家角色"这种宣传，你该问的第一个问题是：<strong>它们各自的记忆，隔干净了吗？</strong>
+  </div>
+
+  <div class="rel">
+    <h4>相关</h4>
+    <ul>
+    <li><a href="../foundations/f1-what-is-agent-harness.html">f1-what-is-agent-harness</a></li>
+    <li><a href="../foundations/f2-how-llm-is-called.html">f2-how-llm-is-called</a></li>
+    <li><a href="../foundations/f3-reading-ts-rust-for-cpp.html">f3-reading-ts-rust-for-cpp</a></li>
+    <li><a href="../foundations/f4-two-architectures.html">f4-two-architectures</a></li>
+    <li><a href="../concepts/05-context-state.html">05 · State & Context</a></li>
+    <li><a href="../concepts/02-agent-loop.html">02 · Agent Loop</a></li>
+    </ul>
+    </div>
+
+  <div class="foot">
+    源码分析基于 <a href="https://github.com/Rito-w/ClaudeCode">Rito-w/ClaudeCode</a> 与 <a href="https://github.com/openai/codex">openai/codex</a>。
+  </div>
+
+</div>
+</body>
+</html>

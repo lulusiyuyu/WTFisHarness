@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>关系图 · WTFisHarness</title>
+<meta name="description" content="九大组件与八个深挖问题之间怎么互相咬合。">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="wrap wrap-wide">
+
+  <nav class="nav">
+    <a href="index.html" class="home">WTFisHarness</a>
+    <a href="index.html#foundations">前置知识</a>
+    <a href="index.html#concepts">九大组件</a>
+    <a href="index.html#deep">专项深挖</a>
+    <a href="graph.html">关系图</a>
+    <span class="spacer"></span>
+    <a href="https://github.com/Rito-w/ClaudeCode">ClaudeCode</a>
+    <a href="https://github.com/openai/codex">Codex</a>
+  </nav>
+
+  <h1 style="margin-top:36px">关系图</h1>
+  <p class="lede">这九个组件不是并列的清单，它们互相咬合。这张图把咬合关系画出来——点任意节点进入对应页面。</p>
+
+  <div class="key">
+    <span class="l">怎么读这张图</span>
+    竖着分三层：<strong>契约层</strong>（跑之前定好）、<strong>运行时层</strong>（跑的过程中）、<strong>反馈层</strong>（跑完之后）。
+    反馈层的箭头绕回契约层，形成闭环——这正是 harness 能"自我演化"的那条回路。
+    <span class="tag tag-cx" style="margin-left:4px">Q</span> 节点是八个专项深挖，挂在它们最相关的组件旁。
+  </div>
+
+  <figure>
+    <svg viewBox="0 0 1140 720" role="img" aria-label="harness 组件关系图">
+      <defs>
+        <marker id="gar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+        </marker>
+      </defs>
+
+      <!-- 层背景带 -->
+      <g opacity="0.5">
+        <rect class="box" x="20" y="70" width="1100" height="150" rx="10" opacity="0.35"/>
+        <rect class="box" x="20" y="250" width="1100" height="270" rx="10" opacity="0.35"/>
+        <rect class="box" x="20" y="550" width="1100" height="130" rx="10" opacity="0.35"/>
+      </g>
+      <text class="cap" x="40" y="60" font-size="13">契约层 · 跑之前</text>
+      <text class="cap" x="40" y="242" font-size="13">运行时层 · 跑的过程中</text>
+      <text class="cap" x="40" y="542" font-size="13">反馈层 · 跑完之后</text>
+
+      <!-- 连线（先画，压在节点下） -->
+      <g class="arrow">
+        <!-- 契约 → 运行时 -->
+        <path d="M160 150 L230 300" marker-end="url(#gar)"/>          <!-- 01→02 -->
+        <path d="M430 150 L360 300" marker-end="url(#gar)"/>          <!-- 03→02 -->
+        <path d="M470 150 L520 300" marker-end="url(#gar)"/>          <!-- 03→(loop tools) 到05 -->
+        <path d="M760 150 L720 300" marker-end="url(#gar)"/>          <!-- 04→07 authorize -->
+        <!-- 运行时内部 -->
+        <path d="M300 355 L470 355" marker-end="url(#gar)"/>          <!-- 02→05 -->
+        <path d="M300 400 L470 430" marker-end="url(#gar)"/>          <!-- 02→06 -->
+        <path d="M620 355 L690 340" marker-end="url(#gar)"/>          <!-- 05→08 context隔离 -->
+        <path d="M300 420 L690 460" class="dashed" marker-end="url(#gar)"/> <!-- 02→07 -->
+        <path d="M600 470 L470 380" class="dashed"/>                 <!-- 06↔07 -->
+        <!-- 运行时 → 反馈 -->
+        <path d="M540 480 L560 590" marker-end="url(#gar)"/>          <!-- 05→09 (durable state → trace) -->
+        <path d="M250 420 L520 600" marker-end="url(#gar)"/>          <!-- 02→09 -->
+        <!-- 反馈 → 契约（闭环，强调） -->
+        <path d="M700 610 Q1080 610 1080 400 Q1080 130 800 120" class="dashed" marker-end="url(#gar)" style="stroke:var(--accent);stroke-width:1.6"/>
+      </g>
+      <text class="lbl-hi" x="1010" y="360" font-size="11" text-anchor="middle" transform="rotate(90 1010 360)">trace 改回 harness</text>
+
+      <!-- 概念节点 -->
+      <a href="concepts/01-task-spec.html">
+        <rect class="box" x="70" y="110" width="180" height="46" rx="8"/>
+        <text class="lbl mono" x="88" y="132" font-size="11">01</text>
+        <text class="lbl" x="88" y="148" font-size="12.5">Task Spec</text>
+      </a>
+      <a href="concepts/03-tool-registry.html">
+        <rect class="box" x="380" y="110" width="180" height="46" rx="8"/>
+        <text class="lbl mono" x="398" y="132" font-size="11">03</text>
+        <text class="lbl" x="398" y="148" font-size="12.5">Tool Registry</text>
+      </a>
+      <a href="concepts/04-policy-sandbox.html">
+        <rect class="box" x="690" y="110" width="180" height="46" rx="8"/>
+        <text class="lbl mono" x="708" y="132" font-size="11">04</text>
+        <text class="lbl" x="708" y="148" font-size="12.5">Policy &amp; Sandbox</text>
+      </a>
+
+      <a href="concepts/02-agent-loop.html">
+        <rect class="box-hi" x="150" y="330" width="150" height="70" rx="8"/>
+        <text class="lbl-hi mono" x="168" y="356" font-size="11">02</text>
+        <text class="lbl-hi" x="168" y="374" font-size="13">Agent Loop</text>
+        <text class="cap" x="168" y="390" font-size="10">闸门</text>
+      </a>
+      <a href="concepts/05-context-state.html">
+        <rect class="box" x="470" y="330" width="150" height="60" rx="8"/>
+        <text class="lbl mono" x="488" y="354" font-size="11">05</text>
+        <text class="lbl" x="488" y="372" font-size="12.5">State &amp; Context</text>
+      </a>
+      <a href="concepts/06-error-recovery.html">
+        <rect class="box" x="470" y="440" width="150" height="56" rx="8"/>
+        <text class="lbl mono" x="488" y="463" font-size="11">06</text>
+        <text class="lbl" x="488" y="480" font-size="12.5">Error &amp; Recovery</text>
+      </a>
+      <a href="concepts/07-termination-human.html">
+        <rect class="box" x="690" y="440" width="160" height="56" rx="8"/>
+        <text class="lbl mono" x="708" y="463" font-size="11">07</text>
+        <text class="lbl" x="708" y="480" font-size="12.5">Termination &amp; Human</text>
+      </a>
+      <a href="concepts/08-orchestration.html">
+        <rect class="box" x="690" y="330" width="160" height="56" rx="8"/>
+        <text class="lbl mono" x="708" y="353" font-size="11">08</text>
+        <text class="lbl" x="708" y="370" font-size="12.5">Orchestration</text>
+      </a>
+
+      <a href="concepts/09-tracing-eval.html">
+        <rect class="box-hi" x="460" y="585" width="180" height="56" rx="8"/>
+        <text class="lbl-hi mono" x="478" y="609" font-size="11">09</text>
+        <text class="lbl-hi" x="478" y="626" font-size="12.5">Tracing &amp; Eval</text>
+      </a>
+
+      <!-- 深挖节点（小圆角，挂在旁边） -->
+      <g>
+        <a href="deep-dives/q1-context-assembly.html">
+          <rect class="box-cx" x="470" y="270" width="150" height="30" rx="15"/>
+          <text class="lbl-cx" x="545" y="290" font-size="11" text-anchor="middle">Q1 上下文组装</text>
+        </a>
+        <a href="deep-dives/q2-tool-schema-wire.html">
+          <rect class="box-cx" x="380" y="66" width="150" height="30" rx="15"/>
+          <text class="lbl-cx" x="455" y="86" font-size="11" text-anchor="middle">Q2 工具上线格式</text>
+        </a>
+        <a href="deep-dives/q4-compaction-prompt.html">
+          <rect class="box-cx" x="640" y="270" width="150" height="30" rx="15"/>
+          <text class="lbl-cx" x="715" y="290" font-size="11" text-anchor="middle">Q4 压缩 prompt</text>
+        </a>
+        <a href="deep-dives/q5-loop-termination.html">
+          <rect class="box-cx" x="150" y="410" width="150" height="30" rx="15"/>
+          <text class="lbl-cx" x="225" y="430" font-size="11" text-anchor="middle">Q5 循环终止</text>
+        </a>
+        <a href="deep-dives/q6-minimal-loop.html">
+          <rect class="box-cx" x="150" y="285" width="150" height="30" rx="15"/>
+          <text class="lbl-cx" x="225" y="305" font-size="11" text-anchor="middle">Q6 最小 loop</text>
+        </a>
+        <a href="deep-dives/q8-sandbox-runtime.html">
+          <rect class="box-cx" x="900" y="112" width="150" height="30" rx="15"/>
+          <text class="lbl-cx" x="975" y="132" font-size="11" text-anchor="middle">Q8 沙箱运行</text>
+        </a>
+        <a href="deep-dives/q7-process-control.html">
+          <rect class="box-cx" x="880" y="450" width="150" height="30" rx="15"/>
+          <text class="lbl-cx" x="955" y="470" font-size="11" text-anchor="middle">Q7 过程管控</text>
+        </a>
+        <a href="deep-dives/q3-long-output.html">
+          <rect class="box-cx" x="312" y="450" width="140" height="30" rx="15"/>
+          <text class="lbl-cx" x="382" y="470" font-size="11" text-anchor="middle">Q3 超长输出</text>
+        </a>
+      </g>
+    </svg>
+    <figcaption>橙色高亮的两个节点（02 闸门 / 09 反馈）是整张图的枢纽。虚线是较弱或跨层的关系。</figcaption>
+  </figure>
+
+  <h2>全部页面</h2>
+
+  <h3>前置知识（先读这个）</h3>
+  <div class="grid">
+    <a class="card" href="foundations/f1-what-is-agent-harness.html"><div class="n">前置 1</div><div class="t">agent 与 harness</div></a>
+    <a class="card" href="foundations/f2-how-llm-is-called.html"><div class="n">前置 2</div><div class="t">LLM 怎么被调用</div></a>
+    <a class="card" href="foundations/f3-reading-ts-rust-for-cpp.html"><div class="n">前置 3</div><div class="t">TS/Rust 速览</div></a>
+    <a class="card" href="foundations/f4-two-architectures.html"><div class="n">前置 4</div><div class="t">两个项目架构</div></a>
+  </div>
+
+  <h3>九大组件</h3>
+  <div class="grid">
+    <a class="card" href="concepts/01-task-spec.html"><div class="n">01 · 契约层</div><div class="t">Task Spec</div></a>
+    <a class="card" href="concepts/02-agent-loop.html"><div class="n">02 · 运行时</div><div class="t">Agent Loop</div></a>
+    <a class="card" href="concepts/03-tool-registry.html"><div class="n">03 · 契约层</div><div class="t">Tool Registry</div></a>
+    <a class="card" href="concepts/04-policy-sandbox.html"><div class="n">04 · 契约层</div><div class="t">Policy &amp; Sandbox</div></a>
+    <a class="card" href="concepts/05-context-state.html"><div class="n">05 · 运行时</div><div class="t">State &amp; Context</div></a>
+    <a class="card" href="concepts/06-error-recovery.html"><div class="n">06 · 运行时</div><div class="t">Error &amp; Recovery</div></a>
+    <a class="card" href="concepts/07-termination-human.html"><div class="n">07 · 运行时</div><div class="t">Termination &amp; Human</div></a>
+    <a class="card" href="concepts/08-orchestration.html"><div class="n">08 · 运行时</div><div class="t">Orchestration</div></a>
+    <a class="card" href="concepts/09-tracing-eval.html"><div class="n">09 · 反馈层</div><div class="t">Tracing &amp; Eval</div></a>
+  </div>
+
+  <h3>专项深挖</h3>
+  <div class="grid">
+    <a class="card" href="deep-dives/q1-context-assembly.html"><div class="n">Q1</div><div class="t">上下文组装</div></a>
+    <a class="card" href="deep-dives/q2-tool-schema-wire.html"><div class="n">Q2</div><div class="t">工具上线格式</div></a>
+    <a class="card" href="deep-dives/q3-long-output.html"><div class="n">Q3</div><div class="t">超长输出</div></a>
+    <a class="card" href="deep-dives/q4-compaction-prompt.html"><div class="n">Q4</div><div class="t">压缩 prompt</div></a>
+    <a class="card" href="deep-dives/q5-loop-termination.html"><div class="n">Q5</div><div class="t">循环终止</div></a>
+    <a class="card" href="deep-dives/q6-minimal-loop.html"><div class="n">Q6</div><div class="t">最小 loop</div></a>
+    <a class="card" href="deep-dives/q7-process-control.html"><div class="n">Q7</div><div class="t">过程管控</div></a>
+    <a class="card" href="deep-dives/q8-sandbox-runtime.html"><div class="n">Q8</div><div class="t">沙箱运行</div></a>
+  </div>
+
+  <h3>上下文与缓存 · 深水区</h3>
+  <div class="grid">
+    <a class="card" href="deep-dives/q9-multi-turn-state.html"><div class="n">Q9</div><div class="t">多轮会话怎么攒</div></a>
+    <a class="card" href="deep-dives/q10-streaming-tool-calls.html"><div class="n">Q10</div><div class="t">流式 tool call</div></a>
+    <a class="card" href="deep-dives/q11-context-recycling.html"><div class="n">Q11</div><div class="t">上下文五级回收</div></a>
+    <a class="card" href="deep-dives/q12-prompt-cache-engineering.html"><div class="n">Q12</div><div class="t">prompt 缓存工程</div></a>
+    <a class="card" href="deep-dives/q13-tool-mcp-skill.html"><div class="n">Q13</div><div class="t">Tool / MCP / Skill</div></a>
+  </div>
+
+  <div class="foot">
+    源码分析基于 <a href="https://github.com/Rito-w/ClaudeCode">Rito-w/ClaudeCode</a> 与 <a href="https://github.com/openai/codex">openai/codex</a>。
+  </div>
+
+</div>
+</body>
+</html>
